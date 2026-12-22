@@ -1,0 +1,56 @@
+/* The look of vernicia. Each colour has a name here. Widgets use the classes below, never inline style.
+   Sizes are in em, so they follow the system text size (UI-005). Do not set a font size. */
+
+@define-color vernicia_status_bg @headerbar_bg_color;
+@define-color vernicia_error_bg @error_bg_color;
+@define-color vernicia_error_fg @error_fg_color;
+
+.status-line {
+  background-color: @vernicia_status_bg;
+  padding: 0.5em 1em;
+  border-spacing: 1em;
+}
+
+.error-line {
+  background-color: @vernicia_error_bg;
+  color: @vernicia_error_fg;
+  padding: 0.5em 1em;
+  border-spacing: 1em;
+}
+
+/* The library grid. A cell has a fixed size, so each row of cells has the same height. The top margin of the picture is
+   the line of the date, also in a cell with no date. */
+@define-color vernicia_placeholder_bg alpha(@view_fg_color, 0.08);
+@define-color vernicia_mark_bg alpha(@window_bg_color, 0.8);
+
+.grid-cell {
+  margin: 0.25em;
+}
+
+.grid-thumb {
+  min-width: 10em;
+  min-height: 10em;
+  margin-top: 1.5em;
+}
+
+.grid-thumb.placeholder {
+  background-color: @vernicia_placeholder_bg;
+}
+
+.grid-date {
+  font-weight: bold;
+  min-height: 1.5em;
+}
+
+.grid-marks {
+  background-color: @vernicia_mark_bg;
+  border-radius: 0.3em;
+  padding: 0.15em;
+  margin: 0.3em;
+  border-spacing: 0.2em;
+}
+
+/* The import dialog. */
+.import-box {
+  padding: 1em;
+}

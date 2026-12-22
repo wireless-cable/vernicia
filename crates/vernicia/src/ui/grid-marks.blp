@@ -1,0 +1,22 @@
+using Gtk 4.0;
+
+// The marks of a cell of the library grid: on a stack (VIEW-003) and on the cover of a burst (LIB-046). The glue adds
+// them only to the cells that need them. The other widgets of a cell are in `Cell` of src/main.rs.
+Box marks {
+  halign: end;
+  valign: end;
+
+  styles [
+    "grid-marks",
+  ]
+
+  Image stack_mark {
+    icon-name: "edit-copy-symbolic";
+    tooltip-text: _("More than one version");
+  }
+
+  Image burst_mark {
+    icon-name: "view-continuous-symbolic";
+    tooltip-text: _("Burst");
+  }
+}

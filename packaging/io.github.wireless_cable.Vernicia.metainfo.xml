@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.wireless_cable.Vernicia</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>vernicia</name>
+  <summary>Import and view the photos of your library</summary>
+  <description>
+    <p>
+      vernicia is a photo organizer. It keeps your photos in a library folder and finds them fast in a database. It
+      never changes the content of an original photo.
+    </p>
+    <ul>
+      <li>Import a folder, or files that you drop on the window. An import copies by default.</li>
+      <li>Find exact duplicates, and keep burst photos together.</li>
+      <li>See large libraries in a fast photo grid, and zoom in the viewer.</li>
+      <li>Restore photos from the trash.</li>
+      <li>Make a new database from your photos when the database is lost.</li>
+    </ul>
+    <p>
+      vernicia opens photos only in a sandbox. It needs Linux 6.12 or later with Landlock turned on.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.wireless_cable.Vernicia.desktop</launchable>
+  <icon type="stock">io.github.wireless_cable.Vernicia</icon>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+  </categories>
+  <developer id="io.github.wireless_cable">
+    <name>wireless-cable</name>
+  </developer>
+  <url type="homepage">https://github.com/wireless-cable/vernicia</url>
+  <url type="bugtracker">https://github.com/wireless-cable/vernicia/issues</url>
+  <url type="vcs-browser">https://github.com/wireless-cable/vernicia</url>
+  <requires>
+    <kernel version="6.12" compare="ge">Linux</kernel>
+  </requires>
+  <content_rating type="oars-1.1"/>
+</component>

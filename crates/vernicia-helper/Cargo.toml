@@ -1,0 +1,54 @@
+[package]
+name = "vernicia-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vernicia-helper"
+path = "src/main.rs"
+
+[[bin]]
+name = "vernicia-helper-heif"
+path = "src/main.rs"
+
+[[bin]]
+name = "vernicia-helper-video"
+path = "src/main.rs"
+
+[dependencies]
+vernicia-proto.workspace = true
+vernicia-decode.workspace = true
+vernicia-ai.workspace = true
+vernicia-platform.workspace = true
+libheif-rs.workspace = true
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-pbutils.workspace = true
+# PNG and JPEG for the thumbnail of the image role.
+image.workspace = true
+
+[features]
+# The test behaviour of IT-ARC-010 and IT-ARC-011: no sandbox for a control, and an action on `Probe`.
+it = []
+
+[dev-dependencies]
+# `HelperLog` for the stderr test. A dev-dependency only: the helper does not use core.
+vernicia-core.workspace = true
+# Fixture files of each format, with EXIF.
+vernicia-testkit.workspace = true
+# O_PATH fds and FIFOs for the input fd tests, RLIMIT_NPROC and the dumpable flag for the thread limit test.
+rustix.workspace = true
+
+# Not `workspace = true`: this crate sets its own `unsafe_code` level.
+# Reason: the helper receives fds from the parent (the channel, SCM_RIGHTS) and maps memfd
+# buffers, which needs `unsafe`. Each `unsafe` block shows as a warning and the gate
+# (`-D warnings`) stops it until it has an `#[expect(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "warn"
+
+# As the workspace: the skeleton declares the full dependency list before code uses it.
+[lints.cargo]
+unused_dependencies = "allow"

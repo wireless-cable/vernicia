@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The app icon: a blossom of the tung tree (Vernicia montana) on a leaf green tile. -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="leaf" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f9a5f"/>
+      <stop offset="1" stop-color="#1d5c3c"/>
+    </linearGradient>
+    <radialGradient id="white" gradientUnits="userSpaceOnUse" cx="64" cy="66" r="52">
+      <stop offset="0.2" stop-color="#d92f2a"/>
+      <stop offset="0.36" stop-color="#f58f7c"/>
+      <stop offset="0.54" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </radialGradient>
+    <path id="petal" d="M64 66 C56 52 41 38 45 25 C48 14 58 12 64 18 C70 12 80 14 83 25 C87 38 72 52 64 66 Z"
+          fill="url(#white)" stroke="#b9cfc0" stroke-width="1"/>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#leaf)"/>
+  <use xlink:href="#petal"/>
+  <use xlink:href="#petal" transform="rotate(72 64 66)"/>
+  <use xlink:href="#petal" transform="rotate(144 64 66)"/>
+  <use xlink:href="#petal" transform="rotate(216 64 66)"/>
+  <use xlink:href="#petal" transform="rotate(288 64 66)"/>
+  <circle cx="64" cy="66" r="9" fill="#ffd23c"/>
+</svg>

@@ -1,0 +1,35 @@
+# cargo-deny 0.22 configuration. Each allowed licence is compatible with GPL-3.0-or-later (REQ-ARC-002).
+
+[licenses]
+allow = [
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    # rawler: the manifest has the old SPDX form "LGPL-2.1".
+    "LGPL-2.1",
+    # gst-plugin-gtk4.
+    "MPL-2.0",
+    # notify.
+    "CC0-1.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # target-lexicon (build-time, through system-deps and cfg-expr). The exception only adds permissions.
+    "Apache-2.0 WITH LLVM-exception",
+    # xxhash-rust (through notify).
+    "BSL-1.0",
+]
+
+[advisories]
+# The milestone gate runs `cargo deny check --warn unmaintained advisories` (DEVELOPING.md, section "Checks"). It fetches the
+# RustSec database over the network. A vulnerability is always an error.
+# An unsound crate is an error also when only a dependency of a dependency uses it.
+unsound = "all"
+# Only a direct dependency of the workspace gets an unmaintained notice. The command line makes the notice a warning.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[bans]

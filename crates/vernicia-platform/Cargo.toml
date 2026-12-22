@@ -1,0 +1,31 @@
+[package]
+name = "vernicia-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vernicia-proto.workspace = true
+landlock.workspace = true
+seccompiler.workspace = true
+rustix.workspace = true
+libc.workspace = true
+gio.workspace = true
+
+# The sandbox tests need a single-threaded process that starts itself again as the sandboxed child.
+[[test]]
+name = "platform"
+harness = false
+
+# Not `workspace = true`: this crate sets its own `unsafe_code` level.
+# Reason: the sandbox, the fd channel and memfd make system calls that need `unsafe`
+# (SCM_RIGHTS, prctl, seccomp filter load). Each `unsafe` block shows as a warning
+# and the gate (`-D warnings`) stops it until it has an `#[expect(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "warn"
+
+# As the workspace: the skeleton declares the full dependency list before code uses it.
+[lints.cargo]
+unused_dependencies = "allow"

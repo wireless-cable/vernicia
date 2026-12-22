@@ -1,0 +1,25 @@
+[package]
+name = "vernicia-failpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A normal dependency of each crate with failpoints. The macro reads the feature `it` of that crate, so a build
+# without `it` has no failpoint code.
+[dependencies]
+# Makes the process not dumpable before the abort.
+rustix.workspace = true
+
+[features]
+# Only for the tests of this crate.
+it = []
+
+# The test starts itself again as a child that aborts.
+[[test]]
+name = "failpoint"
+harness = false
+
+[lints]
+workspace = true

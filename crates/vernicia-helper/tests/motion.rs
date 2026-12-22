@@ -1,0 +1,296 @@
+//! The request `Motion` (LIB-047) through `HelperProc` and the real sandboxed helper. With the feature `it`: a helper
+//! that sends a hostile reply, crashes or hangs.
+
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::os::fd::AsFd;
+use std::path::Path;
+use std::time::Duration;
+use vernicia_platform::helper::{DEADLINE, HelperProc, ProcError};
+use vernicia_proto::{Motion, Role};
+use vernicia_testkit::fixtures::{
+    Exif, Fixtures, damaged, jpeg_bytes, motion_jpeg, motion_xmp, mp4, png_bytes, samsung_trailer,
+};
+
+fn slot(args: &[&str]) -> HelperProc {
+    let bin = Path::new(env!("CARGO_BIN_EXE_vernicia-helper"));
+    let sink = Box::new(|| Box::new(|_: &[u8]| {}) as _);
+    HelperProc::new(bin, args, Role::Image, sink).unwrap()
+}
+
+fn open(fx: &Fixtures, name: &str, bytes: &[u8]) -> File {
+    File::open(fx.write(name, bytes).unwrap()).unwrap()
+}
+
+/// The result for `file` with its own size. It is not a `Sandbox` or `Internal` reply.
+fn motion(p: &mut HelperProc, file: &File, timeout: Duration) -> Result<Motion, ProcError> {
+    p.motion(file.as_fd(), file.metadata().unwrap().len(), timeout)
+        .map(Result::unwrap)
+}
+
+/// A motion photo with the structure of a Samsung phone and `before` at the start of its packet, and its part.
+fn photo(before: &str) -> (Vec<u8>, Motion) {
+    let video = mp4(&[
+        (b"ftyp", b"mp42\0\0\0\0isommp42"),
+        (b"mdat", &[0x5a; 300]),
+        (b"moov", &[0x11; 64]),
+    ]);
+    let trailer = samsung_trailer(&[(0x0a01, b"Image_UTC_Data", b"1700000000000")]);
+    let back = video.len() + trailer.len();
+    let items = [
+        ("image/jpeg", "Primary", "0", "0"),
+        ("video/mp4", "MotionPhoto", &back.to_string(), "0"),
+    ];
+    let xmp = before.to_owned() + &motion_xmp(&items, "1500000");
+    let file = motion_jpeg(&jpeg_bytes(8, 8, &Exif::default()), &xmp, &video, &trailer);
+    let part = Motion::Part {
+        offset: (file.len() - back) as u64,
+        len: video.len() as u64,
+        still_us: Some(1_500_000),
+    };
+    (file, part)
+}
+
+/// The sandboxed helper finds the part, also in a packet near the size of a segment with thousands of attributes.
+/// The request does not move the file offset of the main process. Controls: a PNG, a JPEG with no packet and an empty
+/// file have no part.
+#[test]
+fn it_lib_047_motion_op() {
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot(&[]);
+    let (good, part) = photo("");
+    let mut file = open(&fx, "good.jpg", &good);
+    file.seek(SeekFrom::Start(5)).unwrap();
+    assert_eq!(motion(&mut p, &file, DEADLINE).unwrap(), part);
+    assert_eq!(file.stream_position().unwrap(), 5);
+
+    let attrs: String = (0..6_000).map(|i| format!(" a{i:x}=\"\"")).collect();
+    let (large, part) = photo(&format!("<a{attrs}/>"));
+    let file = open(&fx, "large.jpg", &large);
+    assert_eq!(motion(&mut p, &file, DEADLINE).unwrap(), part);
+
+    let jpeg = jpeg_bytes(8, 8, &Exif::default());
+    for (name, bytes) in [("png", png_bytes(8, 8)), ("jpeg", jpeg), ("empty", vec![])] {
+        let file = open(&fx, name, &bytes);
+        assert_eq!(
+            motion(&mut p, &file, DEADLINE).unwrap(),
+            Motion::None,
+            "{name}"
+        );
+    }
+}
+
+/// 20 cut motion photos use one helper process: a damaged part is an `Ok` reply.
+#[test]
+fn a_damaged_part_keeps_the_helper() {
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot(&[]);
+    let (good, part) = photo("");
+    let file = open(&fx, "good.jpg", &good);
+    assert_eq!(motion(&mut p, &file, DEADLINE).unwrap(), part);
+    let pid = p.pid().unwrap();
+    for i in 1..=20 {
+        let file = open(&fx, "cut.jpg", &good[..good.len() - 10 * i]);
+        let got = motion(&mut p, &file, DEADLINE).unwrap();
+        assert!(
+            matches!(&got, Motion::Damaged(t) if t.contains("MP4 header")),
+            "{i}: {got:?}"
+        );
+    }
+    for (name, bytes) in damaged(&good) {
+        let file = open(&fx, "damaged.jpg", &bytes);
+        motion(&mut p, &file, DEADLINE).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+    assert_eq!(p.pid(), Some(pid));
+}
+
+/// A part that is inside the file of the helper, and not inside the size that the main process gives. The helper ends,
+/// and the next request works. Control: the exact end of the part as the size.
+#[test]
+fn the_size_of_the_main_process_decides() {
+    use vernicia_platform::helper::MOTION_STOPPED;
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot(&[]);
+    let (good, part) = photo("");
+    let file = open(&fx, "good.jpg", &good);
+    let Motion::Part { offset, len, .. } = part else {
+        unreachable!()
+    };
+    let end = offset + len;
+    assert_eq!(
+        p.motion(file.as_fd(), end, DEADLINE).unwrap(),
+        Ok(part.clone())
+    );
+    for size in [end - 1, 0] {
+        let got = p.motion(file.as_fd(), size, DEADLINE).unwrap().unwrap();
+        assert_eq!(got, Motion::Damaged(MOTION_STOPPED.into()));
+        assert_eq!(p.pid(), None);
+        assert_eq!(motion(&mut p, &file, DEADLINE).unwrap(), part);
+    }
+}
+
+/// A request that does not go out is an error, not a damaged part: it says nothing about the file.
+#[test]
+fn a_usage_error_is_not_a_damaged_part() {
+    let fx = Fixtures::new().unwrap();
+    let path = fx.write("rw.jpg", &photo("").0).unwrap();
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let got = motion(&mut slot(&[]), &file, DEADLINE);
+    assert!(matches!(got, Err(ProcError::Usage(_))), "{got:?}");
+}
+
+#[cfg(feature = "it")]
+mod it {
+    use super::*;
+    use std::time::Instant;
+    use vernicia_platform::helper::MOTION_STOPPED;
+    use vernicia_proto::ErrKind;
+
+    /// The result of the helper reply `action` for a file of 1000 bytes. Then the same slot must probe the next file
+    /// and find its part. A good reply keeps the helper, and each other reply ends it.
+    fn hostile(action: &str, timeout: Duration) -> Motion {
+        let fx = Fixtures::new().unwrap();
+        let mut p = slot(&["--it-motion", action]);
+        let (good, part) = photo("");
+        let next = open(&fx, "next.jpg", &good);
+        // The helper runs before the hostile request, so a short deadline is not the deadline of a start.
+        assert_eq!(motion(&mut p, &next, DEADLINE).unwrap(), part, "{action}");
+        let pid = p.pid();
+        let file = open(&fx, "hostile", &[b'!'; 1000]);
+        let got = motion(&mut p, &file, timeout).unwrap();
+        let stopped = got == Motion::Damaged(MOTION_STOPPED.into());
+        assert_eq!(p.pid(), if stopped { None } else { pid }, "{action}");
+        assert!(p.probe(next.as_fd()).unwrap().is_ok(), "{action}");
+        assert_eq!(motion(&mut p, &next, DEADLINE).unwrap(), part, "{action}");
+        got
+    }
+
+    /// Each bad reply of a helper gives a damaged part with the fixed text. Controls: the replies at each bound.
+    #[test]
+    fn a_hostile_motion_reply_is_a_damaged_part() {
+        let part = |offset, len, still_us| Motion::Part {
+            offset,
+            len,
+            still_us,
+        };
+        for (action, want) in [
+            ("none", Motion::None),
+            ("1:16", part(1, 16, None)),
+            ("984:16", part(984, 16, None)),
+            ("1:999:600000000", part(1, 999, Some(600_000_000))),
+            ("text:1024", Motion::Damaged("a".repeat(1024))),
+        ] {
+            assert_eq!(hostile(action, DEADLINE), want, "{action}");
+        }
+        for action in [
+            "985:16",
+            "1:1000",
+            "1001:16",
+            "0:16",
+            "1:15",
+            "1:0",
+            "1:18446744073709551615",
+            "18446744073709551615:16",
+            "9223372036854775791:16",
+            "9223372036854775807:9223372036854775807",
+            "1:16:600000001",
+            "1:16:4294967295",
+            "text:1025",
+            "text:65000",
+            "text:70000",
+            "escape",
+            "kind",
+            "err",
+        ] {
+            let got = hostile(action, DEADLINE);
+            assert_eq!(got, Motion::Damaged(MOTION_STOPPED.into()), "{action}");
+        }
+    }
+
+    /// A crash and a hang on the part give a damaged part, and the next file works. Control: the first request of
+    /// `hostile` in the same helper.
+    #[test]
+    fn a_crash_or_a_hang_is_a_damaged_part() {
+        let stopped = Motion::Damaged(MOTION_STOPPED.into());
+        assert_eq!(hostile("abort", DEADLINE), stopped);
+        let start = Instant::now();
+        assert_eq!(hostile("hang", Duration::from_millis(500)), stopped);
+        assert!(start.elapsed() >= Duration::from_millis(500));
+        assert!(start.elapsed() < DEADLINE);
+    }
+
+    /// A `Sandbox` or `Internal` reply means that the helper could not work. The caller gets it, and it is not a
+    /// damaged part. Control: the reply `err` of `a_hostile_motion_reply_is_a_damaged_part`.
+    #[test]
+    fn a_helper_that_cannot_work_is_not_a_damaged_part() {
+        let fx = Fixtures::new().unwrap();
+        let mut bytes = photo("").0;
+        bytes.push(b'!');
+        let file = open(&fx, "marked.jpg", &bytes);
+        let size = bytes.len() as u64;
+        for (reply, kind) in [
+            ("internal", ErrKind::Internal),
+            ("sandbox", ErrKind::Sandbox),
+        ] {
+            let got = slot(&["--it-motion", reply]).motion(file.as_fd(), size, DEADLINE);
+            assert_eq!(got.unwrap().unwrap_err().kind, kind);
+        }
+    }
+
+    /// A helper that fails its `Hello` check never saw the file: an error, not a damaged part.
+    #[test]
+    fn a_bad_hello_is_not_a_damaged_part() {
+        let fx = Fixtures::new().unwrap();
+        let file = open(&fx, "good.jpg", &photo("").0);
+        let got = motion(&mut slot(&["--it-hello", "x"]), &file, DEADLINE);
+        assert!(matches!(got, Err(ProcError::Hello(_))), "{got:?}");
+    }
+
+    /// A warning of the slot does not panic when stderr is on a full device. Each warning runs in a child process: a
+    /// crash, an `Err` reply, and a spent log budget, which the thread of the stderr reader reports.
+    #[test]
+    fn a_full_stderr_does_not_panic() {
+        let full = || File::options().write(true).open("/dev/full").unwrap();
+        // Control: a write to this device fails.
+        assert!(std::io::Write::write_all(&mut full(), b"x").is_err());
+        for action in ["abort", "err", "flood"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "it::full_stderr_child", "--ignored"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env("VERNICIA_TEST_ACTION", action)
+                .stderr(full())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("child: no panic"),
+                "{action}: {text}"
+            );
+        }
+    }
+
+    /// The child of `a_full_stderr_does_not_panic`. The panic hook sees a panic of each thread.
+    #[test]
+    #[ignore = "a child process of a_full_stderr_does_not_panic"]
+    fn full_stderr_child() {
+        use std::sync::Mutex;
+        static PANIC: Mutex<Option<String>> = Mutex::new(None);
+        std::panic::set_hook(Box::new(|p| {
+            PANIC.lock().unwrap().get_or_insert(p.to_string());
+        }));
+        let action = std::env::var("VERNICIA_TEST_ACTION").unwrap();
+        if action == "flood" {
+            let mut p = slot(&["--it-ping", "errflood"]);
+            let got = p.request(vernicia_proto::Op::Ping, &[], vec![], DEADLINE);
+            assert!(matches!(got, Err(ProcError::LogBudget)), "{got:?}");
+        } else {
+            let stopped = Motion::Damaged(MOTION_STOPPED.into());
+            assert_eq!(hostile(&action, DEADLINE), stopped);
+        }
+        // The end of `hostile` and of the slot above waits for the stderr reader.
+        match PANIC.lock().unwrap().take() {
+            None => println!("child: no panic"),
+            Some(p) => println!("child: {p}"),
+        }
+    }
+}

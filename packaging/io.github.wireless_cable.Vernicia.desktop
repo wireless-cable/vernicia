@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=vernicia
+GenericName=Photo Organizer
+Comment=Import and view the photos of your library
+Exec=vernicia %F
+Icon=io.github.wireless_cable.Vernicia
+Terminal=false
+StartupNotify=true
+Categories=Graphics;Photography;GTK;
+Keywords=photo;picture;image;library;import;
+# The formats that the image helper decodes (FORMATS in crates/vernicia-helper/src/main.rs).
+MimeType=image/jpeg;image/png;image/webp;image/gif;image/tiff;image/bmp;

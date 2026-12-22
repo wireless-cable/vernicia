@@ -1,0 +1,22 @@
+[package]
+name = "vernicia-decode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+image.workspace = true
+rawler.workspace = true
+kamadak-exif.workspace = true
+moxcms.workspace = true
+fast_image_resize.workspace = true
+quick-xml.workspace = true
+
+[dev-dependencies]
+# The photo-like scene of the perceptual hash tests.
+vernicia-testkit.workspace = true
+
+[lints]
+workspace = true

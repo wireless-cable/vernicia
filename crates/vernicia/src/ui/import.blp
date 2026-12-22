@@ -1,0 +1,128 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The import dialog (IMP-002, IMP-003, IMP-040, IMP-050, LIB-017). The glue shows the child of `stack` that
+// `vm::import::Dialog::child` names. The actions `import.*` are in the action group of the dialog only
+// (`vm::import::IMPORT_GROUP`). The progress and the cancel button of a running import are in the status line
+// of the main window. The rows of the report use import-row.blp.
+Adw.Window dialog {
+  title: _("Import");
+  modal: true;
+  hide-on-close: true;
+  default-width: 640;
+  default-height: 480;
+
+  content: Box {
+    orientation: vertical;
+
+    Adw.HeaderBar {}
+
+    Stack stack {
+      vexpand: true;
+
+      StackPage {
+        name: "mode";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          ScrolledWindow {
+            vexpand: true;
+            hscrollbar-policy: never;
+
+            child: Label sources {
+              wrap: true;
+              wrap-mode: word_char;
+              xalign: 0;
+              valign: start;
+            };
+          }
+
+          // Shows only for files in the library folder (IMP-050). Then the other two choices are off.
+          CheckButton adopt {
+            label: _("Keep the files where they are and add them to the library. vernicia changes no file.");
+            action-name: "import.mode";
+            action-target: "'adopt'";
+          }
+
+          Label reason {
+            visible: false;
+            wrap: true;
+            xalign: 0;
+          }
+
+          CheckButton copy {
+            label: _("Copy the files into the library. The originals stay where they are.");
+            action-name: "import.mode";
+            action-target: "'copy'";
+          }
+
+          CheckButton move {
+            label: _("Move the files into the library. vernicia deletes each original after it checked the copy.");
+            action-name: "import.mode";
+            action-target: "'move'";
+          }
+
+          Box {
+            halign: end;
+            spacing: 6;
+
+            Button {
+              label: _("Cancel");
+              action-name: "import.close";
+            }
+
+            Button {
+              label: _("Import");
+              action-name: "import.start";
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      StackPage {
+        name: "report";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label summary {
+            wrap: true;
+            xalign: 0;
+          }
+
+          ScrolledWindow {
+            vexpand: true;
+            hscrollbar-policy: never;
+
+            child: ListView report {
+              accessibility {
+                label: _("Import report");
+              }
+            };
+          }
+
+          Button {
+            label: _("Close Report");
+            halign: end;
+            action-name: "import.close";
+          }
+        };
+      }
+    }
+  };
+}

@@ -1,0 +1,7 @@
+# The cargo configuration of the distro builds: the crates come from the folder vendor/, which `cargo vendor` filled.
+# tools/build-distro.sh puts this file in .cargo/config.toml of the source copy. The Flatpak manifest does it again.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

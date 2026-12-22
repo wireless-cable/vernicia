@@ -1,0 +1,65 @@
+//! `failpoint!("name")`: a stop point for the crash tests of the IT tier.
+//!
+//! The macro expands to `#[cfg(feature = "it")]` code. The cfg applies to the crate that calls the macro, so a
+//! build of that crate without its feature `it` has no failpoint code and no failpoint name.
+//!
+//! Each crate that calls `failpoint!` must declare `it = []` in its `[features]`. Without it, the lint
+//! `unexpected_cfgs` warns at the macro, and the clippy gate (`-D warnings`) fails.
+//!
+//! With `it`, the process aborts at the failpoint when one of these names it:
+//!
+//! - The environment variable `VERNICIA_FAILPOINTS`, a comma-separated list. Use it for the main process.
+//! - An argument `--it-failpoint=<name>`. Use it for a helper: the helper starts with a cleared environment. The
+//!   parent adds [`arg`] to the helper command line.
+//!
+//! The process reads both once, at the first failpoint. Before the abort, it becomes not dumpable, so the abort
+//! writes no core dump.
+
+use std::sync::OnceLock;
+
+/// The environment variable that names the active failpoints.
+pub const ENV: &str = "VERNICIA_FAILPOINTS";
+/// The argument prefix that names an active failpoint.
+pub const ARG_PREFIX: &str = "--it-failpoint=";
+
+/// Aborts the process when the failpoint `name` is active. Compiles to nothing without the feature `it` of the
+/// crate that uses it.
+#[macro_export]
+macro_rules! failpoint {
+    ($name:literal) => {{
+        #[cfg(feature = "it")]
+        $crate::hit($name);
+    }};
+}
+
+/// The argument that activates the failpoint `name` in a helper.
+pub fn arg(name: &str) -> String {
+    format!("{ARG_PREFIX}{name}")
+}
+
+#[doc(hidden)]
+pub fn hit(name: &str) {
+    if active().iter().any(|n| n == name) {
+        eprintln!("failpoint {name}: abort");
+        let _ =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+        std::process::abort();
+    }
+}
+
+fn active() -> &'static [String] {
+    static ACTIVE: OnceLock<Vec<String>> = OnceLock::new();
+    ACTIVE.get_or_init(|| {
+        let env = std::env::var(ENV).unwrap_or_default();
+        let args = std::env::args_os().filter_map(|a| {
+            a.to_str()
+                .and_then(|a| a.strip_prefix(ARG_PREFIX))
+                .map(str::to_owned)
+        });
+        env.split(',')
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .chain(args)
+            .collect()
+    })
+}

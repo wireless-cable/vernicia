@@ -1,0 +1,38 @@
+[package]
+name = "vernicia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vernicia-proto.workspace = true
+vernicia-core.workspace = true
+vernicia-viewmodel.workspace = true
+vernicia-platform.workspace = true
+gtk4.workspace = true
+glib-unix.workspace = true
+libadwaita.workspace = true
+libshumate.workspace = true
+soup3.workspace = true
+gstreamer.workspace = true
+gst-plugin-gtk4.workspace = true
+atspi = { workspace = true, optional = true }
+
+[dev-dependencies]
+# `net::assert_no_route` for tests/it_no_route.rs, the fixture files of the import tests.
+vernicia-testkit.workspace = true
+# The sha256 of a crafted journal row in the import tests.
+sha2.workspace = true
+
+[features]
+# The tests of tools/test-it.sh: no route, private HOME.
+it = []
+# The AT-SPI tests of tools/test-ui.sh. They need a private session bus and a virtual X server.
+uitest = ["dep:atspi"]
+# The measuring hook of tools/test-perf.sh (src/perf.rs). It is off in each release build.
+perf = []
+
+[lints]
+workspace = true

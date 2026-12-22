@@ -1,0 +1,21 @@
+using Gtk 4.0;
+
+// One line of the import report (IMP-040). The glue sets the text and shows the button only for a line with the
+// action *Import anyway* (LIB-017).
+Box row {
+  spacing: 12;
+
+  Label text {
+    wrap: true;
+    wrap-mode: word_char;
+    xalign: 0;
+    hexpand: true;
+    selectable: true;
+  }
+
+  Button anyway {
+    label: _("Import Anyway");
+    valign: center;
+    action-name: "import.anyway";
+  }
+}

@@ -1,0 +1,136 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The main window. The glue adds one page to `stack` for each id of vm::PAGES.
+Adw.ApplicationWindow window {
+  title: _("vernicia");
+  default-width: 960;
+  default-height: 640;
+
+  content: Adw.ToastOverlay toast_overlay {
+  child: Box {
+    orientation: vertical;
+
+    Adw.HeaderBar {
+      title-widget: Adw.ViewSwitcher {
+        stack: stack;
+        policy: wide;
+      };
+
+      [end]
+      MenuButton main_menu_button {
+        icon-name: "open-menu-symbolic";
+        menu-model: main_menu;
+        primary: true;
+
+        accessibility {
+          label: _("Main menu");
+        }
+      }
+    }
+
+    Revealer error_revealer {
+      child: Box {
+        styles [
+          "error-line",
+        ]
+
+        Box {
+          orientation: vertical;
+          hexpand: true;
+
+          Label error_what {
+            wrap: true;
+            xalign: 0;
+          }
+
+          Label error_action {
+            wrap: true;
+            xalign: 0;
+          }
+        }
+
+        // A button with the property `label` takes its accessible name from that label and ignores the name below. A
+        // child label keeps the name.
+        Button {
+          valign: center;
+          action-name: "win.dismiss-error";
+
+          styles [
+            "text-button",
+          ]
+
+          child: Label {
+            label: _("Dismiss");
+          };
+
+          accessibility {
+            label: _("Dismiss the error message");
+          }
+        }
+      };
+    }
+
+    Adw.ViewStack stack {
+      vexpand: true;
+    }
+
+    Revealer status_revealer {
+      child: Box {
+        styles [
+          "status-line",
+        ]
+
+        Label status_label {}
+
+        ProgressBar status_progress {
+          hexpand: true;
+          valign: center;
+
+          accessibility {
+            labelled-by: status_label;
+          }
+        }
+
+        // A child label, as in the button above.
+        Button {
+          action-name: "win.cancel";
+
+          styles [
+            "text-button",
+          ]
+
+          child: Label {
+            label: _("Cancel");
+          };
+
+          accessibility {
+            label: _("Cancel the operation");
+          }
+        }
+      };
+    }
+  };
+  };
+}
+
+menu main_menu {
+  section {
+    item {
+      label: _("Import a Folder…");
+      action: "win.import-folder";
+    }
+
+    item {
+      label: _("Change Library Folder…");
+      action: "win.choose-library";
+    }
+  }
+
+  section {
+    item {
+      label: _("Move to Trash");
+      action: "win.trash";
+    }
+  }
+}

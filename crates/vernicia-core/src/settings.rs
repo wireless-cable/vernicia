@@ -1,0 +1,754 @@
+//! The settings file `$XDG_CONFIG_HOME/vernicia/settings.toml`: read, check and atomic write.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::OFlags;
+
+use serde::Serialize;
+
+use crate::log::escape;
+
+/// `custom_flags` takes the `c_int` value of the flag.
+const O_NONBLOCK: i32 = OFlags::NONBLOCK.bits() as i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Io,
+    Encode,
+}
+
+pub type Error = crate::error::Error<Kind>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportMode {
+    Copy,
+    Move,
+}
+
+/// The owner's answer to the model download offer. The offer shows only for `NotAsked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelConsent {
+    NotAsked,
+    Declined,
+    Accepted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Settings {
+    /// `None` until the owner chooses the library folder at the first start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_folder: Option<PathBuf>,
+    pub import_mode: ImportMode,
+    pub map_tiles: bool,
+    /// A URL template that `tile_url` accepts.
+    pub tile_server: String,
+    pub model_consent: ModelConsent,
+    pub faces: bool,
+    pub gpu: bool,
+    /// Raises the cap of the preload budget from 4 GiB to 8 GiB (SET-006).
+    pub use_more_memory: bool,
+    /// The limit of the thumbnail and preview caches together.
+    pub cache_limit_mib: u32,
+    /// `None` uses the language of the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+pub const DEFAULT_TILE_SERVER: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+/// A larger file is not read.
+pub const FILE_MAX: u64 = 64 * 1024;
+/// 64 MiB to 16 TiB.
+pub const CACHE_LIMIT_MIB: std::ops::RangeInclusive<u32> = 64..=16 * 1024 * 1024;
+/// More messages become one `Message::More`.
+pub const MESSAGES_MAX: usize = 20;
+/// The maximum length of a key from the file in a message, escaped.
+pub const KEY_MAX: usize = 64;
+pub const TILE_URL_MAX: usize = 2048;
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            library_folder: None,
+            import_mode: ImportMode::Copy,
+            map_tiles: true,
+            tile_server: DEFAULT_TILE_SERVER.to_owned(),
+            model_consent: ModelConsent::NotAsked,
+            faces: true,
+            gpu: true,
+            use_more_memory: false,
+            cache_limit_mib: 50 * 1024,
+            language: None,
+        }
+    }
+}
+
+/// Why a value got its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    WrongType,
+    NotAllowed,
+    Url(UrlError),
+}
+
+/// A problem of the settings file. `Display` gives the English text. The UI shows a translated text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// `key` is escaped and at most `KEY_MAX` bytes long.
+    BadValue {
+        key: String,
+        reason: Reason,
+    },
+    UnknownKey {
+        key: String,
+    },
+    NotToml,
+    TooLarge,
+    NotAFile,
+    Unreadable {
+        error: io::ErrorKind,
+    },
+    More {
+        count: usize,
+    },
+}
+
+impl fmt::Display for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const ALL: &str = "all settings use the default";
+        match self {
+            Self::BadValue { key, reason } => {
+                write!(
+                    f,
+                    "the setting {key} has a bad value ({reason:?}), the default is used"
+                )
+            }
+            Self::UnknownKey { key } => write!(f, "the setting {key} is unknown and is ignored"),
+            Self::NotToml => write!(f, "the settings file is not valid TOML, {ALL}"),
+            Self::TooLarge => write!(
+                f,
+                "the settings file is larger than {FILE_MAX} bytes, {ALL}"
+            ),
+            Self::NotAFile => write!(f, "the settings path is not a regular file, {ALL}"),
+            Self::Unreadable { error } => {
+                write!(f, "cannot read the settings file ({error}), {ALL}")
+            }
+            Self::More { count } => write!(f, "{count} more problems in the settings file"),
+        }
+    }
+}
+
+/// The result of a read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub settings: Settings,
+    /// At most `MESSAGES_MAX` messages, then one `Message::More`.
+    pub messages: Vec<Message>,
+}
+
+/// `$XDG_CONFIG_HOME/vernicia/settings.toml`, else `$HOME/.config/vernicia/settings.toml`. Empty and
+/// relative values are ignored, as the XDG base directory specification says.
+pub fn path_from(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    let config = absolute(xdg_config_home).or_else(|| absolute(home).map(|h| h.join(".config")))?;
+    Some(config.join("vernicia").join("settings.toml"))
+}
+
+/// The settings path of this process environment.
+pub fn path() -> Option<PathBuf> {
+    path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn defaults_with(message: Message) -> Loaded {
+    Loaded {
+        settings: Settings::default(),
+        messages: vec![message],
+    }
+}
+
+/// Reads and checks TOML text. Never fails: each bad value gets its default and a message.
+pub fn parse(text: &str) -> Loaded {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return defaults_with(Message::NotToml);
+    };
+    let mut s = Settings::default();
+    let mut messages = Vec::new();
+    for (key, value) in &table {
+        let checked = match key.as_str() {
+            "library_folder" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
+                let p = PathBuf::from(v);
+                if p.is_absolute() && !v.contains('\0') {
+                    s.library_folder = Some(p);
+                    Ok(())
+                } else {
+                    Err(Reason::NotAllowed)
+                }
+            }),
+            "import_mode" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
+                s.import_mode = match v {
+                    "copy" => ImportMode::Copy,
+                    "move" => ImportMode::Move,
+                    _ => return Err(Reason::NotAllowed),
+                };
+                Ok(())
+            }),
+            "map_tiles" => boolean(value, &mut s.map_tiles),
+            "tile_server" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
+                tile_url(v).map_err(Reason::Url)?;
+                s.tile_server = v.to_owned();
+                Ok(())
+            }),
+            "model_consent" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
+                s.model_consent = match v {
+                    "not_asked" => ModelConsent::NotAsked,
+                    "declined" => ModelConsent::Declined,
+                    "accepted" => ModelConsent::Accepted,
+                    _ => return Err(Reason::NotAllowed),
+                };
+                Ok(())
+            }),
+            "faces" => boolean(value, &mut s.faces),
+            "gpu" => boolean(value, &mut s.gpu),
+            "use_more_memory" => boolean(value, &mut s.use_more_memory),
+            "cache_limit_mib" => value.as_integer().ok_or(Reason::WrongType).and_then(|v| {
+                s.cache_limit_mib = u32::try_from(v)
+                    .ok()
+                    .filter(|v| CACHE_LIMIT_MIB.contains(v))
+                    .ok_or(Reason::NotAllowed)?;
+                Ok(())
+            }),
+            "language" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
+                if !language_ok(v) {
+                    return Err(Reason::NotAllowed);
+                }
+                s.language = Some(v.to_owned());
+                Ok(())
+            }),
+            _ => {
+                messages.push(Message::UnknownKey {
+                    key: escape(key.as_bytes(), KEY_MAX),
+                });
+                continue;
+            }
+        };
+        if let Err(reason) = checked {
+            messages.push(Message::BadValue {
+                key: escape(key.as_bytes(), KEY_MAX),
+                reason,
+            });
+        }
+    }
+    if messages.len() > MESSAGES_MAX {
+        let count = messages.len() - MESSAGES_MAX;
+        messages.truncate(MESSAGES_MAX);
+        messages.push(Message::More { count });
+    }
+    Loaded {
+        settings: s,
+        messages,
+    }
+}
+
+fn boolean(value: &toml::Value, store: &mut bool) -> Result<(), Reason> {
+    *store = value.as_bool().ok_or(Reason::WrongType)?;
+    Ok(())
+}
+
+/// A locale name such as `zh_TW`, `zh_TW.UTF-8` or `sr@latin`. No path separator.
+fn language_ok(v: &str) -> bool {
+    (1..=35).contains(&v.len())
+        && !v.starts_with('.')
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+}
+
+/// Why `tile_url` refused a tile server URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlError {
+    TooLong,
+    /// A character that is not printable ASCII, a space or a `#`.
+    Character,
+    Scheme,
+    Userinfo,
+    Host,
+    Port,
+    /// A placeholder outside the path and the query, a missing or repeated `{z}`, `{x}` or `{y}`, or another
+    /// brace.
+    Placeholder,
+    /// `http` is allowed only for a loopback host.
+    HttpNotLoopback,
+}
+
+/// The parts of a tile server URL that the network allowlist needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileUrl {
+    pub https: bool,
+    /// Lower case. An IPv6 address has no brackets.
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+/// Checks a tile server URL template: `https://host[:port]/path[?query]` with `{z}`, `{x}` and `{y}` in
+/// the path or the query. `http` is allowed for 127.0.0.0/8, `::1` and `localhost`.
+///
+/// The check is on the raw string. The map code must put z, x and y into this raw string, never into a string
+/// after percent-decoding: a decoded `%7B` would be a `{` that this check did not see.
+pub fn tile_url(v: &str) -> Result<TileUrl, UrlError> {
+    if v.len() > TILE_URL_MAX {
+        return Err(UrlError::TooLong);
+    }
+    if !v.bytes().all(|b| b.is_ascii_graphic()) || v.contains('#') {
+        return Err(UrlError::Character);
+    }
+    let (https, rest) = if let Some(r) = v.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = v.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(UrlError::Scheme);
+    };
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(split);
+    if authority.contains('@') {
+        return Err(UrlError::Userinfo);
+    }
+    if authority.contains(['{', '}']) {
+        return Err(UrlError::Placeholder);
+    }
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (h, after) = r.split_once(']').ok_or(UrlError::Host)?;
+        h.parse::<Ipv6Addr>().map_err(|_| UrlError::Host)?;
+        (h, after)
+    } else {
+        let at = authority.find(':').unwrap_or(authority.len());
+        let (h, after) = authority.split_at(at);
+        let name_ok = !h.is_empty()
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+        if !name_ok {
+            return Err(UrlError::Host);
+        }
+        (h, after)
+    };
+    let port = match port {
+        "" => None,
+        p => Some(
+            p.strip_prefix(':')
+                .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|d| d.parse::<u16>().ok())
+                .filter(|&d| d != 0)
+                .ok_or(UrlError::Port)?,
+        ),
+    };
+    // A parse, not a removal: removing `{z}` from `{{z}x}` leaves a new `{x}`.
+    const PLACEHOLDERS: [&str; 3] = ["{z}", "{x}", "{y}"];
+    let mut seen = [false; 3];
+    let mut rest = tail;
+    while let Some(i) = rest.find(['{', '}']) {
+        rest = &rest[i..];
+        let k = PLACEHOLDERS
+            .iter()
+            .position(|p| rest.starts_with(p))
+            .ok_or(UrlError::Placeholder)?;
+        if std::mem::replace(&mut seen[k], true) {
+            return Err(UrlError::Placeholder);
+        }
+        rest = &rest[PLACEHOLDERS[k].len()..];
+    }
+    if seen.contains(&false) {
+        return Err(UrlError::Placeholder);
+    }
+    let host = host.to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+        || host.parse::<Ipv6Addr>().is_ok_and(|a| a.is_loopback());
+    if !https && !loopback {
+        return Err(UrlError::HttpNotLoopback);
+    }
+    Ok(TileUrl { https, host, port })
+}
+
+/// Reads and checks the file. A missing file gives the defaults and no message. A path that is not a
+/// regular file, or a file that cannot be read, gives the defaults and a message. A symlink is followed.
+pub fn load(path: &Path) -> Loaded {
+    let file = match OpenOptions::new()
+        .read(true)
+        // An open of a FIFO does not wait for a writer.
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return parse(""),
+        Err(e) => return defaults_with(Message::Unreadable { error: e.kind() }),
+    };
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return defaults_with(Message::NotAFile),
+        Err(e) => return defaults_with(Message::Unreadable { error: e.kind() }),
+    }
+    let mut text = String::new();
+    match file.take(FILE_MAX + 1).read_to_string(&mut text) {
+        Ok(n) if n as u64 > FILE_MAX => defaults_with(Message::TooLarge),
+        Ok(_) => parse(&text),
+        Err(e) => defaults_with(Message::Unreadable { error: e.kind() }),
+    }
+}
+
+/// Makes each temp name of this process unique, so that two saves never share a temp file.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes the file atomically: a temp file in the same folder, fsync, rename, fsync of the folder.
+/// A missing folder gets mode 0700. The file gets mode 0600.
+pub fn save(path: &Path, settings: &Settings) -> Result<(), Error> {
+    let io_err = |what: &str, p: &Path, e: io::Error| {
+        Error::new(Kind::Io, format!("{what} {}: {e}", p.display()))
+    };
+    let text = toml::to_string(settings)
+        .map_err(|e| Error::new(Kind::Encode, format!("cannot encode the settings: {e}")))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::new(Kind::Io, format!("{} has no file name", path.display())))?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io_err("cannot create", dir, e))?;
+    // A name that exists belongs to another writer or to a crashed run. It is never removed here.
+    let (tmp, file) = loop {
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = dir.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            r => break (tmp, r),
+        }
+    };
+    let result = file
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| io_err("cannot write", &tmp, e))
+        .and_then(|()| fs::rename(&tmp, path).map_err(|e| io_err("cannot rename to", path, e)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io_err("cannot sync", dir, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_safe() {
+        let s = Settings::default();
+        assert_eq!(s.import_mode, ImportMode::Copy);
+        assert!(s.map_tiles);
+        assert!(s.faces);
+        assert!(s.gpu);
+        assert!(!s.use_more_memory, "SET-006: the default is off");
+        assert_eq!(
+            s.model_consent,
+            ModelConsent::NotAsked,
+            "no download before the owner agrees"
+        );
+        assert_eq!(s.tile_server, DEFAULT_TILE_SERVER);
+        assert_eq!(s.cache_limit_mib, 51200);
+    }
+
+    #[test]
+    fn empty_text_gives_defaults_and_no_message() {
+        assert_eq!(
+            parse(""),
+            Loaded {
+                settings: Settings::default(),
+                messages: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn good_values_are_read() {
+        let l = parse(
+            r#"
+library_folder = "/users/u/Pictures/vernicia"
+import_mode = "move"
+map_tiles = false
+tile_server = "http://127.0.0.1:8080/{z}/{x}/{y}.png"
+model_consent = "declined"
+faces = false
+gpu = false
+use_more_memory = true
+cache_limit_mib = 512
+language = "zh_TW"
+"#,
+        );
+        assert_eq!(l.messages, vec![]);
+        let s = l.settings;
+        assert_eq!(
+            s.library_folder.as_deref(),
+            Some(Path::new("/users/u/Pictures/vernicia"))
+        );
+        assert_eq!(s.import_mode, ImportMode::Move);
+        assert!(!s.map_tiles && !s.faces && !s.gpu);
+        assert!(s.use_more_memory);
+        assert_eq!(s.model_consent, ModelConsent::Declined);
+        assert_eq!(s.tile_server, "http://127.0.0.1:8080/{z}/{x}/{y}.png");
+        assert_eq!(s.cache_limit_mib, 512);
+        assert_eq!(s.language.as_deref(), Some("zh_TW"));
+    }
+
+    #[test]
+    fn each_bad_value_gets_its_default_and_a_message() {
+        let cases = [
+            "library_folder = \"relative/path\"",
+            "library_folder = 3",
+            "import_mode = \"delete\"",
+            "map_tiles = \"yes\"",
+            "tile_server = \"ftp://x/{z}/{x}/{y}\"",
+            "tile_server = \"https://x/tiles.png\"",
+            "model_consent = true",
+            "model_consent = \"yes\"",
+            "faces = \"on\"",
+            "gpu = []",
+            "cache_limit_mib = -1",
+            "cache_limit_mib = 99999999999",
+            "cache_limit_mib = 1",
+            "cache_limit_mib = 1.5",
+            "language = \"../../etc\"",
+            "language = \"\"",
+        ];
+        for case in cases {
+            let l = parse(case);
+            assert_eq!(l.settings, Settings::default(), "{case}");
+            assert_eq!(l.messages.len(), 1, "{case}: {:?}", l.messages);
+            let key = case.split(' ').next().unwrap();
+            assert!(
+                matches!(&l.messages[0], Message::BadValue { key: k, .. } if k == key),
+                "{case}: {:?}",
+                l.messages
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_other_values() {
+        let l = parse("gpu = \"no\"\nfaces = false");
+        assert!(l.settings.gpu);
+        assert!(!l.settings.faces);
+        assert_eq!(l.messages.len(), 1);
+    }
+
+    #[test]
+    fn text_that_is_not_toml_gives_defaults_and_a_message() {
+        let l = parse("gpu = = false\n\u{0}");
+        assert_eq!(l.settings, Settings::default());
+        assert_eq!(l.messages.len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_key_gives_a_message() {
+        let l = parse("colour = \"red\"");
+        assert_eq!(l.settings, Settings::default());
+        assert_eq!(l.messages.len(), 1);
+        assert_eq!(
+            l.messages,
+            [Message::UnknownKey {
+                key: "colour".into()
+            }]
+        );
+        assert_eq!(
+            l.messages[0].to_string(),
+            "the setting colour is unknown and is ignored"
+        );
+    }
+
+    #[test]
+    fn a_message_escapes_the_file_text() {
+        let key = format!("\"a\\u001b[31m{}\" = 1", "k".repeat(100));
+        let l = parse(&key);
+        let text = l.messages[0].to_string();
+        assert!(!text.chars().any(char::is_control), "{text}");
+        let Message::UnknownKey { key } = &l.messages[0] else {
+            panic!("{:?}", l.messages)
+        };
+        assert!(
+            key.starts_with("a\\u{1b}[31m") && key.len() <= KEY_MAX,
+            "{key}"
+        );
+    }
+
+    #[test]
+    fn messages_are_capped_at_20_then_one_more() {
+        let text: String = (0..30).map(|i| format!("unknown_{i:02} = 1\n")).collect();
+        let l = parse(&text);
+        assert_eq!(l.messages.len(), 21);
+        assert_eq!(l.messages[20], Message::More { count: 10 });
+    }
+
+    #[test]
+    fn tile_server_good_urls() {
+        for url in [
+            "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            "https://a.example:8443/t/{z}/{x}/{y}?key=1",
+            "https://tiles.example/x?z={z}&x={x}&y={y}",
+            "http://127.0.0.1:8080/{z}/{x}/{y}.png",
+            "http://127.9.9.9/{z}/{x}/{y}.png",
+            "http://localhost:1/{z}/{x}/{y}",
+            "http://[::1]:8080/{z}/{x}/{y}",
+            "https://[2001:db8::1]/{z}/{x}/{y}",
+        ] {
+            let l = parse(&format!("tile_server = \"{url}\""));
+            assert!(l.messages.is_empty(), "{url}: {:?}", l.messages);
+            assert_eq!(l.settings.tile_server, url);
+        }
+    }
+
+    #[test]
+    fn tile_server_bad_urls() {
+        for url in [
+            "ftp://x/{z}/{x}/{y}",
+            "https://x/tiles.png",
+            "http://tile.example/{z}/{x}/{y}",
+            "http://10.0.0.1/{z}/{x}/{y}",
+            "https://user:pw@tile.example/{z}/{x}/{y}",
+            "https://@tile.example/{z}/{x}/{y}",
+            "https:///{z}/{x}/{y}",
+            "https://:443/{z}/{x}/{y}",
+            "https://tïle.example/{z}/{x}/{y}",
+            "https://{z}.example/{z}/{x}/{y}",
+            "https://t.example:{x}/{z}/{x}/{y}",
+            "https://t.example/{z}/{x}/{y}#{x}",
+            "https://t.example/{z}/{x}/{y}/{w}",
+            "https://t.example:99999/{z}/{x}/{y}",
+            "https://t.example/{z}/{x}/{y} x",
+            "https://[::1/{z}/{x}/{y}",
+        ] {
+            let l = parse(&format!("tile_server = \"{url}\""));
+            assert_eq!(l.settings.tile_server, DEFAULT_TILE_SERVER, "{url}");
+            assert!(
+                matches!(
+                    &l.messages[..],
+                    [Message::BadValue {
+                        reason: Reason::Url(_),
+                        ..
+                    }]
+                ),
+                "{url}: {:?}",
+                l.messages
+            );
+        }
+    }
+
+    /// Each `{` starts one of `{z}`, `{x}` and `{y}`, and each placeholder comes once. A removal of the
+    /// placeholders must not leave a new placeholder or a brace that the check does not see.
+    #[test]
+    fn tile_url_placeholders_parse() {
+        for url in [
+            "https://a/{{z}x}/{y}",
+            "https://a/{{z}}/{x}/{y}",
+            "https://a/{x{z}}/{y}",
+            "https://a/{z}/{x}/{y}/{z}",
+            "https://a/{z}/{x}/{y}}",
+            "https://a/{z}/{x}/{y}{",
+            "https://a/}{z}/{x}/{y}",
+            "https://a/{z}/{x}/{Y}",
+            "https://a/{z}/{x}/{y",
+        ] {
+            assert_eq!(tile_url(url), Err(UrlError::Placeholder), "{url}");
+        }
+        // Control: the placeholders in another order, next to each other, and in the query.
+        for url in [
+            "https://a/{y}/{x}/{z}",
+            "https://a/{z}{x}{y}",
+            "https://a/t?{z}&{x}&{y}",
+        ] {
+            assert!(tile_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn tile_url_exposes_the_host() {
+        let t = tile_url("https://Tile.Example:8443/{z}/{x}/{y}.png").unwrap();
+        assert_eq!(
+            t,
+            TileUrl {
+                https: true,
+                host: "tile.example".into(),
+                port: Some(8443)
+            }
+        );
+        assert_eq!(tile_url("http://[::1]/{z}/{x}/{y}").unwrap().host, "::1");
+        assert_eq!(tile_url("https://u@h/{z}/{x}/{y}"), Err(UrlError::Userinfo));
+        assert_eq!(
+            tile_url("http://h.example/{z}/{x}/{y}"),
+            Err(UrlError::HttpNotLoopback)
+        );
+    }
+
+    #[test]
+    fn path_uses_xdg_config_home() {
+        assert_eq!(
+            path_from(Some("/x/cfg".into()), Some("/users/u".into())),
+            Some(PathBuf::from("/x/cfg/vernicia/settings.toml"))
+        );
+    }
+
+    #[test]
+    fn path_falls_back_to_home() {
+        for xdg in [None, Some("".into()), Some("relative".into())] {
+            assert_eq!(
+                path_from(xdg, Some("/users/u".into())),
+                Some(PathBuf::from("/users/u/.config/vernicia/settings.toml"))
+            );
+        }
+        assert_eq!(path_from(None, None), None);
+        assert_eq!(path_from(None, Some("rel".into())), None);
+    }
+
+    #[test]
+    fn written_text_reads_back_equal() {
+        let s = Settings {
+            library_folder: Some("/p".into()),
+            import_mode: ImportMode::Move,
+            language: Some("en".into()),
+            ..Settings::default()
+        };
+        let text = toml::to_string(&s).unwrap();
+        assert_eq!(
+            parse(&text),
+            Loaded {
+                settings: s,
+                messages: vec![]
+            }
+        );
+    }
+}

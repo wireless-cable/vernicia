@@ -1,0 +1,58 @@
+# The Flatpak of vernicia on the GNOME runtime. tools/build-distro.sh puts the APP_ID of
+# crates/vernicia/src/main.rs and the GNOME version of the script in place of the markers, copies the source and
+# the vendored crates next to this file and builds it. The build has no network. The Rust compiler is the rust-stable
+# extension of the SDK: a Flatpak build cannot use rustup.
+id: '@APP_ID@'
+runtime: org.gnome.Platform
+runtime-version: '@GNOME@'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: vernicia
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+cleanup:
+  - /include
+  - /lib/pkgconfig
+modules:
+  # libshumate needs protobuf-c. The GNOME SDK has neither.
+  - name: protobuf-c
+    config-opts:
+      - --disable-protoc
+    sources:
+      - type: archive
+        url: https://github.com/protobuf-c/protobuf-c/releases/download/v1.5.2/protobuf-c-1.5.2.tar.gz
+        sha256: e2c86271873a79c92b58fef7ebf8de1aa0df4738347a8bd5d4e65a80a16d0d24
+  - name: libshumate
+    buildsystem: meson
+    config-opts:
+      - -Dgir=false
+      - -Dvapi=false
+      - -Dgtk_doc=false
+      - -Ddemos=false
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/libshumate/1.7/libshumate-1.7.1.tar.xz
+        sha256: 5316878f7d6a2124d8d53bdd3a34b3656f1c2337b2082aa59ed667969c0bd8f4
+  - name: vernicia
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/vernicia/cargo-home
+    build-commands:
+      - install -D packaging/flatpak-cargo.toml .cargo/config.toml
+      - sh packaging/versions.sh
+      - cargo build --workspace --locked --offline
+      - cargo test --workspace --locked --offline
+      # The IT tier. tools/test-it.sh needs `ip` and a nested user namespace, and the build sandbox has neither. The
+      # sandbox gives the same isolation: a network namespace with only loopback, and no socket of the host in /run.
+      - DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/no-system-bus cargo test --workspace --features it --locked --offline
+      - cargo build --workspace --locked --offline --release
+      - install -D -t /app/bin target/release/vernicia target/release/vernicia-helper target/release/vernicia-helper-heif target/release/vernicia-helper-video
+    sources:
+      - type: dir
+        path: src

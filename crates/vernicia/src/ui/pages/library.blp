@@ -1,0 +1,184 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The library page. The glue shows the child of `page` that `vm::library::Page::child` names. PAGE_LOOK in
+// src/main.rs gives the title and the icon. The marks of the grid cells are in grid-marks.blp.
+Stack page {
+  accessibility {
+    label: _("Library page");
+  }
+
+  StackPage {
+    name: "choose";
+
+    child: Adw.StatusPage {
+      title: _("Choose a Library Folder");
+      description: _("vernicia keeps your photos and videos in one folder. The folder can be empty or can hold folders by date.");
+
+      child: Box {
+        orientation: vertical;
+        halign: center;
+        spacing: 12;
+
+        // The glue sets the label: it names the proposed folder.
+        Button use_default {
+          action-name: "win.use-default-library";
+
+          styles [
+            "pill",
+            "suggested-action",
+          ]
+        }
+
+        Button {
+          label: _("Choose Another Folder…");
+          action-name: "win.choose-library";
+
+          styles [
+            "pill",
+          ]
+        }
+      };
+    };
+  }
+
+  StackPage {
+    name: "opening";
+
+    // The glue sets the description while a migration of the database runs.
+    child: Adw.StatusPage opening {
+      title: _("Opening the Library…");
+    };
+  }
+
+  // A lost database (LIB-048). The glue sets the title, the description and the labels from the offer. Its actions are
+  // in a group of this page only (`vm::library::LOST_GROUP`).
+  StackPage {
+    name: "lost";
+
+    child: Adw.StatusPage lost_page {
+      icon-name: "dialog-warning-symbolic";
+
+      child: Box {
+        orientation: vertical;
+        halign: center;
+        spacing: 12;
+
+        Button lost_rebuild {
+          action-name: "lost.rebuild";
+
+          styles [
+            "pill",
+            "suggested-action",
+          ]
+        }
+
+        // Only when an earlier rebuild could not read some files.
+        Button lost_finish {
+          action-name: "lost.finish";
+
+          styles [
+            "pill",
+          ]
+        }
+
+        Button lost_decline {
+          action-name: "lost.decline";
+
+          styles [
+            "pill",
+          ]
+        }
+      };
+    };
+  }
+
+  StackPage {
+    name: "empty";
+
+    child: Adw.StatusPage {
+      description: _("No photos yet.");
+    };
+  }
+
+  StackPage {
+    name: "grid";
+
+    child: Box {
+      orientation: vertical;
+
+      ScrolledWindow {
+        vexpand: true;
+        hscrollbar-policy: never;
+
+        child: GridView grid_view {
+          // GTK makes about 32 rows of this many cells at once. The glue sets the columns that fit (`fit_columns`).
+          max-columns: 1;
+          enable-rubberband: true;
+
+          accessibility {
+            label: _("Photos and videos by date, newest first");
+          }
+        };
+      }
+
+      Label selection_label {
+        xalign: 0;
+
+        styles [
+          "status-line",
+        ]
+      }
+    };
+  }
+
+  // The viewer (VIEW-020): the picture and the metadata panel (VIEW-022). The glue copies the state of the viewer
+  // of the grid model into these widgets.
+  StackPage {
+    name: "viewer";
+
+    child: Box {
+      Box {
+        orientation: vertical;
+        hexpand: true;
+
+        Button {
+          label: _("Back to the Grid");
+          halign: start;
+          action-name: "win.viewer-close";
+        }
+
+        // The zoom (VIEW-020) makes the picture larger than the view: the scrolled window pans it. At the fit, the
+        // picture fills the view.
+        ScrolledWindow viewer_scroll {
+          vexpand: true;
+          hexpand: true;
+
+          child: Picture viewer_picture {
+            focusable: true;
+            content-fit: contain;
+            can-shrink: true;
+          };
+        }
+      }
+
+      ScrolledWindow {
+        width-request: 280;
+        hscrollbar-policy: never;
+
+        child: Label viewer_panel {
+          xalign: 0;
+          yalign: 0;
+          wrap: true;
+          // A long word from the database breaks at any character, so the panel keeps its width.
+          wrap-mode: word_char;
+          selectable: true;
+
+          styles [
+            "viewer-panel",
+          ]
+        };
+      }
+    };
+  }
+}

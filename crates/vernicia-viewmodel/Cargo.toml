@@ -1,0 +1,16 @@
+[package]
+name = "vernicia-viewmodel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No gtk4, libadwaita, libshumate or gdk, and no vernicia-platform or vernicia-proto: tests/deps.rs checks this. gio
+# (with its glib) for the list model of the grid.
+[dependencies]
+vernicia-core.workspace = true
+gio.workspace = true
+
+[lints]
+workspace = true

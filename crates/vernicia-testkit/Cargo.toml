@@ -1,0 +1,24 @@
+[package]
+name = "vernicia-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vernicia-proto.workspace = true
+vernicia-core.workspace = true
+vernicia-failpoint.workspace = true
+# The fixture maker: PNG and JPEG encode, and the EXIF block of a JPEG.
+image.workspace = true
+kamadak-exif.workspace = true
+# The check of mkreflib: the hash of a file against its row.
+sha2.workspace = true
+
+[features]
+# The tests of tools/test-it.sh: the fake HTTP server on loopback and the guard for public hosts.
+it = []
+
+[lints]
+workspace = true
