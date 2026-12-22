@@ -90,10 +90,11 @@ fn media(dir: &Path, out: &mut Vec<PathBuf>) {
                          mov mkv avi webm 3gp xmp db db-wal db-shm sqlite sqlite3 ";
     for e in std::fs::read_dir(dir).unwrap() {
         let (path, kind) = e.map(|e| (e.path(), e.file_type().unwrap())).unwrap();
-        // The build output and the data of git are not files of the repository.
+        // The build output, the data of git and the crates of `cargo vendor` are not files of the repository.
         if path
             .file_name()
             .is_some_and(|n| n == "target" || n == ".git")
+            || path == root().join("vendor")
         {
             continue;
         }

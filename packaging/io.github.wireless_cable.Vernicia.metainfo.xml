@@ -37,4 +37,11 @@
     <kernel version="6.12" compare="ge">Linux</kernel>
   </requires>
   <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-23">
+      <description>
+        <p>The first release: import, photo grid, viewer, trash and recovery of the database.</p>
+      </description>
+    </release>
+  </releases>
 </component>
