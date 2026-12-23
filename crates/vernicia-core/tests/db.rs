@@ -2145,7 +2145,7 @@ fn free_space_child() {
     let big = fs_root.join("big");
     v1_library(&big, 4096, 24);
     let e = open(&big).err().expect("refused");
-    assert_eq!(e.kind, Kind::Io, "{e}");
+    assert_eq!(e.kind, Kind::Full, "{e}");
     assert!(e.to_string().contains("spare bytes"), "{e}");
     assert_eq!(user_version(&raw(&big)).unwrap(), 1);
     assert!(
@@ -2154,6 +2154,19 @@ fn free_space_child() {
             .join("vernicia-v1.db")
             .exists()
     );
+    // LIB-048: a damaged database, and too little space for the copy of the check. The file and the folder stay.
+    let damaged = fs_root.join("damaged");
+    v1_library(&damaged, 4096, 30);
+    let mut b = fs::read(db_path(&damaged)).unwrap();
+    b[100..4096].fill(0xff);
+    fs::write(db_path(&damaged), &b).unwrap();
+    let e = open(&damaged).err().expect("no space for the copy");
+    assert_eq!(e.kind, Kind::Full, "{e}");
+    assert_eq!(fs::read(db_path(&damaged)).unwrap(), b);
+    assert!(!damaged.join(DIR).join("check").exists());
+    // Control: with free space, the same database is damaged.
+    fs::remove_dir_all(&big).unwrap();
+    assert_eq!(open(&damaged).err().unwrap().kind, Kind::Corrupt);
     println!("free space child: ok");
 }
 
@@ -2758,6 +2771,196 @@ fn only_a_missing_database_is_lost() {
         let e = Db::open_with(&gone, &state(), how, &|| ()).err().unwrap();
         assert_eq!(e.kind, Kind::NoLibrary);
         assert!(!gone.exists());
+    }
+}
+
+/// A stop in the change of a new database to WAL leaves one page and its journal. The library opens as a new one, for each
+/// way to open it. Controls (B7): the same journal next to a database with tables is refused, and so is a journal that
+/// says that the file had a page before.
+#[test]
+fn a_stop_in_the_first_write_of_a_database_is_no_dead_end() {
+    use db::How::{Existing, New, Rebuild};
+    let side = |lib: &Path| lib.join(DIR).join(format!("{FILE}-journal"));
+    // The header of a journal: the magic number, no page, a random number, the pages before, sector and page size.
+    let journal = |pages: u32| {
+        let mut j = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        for v in [0, 7, pages, 512, 4096] {
+            j.extend(v.to_be_bytes());
+        }
+        j.resize(512, 0);
+        j
+    };
+    let page = |lib: &Path| {
+        let _ = fs::remove_file(db_path(lib));
+        let c = Connection::open(db_path(lib)).unwrap();
+        c.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+        drop(c);
+        assert_eq!(fs::metadata(db_path(lib)).unwrap().len(), 4096);
+    };
+    for (i, how) in [New, Existing, Rebuild].into_iter().enumerate() {
+        let lib = checked_library(&format!("unmade-{i}"));
+        page(&lib);
+        fs::write(side(&lib), journal(0)).unwrap();
+        let db = Db::open_with(&lib, &state(), how, &|| ()).expect("a new library");
+        let items = "SELECT count(*) FROM item";
+        let n = db.reader().unwrap().query_row(items, [], |r| r.get(0));
+        assert_eq!(n, Ok(0i64));
+        assert!(!side(&lib).exists());
+    }
+    for (name, pages) in [("tables", 0), ("pages", 1)] {
+        let lib = checked_library(&format!("unmade-{name}"));
+        if name == "pages" {
+            page(&lib);
+        }
+        let before = fs::read(db_path(&lib)).unwrap();
+        fs::write(side(&lib), journal(pages)).unwrap();
+        let e = Db::open_at(&lib, &state()).err().expect(name);
+        assert_eq!(e.kind, Kind::Unsafe, "{name}: {e}");
+        assert_eq!(fs::read(db_path(&lib)).unwrap(), before, "{name}");
+    }
+}
+
+/// B7: a new library has one page in the database file and all its rows in the `-wal`. A journal that says that the file
+/// had no page before is refused then: the roll back would make SQLite delete the `-wal`. No file changes. Control:
+/// with no journal, the rows are there.
+#[test]
+fn a_planted_journal_does_not_drop_the_rows_of_the_wal() {
+    let lib = library("planted-journal");
+    let from = library("planted-journal-from");
+    fs::create_dir(lib.join(DIR)).unwrap();
+    fs::create_dir(from.join(DIR)).unwrap();
+    let c = raw(&from);
+    c.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; BEGIN; {} PRAGMA user_version = {}; \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) \
+         INSERT INTO tag (name) SELECT 't' || i FROM n; COMMIT",
+        MIGRATIONS.concat(),
+        latest()
+    ))
+    .unwrap();
+    let file = |lib: &Path, suffix: &str| lib.join(DIR).join(format!("{FILE}{suffix}"));
+    // The copy of an open database is the state after a kill.
+    for suffix in ["", "-wal"] {
+        fs::copy(file(&from, suffix), file(&lib, suffix)).unwrap();
+    }
+    drop(c);
+    assert_eq!(fs::metadata(db_path(&lib)).unwrap().len(), 4096);
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    for v in [0u32, 7, 0, 512, 4096] {
+        journal.extend(v.to_be_bytes());
+    }
+    journal.resize(512, 0);
+    fs::write(file(&lib, "-journal"), journal).unwrap();
+    let before = ["", "-wal"].map(|s| fs::read(file(&lib, s)).unwrap());
+    let e = open(&lib).err().expect("refused");
+    assert_eq!(e.kind, Kind::Unsafe, "{e}");
+    assert_eq!(
+        ["", "-wal"].map(|s| fs::read(file(&lib, s)).unwrap()),
+        before
+    );
+    fs::remove_file(file(&lib, "-journal")).unwrap();
+    let db = open(&lib).expect("the control");
+    let tags = "SELECT count(*) FROM tag";
+    let n = db.reader().unwrap().query_row(tags, [], |r| r.get(0));
+    assert_eq!(n, Ok(50i64));
+}
+
+/// LIB-048: an open of a good database deletes the copy that a killed check left. While another check runs, and thus
+/// holds the lock of `.vernicia`, the copy stays.
+#[test]
+fn an_open_removes_the_copy_of_a_killed_check() {
+    let lib = checked_library("old-check");
+    let check = lib.join(DIR).join("check");
+    fs::create_dir(&check).unwrap();
+    fs::write(check.join("copy.db"), b"old").unwrap();
+    fs::write(check.join("copy.db-wal"), b"old").unwrap();
+    let lock = fs::File::open(lib.join(DIR)).unwrap();
+    lock.lock().unwrap();
+    drop(open(&lib).unwrap());
+    assert!(check.join("copy.db").exists(), "a check runs");
+    drop(lock);
+    drop(open(&lib).unwrap());
+    assert!(!check.exists());
+}
+
+/// LIB-048: `How::Rebuild` never moves a file that is not damaged. A lock of another program, a file with no permission,
+/// a newer version, a database of another program and a symlink give their own error, also when a page of the newer or
+/// the foreign database is damaged. No file changes and no folder `rebuild` shows. Control: the same page of a vernicia
+/// database is `Corrupt`, and `How::Rebuild` sets that file aside.
+#[test]
+fn only_a_damaged_file_is_set_aside() {
+    use db::How::{Existing, Rebuild};
+    let header = |f: &Path, at: usize, v: u32| {
+        let mut b = fs::read(f).unwrap();
+        b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        fs::write(f, b).unwrap();
+    };
+    // The first page after the file header: the page of the schema.
+    let schema = |f: &Path| {
+        let mut b = fs::read(f).unwrap();
+        b[100..4096].fill(0xff);
+        fs::write(f, b).unwrap();
+    };
+    // The offsets of the version and of the application id in the file header.
+    const VERSION: usize = 60;
+    const APP: usize = 68;
+    for (name, want) in [
+        ("locked", Kind::Sqlite),
+        ("no-permission", Kind::Unsafe),
+        ("symlink", Kind::Unsafe),
+        ("newer", Kind::Newer),
+        ("newer-damaged", Kind::Newer),
+        ("foreign", Kind::Foreign),
+        ("foreign-damaged", Kind::Foreign),
+        ("no-id-damaged", Kind::Foreign),
+        ("control", Kind::Corrupt),
+    ] {
+        let lib = checked_library(&format!("aside-{name}"));
+        let f = db_path(&lib);
+        let mut lock = None;
+        match name {
+            "locked" => {
+                // No WAL mode: a lock for a write then keeps the readers away.
+                let c = Connection::open(&f).unwrap();
+                c.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+                    .unwrap();
+                lock = Some(c);
+            }
+            "no-permission" => {
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "symlink" => {
+                fs::rename(&f, lib.join("real.db")).unwrap();
+                std::os::unix::fs::symlink(lib.join("real.db"), &f).unwrap();
+            }
+            "newer" | "newer-damaged" => header(&f, VERSION, latest() as u32 + 1),
+            "foreign" | "foreign-damaged" => header(&f, APP, 7),
+            "no-id-damaged" => {
+                header(&f, APP, 0);
+                header(&f, VERSION, 0);
+            }
+            _ => {}
+        }
+        if name.ends_with("damaged") || name == "control" {
+            schema(&f);
+        }
+        let bytes = fs::read(&f).ok();
+        let how = |how| Db::open_with(&lib, &state(), how, &|| ()).map(drop);
+        let e = how(Existing)
+            .err()
+            .unwrap_or_else(|| panic!("{name} opens"));
+        assert_eq!(e.kind, want, "{name}: {e}");
+        let again = how(Rebuild).err().map(|e| e.kind);
+        let aside = lib.join(DIR).join(db::REBUILD);
+        if name == "control" {
+            assert_eq!(again, None);
+            assert_eq!(fs::read(aside.join(FILE)).ok(), bytes);
+            continue;
+        }
+        assert_eq!(again, Some(want), "{name}");
+        assert_eq!(fs::read(&f).ok(), bytes, "{name}");
+        assert!(!aside.exists(), "{name}");
+        drop(lock);
     }
 }
 

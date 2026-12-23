@@ -17,6 +17,8 @@ pub enum Kind {
     Unsafe,
     Sqlite,
     Corrupt,
+    /// The file system has no space, or the user has no quota left.
+    Full,
 }
 
 pub type Error = crate::error::Error<Kind>;
@@ -29,8 +31,12 @@ fn sql(e: rusqlite::Error) -> Error {
     Error::new(kind, e.to_string())
 }
 
-fn io(path: &Path, e: Errno) -> Error {
-    Error::new(Kind::Io, format!("{}: {e}", path.display()))
+pub(crate) fn io(path: &Path, e: Errno) -> Error {
+    let kind = match e {
+        Errno::NOSPC | Errno::DQUOT => Kind::Full,
+        _ => Kind::Io,
+    };
+    Error::new(kind, format!("{}: {e}", path.display()))
 }
 
 /// Modification time in nanoseconds.
@@ -245,8 +251,13 @@ pub(crate) fn private_file(
     if excl {
         flags |= OFlags::EXCL;
     }
-    let fd = rustix::fs::openat(&dir, name, flags, Mode::RUSR | Mode::WUSR)
-        .map_err(|e| Error::new(Kind::Unsafe, format!("{}: {e}", shown.display())))?;
+    let fd = rustix::fs::openat(&dir, name, flags, Mode::RUSR | Mode::WUSR).map_err(|e| {
+        let e = io(shown, e);
+        match e.kind {
+            Kind::Full => e,
+            _ => Error::new(Kind::Unsafe, e.text),
+        }
+    })?;
     secure(&fd, FileType::RegularFile, true, shown)?;
     Ok(fd)
 }
@@ -255,7 +266,8 @@ pub(crate) fn private_file(
 /// must be a regular file of this user with at most one link, and it gets mode 0600. A file with no link is absent: the
 /// last connection of another program (or of another instance) deleted it at its close, after the open here. A vernicia database is in WAL mode from
 /// its first write, so a non-empty `-journal` next to a non-empty database is refused: SQLite would roll it back into
-/// the database. An absent database has the size 0. A symlink at the database name has the size of the link.
+/// the database. The one exception is [`is_unmade`] with no page in the `-wal`. With pages there, the database has more
+/// than its one page, and SQLite would delete the `-wal` after the roll back. An absent database has the size 0. A symlink at the database name has the size of the link.
 /// Returns true when a non-empty `-wal` exists.
 pub(crate) fn check_side_files(
     dir: impl AsFd,
@@ -292,7 +304,7 @@ pub(crate) fn check_side_files(
         secure(&fd, FileType::RegularFile, true, &shown)?;
         let size = rustix::fs::fstat(&fd).map_err(|e| io(&shown, e))?.st_size;
         wal |= suffix == "-wal" && size > 0;
-        if suffix == "-journal" && size > 0 && db_size > 0 {
+        if suffix == "-journal" && size > 0 && db_size > 0 && (wal || !is_unmade(&dir, file, &fd)) {
             return Err(Error::new(
                 Kind::Unsafe,
                 format!(
@@ -303,6 +315,35 @@ pub(crate) fn check_side_files(
         }
     }
     Ok(wal)
+}
+
+/// True when a stop ended the change of a new database to WAL: the database `file` in `dir` has one page with no table,
+/// version 0 and application id 0, and the `journal` says that the file had no page before. SQLite rolls this back to an
+/// empty file. No data can go, and no page of the journal can come in: SQLite takes no page after the old end of the
+/// file.
+fn is_unmade(dir: impl AsFd, file: &str, journal: &OwnedFd) -> bool {
+    // The page size of a new database.
+    const PAGE: usize = 4096;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(db) = rustix::fs::openat(&dir, file, flags, Mode::empty()) else {
+        return false;
+    };
+    let (mut page, mut head) = ([0u8; PAGE + 1], [0u8; 20]);
+    if rustix::io::pread(&db, &mut page, 0) != Ok(PAGE)
+        || rustix::io::pread(journal, &mut head, 0) != Ok(head.len())
+    {
+        return false;
+    }
+    // The formats are in https://sqlite.org/fileformat2.html: the version is at 60, the application id at 68, the page
+    // of the schema starts at 100 with its type (a leaf of a table), and the count of its cells is at 103.
+    page.starts_with(b"SQLite format 3\0")
+        && page[60..64] == [0; 4]
+        && page[68..72] == [0; 4]
+        && page[100] == 0x0d
+        && page[103..105] == [0; 2]
+        // The magic number of a journal, and the count of the pages before the change.
+        && head[..8] == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+        && head[16..20] == [0; 4]
 }
 
 #[cfg(test)]

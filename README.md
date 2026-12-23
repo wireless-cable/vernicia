@@ -66,8 +66,12 @@ You build vernicia from its source code. A package for Gentoo is planned. No sys
 ~/.cargo/bin/vernicia
 ```
 
-At the first start, vernicia proposes the library folder `~/Pictures/vernicia`. You can select a different folder. Then
+At the first start, vernicia proposes the library folder `~/Pictures/vernicia`. You can select a different folder. When
+the folder already has photos in dated folders (`2024/05/01`), vernicia adds them at once and changes no file. Then
 import a folder, or drop photos on the window.
+
+vernicia draws with the GL renderer of GTK. To use a different renderer, set `GSK_RENDERER`, for example
+`GSK_RENDERER=vulkan ~/.cargo/bin/vernicia`.
 
 ## Update
 

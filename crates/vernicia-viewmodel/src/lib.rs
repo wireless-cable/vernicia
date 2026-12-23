@@ -157,6 +157,15 @@ impl From<&settings::Message> for ErrorMessage {
     }
 }
 
+/// `text` with each control, format and bidirectional character as an escape: an error text of another module can have a
+/// path. A backslash stays, so a text that has escapes already stays the same.
+pub(crate) fn clean(text: &str) -> String {
+    let parts = text
+        .split('\\')
+        .map(|t| vernicia_core::log::escape(t.as_bytes(), usize::MAX));
+    parts.collect::<Vec<_>>().join("\\")
+}
+
 /// The state of the main window.
 #[derive(Debug, Default)]
 pub struct MainWindow {
@@ -211,7 +220,10 @@ impl MainWindow {
 
     /// Messages wait in a queue. The UI shows the oldest.
     pub fn push_error(&mut self, e: ErrorMessage) {
-        self.errors.push_back(e);
+        self.errors.push_back(ErrorMessage {
+            what: clean(&e.what),
+            action: clean(&e.action),
+        });
     }
 
     pub fn error(&self) -> Option<&ErrorMessage> {
@@ -228,6 +240,21 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::io;
+
+    /// A message with a path from another module shows no control or bidirectional character. A clean text stays as it
+    /// is, also an escape, a quote and a combining mark.
+    #[test]
+    fn a_message_shows_no_control_character() {
+        let mut w = MainWindow::default();
+        let same = "“Ann's” e\u{301} \\u{202e} \"x\" \\";
+        w.push_error(ErrorMessage {
+            what: "/a\nb\u{202e}c".into(),
+            action: same.into(),
+        });
+        let e = w.error().unwrap();
+        assert_eq!(e.what, "/a\\u{a}b\\u{202e}c");
+        assert_eq!(e.action, same);
+    }
 
     #[test]
     fn page_ids_are_unique_and_the_five_of_ui_001() {

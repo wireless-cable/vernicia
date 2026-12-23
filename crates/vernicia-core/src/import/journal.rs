@@ -64,6 +64,10 @@ const RECOVERY_ROWS_MAX: usize = 10_000;
 /// [`Recovery::parts_more`] count the rest.
 const UNRECORDED_MAX: usize = 100;
 
+/// Why a file of the recovery waits after [`super::ProbeError::Stopped`]. It is true for each cause of the stop: the
+/// recovery at the end of a cancelled import runs while the library is open.
+const STOPPED: &str = "the import was cancelled or the library closed";
+
 /// The time that the probes of one recovery can take together. The open of the library waits for the recovery, and a
 /// helper that hangs takes its full deadline for each file. A probe that runs goes on to its end.
 const PROBE_TIME_MAX: Duration = Duration::from_secs(300);
@@ -728,11 +732,16 @@ fn insert_file(tx: &Connection, r: &Record, item: i64, now: i64) -> Result<i64, 
 }
 
 /// IMP-018: the file of `r` as the next version of `item`. The current version stays. Gives the file id.
+///
+/// The next `seq` is one more than the highest one that has a free number above it. That is the highest one of the item,
+/// but a crafted row (B7) can have the highest integer.
 fn insert_version(tx: &Connection, r: &Record, item: i64, now: i64) -> Result<i64, Error> {
     let file = insert_file(tx, r, item, now)?;
     tx.prepare_cached(
         "INSERT INTO version (item_id, seq, file_id, created_ts) \
-         VALUES (?1, (SELECT max(seq) + 1 FROM version WHERE item_id = ?1), ?2, ?3)",
+         VALUES (?1, coalesce((SELECT v.seq + 1 FROM version v WHERE v.item_id = ?1 AND v.seq < 9223372036854775807 \
+         AND NOT EXISTS (SELECT 1 FROM version n WHERE n.item_id = ?1 AND n.seq = v.seq + 1) \
+         ORDER BY v.seq DESC LIMIT 1), 0), ?2, ?3)",
     )
     .and_then(|mut s| s.execute(params![item, file, now]))
     .map_err(sql)?;
@@ -907,11 +916,13 @@ struct Probes {
 }
 
 /// A path or a name from a hostile source for a log line or a report note: control characters, bidi controls and
-/// bytes that are not UTF-8 are escaped (`\n`, `\u{202e}`, `\xff`).
+/// bytes that are not UTF-8 are escaped (`\n`, `\u{202e}`, `\xff`). Quotes stay: `Ann's Photos` is a usual name.
 pub fn shown(bytes: &[u8]) -> String {
     let mut out = String::new();
     for c in bytes.utf8_chunks() {
-        out.extend(c.valid().escape_debug());
+        // `escape_debug` puts a backslash before each quote, and no other quote is in its output.
+        let text = c.valid().escape_debug().to_string();
+        out.push_str(&text.replace("\\'", "'").replace("\\\"", "\""));
         for b in c.invalid() {
             out.push_str(&format!("\\x{b:02x}"));
         }
@@ -1728,11 +1739,15 @@ fn finish(
         Target::File(stack) => stack,
     };
     let start = Instant::now();
-    let probe = super::probe(media, &file);
+    let probe = super::probe(media, &file, probes.left);
     probes.left = probes.left.saturating_sub(start.elapsed());
     let probe = probe.map_err(|why| {
         probes.no_verdict.push(op);
-        later(why)
+        later(why.unwrap_or_else(|| {
+            // A cancel, or the library closes: the other files wait, with no hash of each one.
+            probes.left = Duration::ZERO;
+            STOPPED.into()
+        }))
     })?;
     let damaged = part(probe.as_ref().ok(), read).err();
     let rec = Record {
@@ -1838,6 +1853,15 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn a_shown_name_keeps_its_quotes_and_no_control_character() {
+        assert_eq!(shown(b"Ann's \"Photos\""), "Ann's \"Photos\"");
+        // A backslash stays doubled, also before a quote.
+        assert_eq!(shown(b"a\\'b\\n"), "a\\\\'b\\\\n");
+        assert_eq!(shown("x\n\u{202e}y".as_bytes()), "x\\n\\u{202e}y");
+        assert_eq!(shown(b"z\xff'"), "z\\xff'");
     }
 
     /// LIB-046: the reads of the library frames of a seed search an index: the camera and the capture second, or
@@ -2006,7 +2030,7 @@ mod tests {
     }
 
     /// A media that keeps the content of each file that it gets. Each call takes some time. A file with the content
-    /// `0` or `1` gets no verdict, and each other file is damaged.
+    /// `0` or `1` gets no verdict, the probe of `s` is stopped, and each other file is damaged.
     #[derive(Default)]
     struct Slow(std::sync::Mutex<String>);
 
@@ -2019,6 +2043,7 @@ mod tests {
             while start.elapsed().is_zero() {}
             match b[0] {
                 b'0' | b'1' => Err(super::super::ProbeError::NotDone("no helper".into())),
+                b's' => Err(super::super::ProbeError::Stopped),
                 _ => Err(super::super::ProbeError::Damaged("slow".into())),
             }
         }
@@ -2026,14 +2051,14 @@ mod tests {
 
     /// IMP-011: with time for one probe, each recovery probes one file, and the others wait with no row and no failed
     /// mark. A file with no verdict goes behind the others with its sidecar. Thus each of the 5 files gets its probe in
-    /// the first 5 recoveries, also when the first files never get a verdict. The control: with time left, one recovery
-    /// probes each file, and a damaged file does not stop the probes.
+    /// the first 5 recoveries, also when the first files never get a verdict. A probe that uses the time gets no second
+    /// try. The control: with time left, one recovery probes each file, and a damaged file does not stop the probes.
     #[test]
     fn recovery_stops_slow_probes() {
         for (time, calls) in [
             (
                 Duration::from_nanos(1),
-                &["00", "11", "2", "3", "4", "00", "11"][..],
+                &["0", "1", "2", "3", "4", "0", "1"][..],
             ),
             (PROBE_TIME_MAX, &["0011234", "0011"]),
         ] {
@@ -2087,12 +2112,43 @@ mod tests {
         }
     }
 
+    /// After a stopped probe, the recovery probes no other file. The stopped file goes behind the others, so a file
+    /// that hangs each time does not hold them.
+    #[test]
+    fn a_stopped_probe_ends_the_probes() {
+        let (root, db) = temp_library("recovery-stopped");
+        let mut rows = String::from(
+            "INSERT INTO import_job (id, source, mode, started_ts) VALUES (1, x'2f73', 'copy', 0);",
+        );
+        for text in ["s", "2", "3"] {
+            std::fs::write(root.join(format!("lib/{text}.jpg")), text).unwrap();
+            let sha: String = <sha2::Sha256 as sha2::Digest>::digest(text)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            rows += &format!(
+                "INSERT INTO import_op (job_id, source_path, final_path, sha256, step, size) \
+                 VALUES (1, x'2f73', CAST('{text}.jpg' AS BLOB), x'{sha}', 'renamed', 1);"
+            );
+        }
+        write(&db, rows);
+        for (want, waiting) in [("s", 3), ("23s", 1)] {
+            let media = Slow::default();
+            let r = recover(&db, &media).unwrap();
+            assert_eq!(*media.0.lock().unwrap(), want, "{r:?}");
+            assert_eq!((r.waiting, r.refused), (waiting, 0), "{r:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A probe that no helper did gets a second try, and the file then gets its rows. When the second try is not done
-    /// either, the row waits: no file row, no failed mark, and the job stays open. The next recovery finishes it.
-    /// Control: an unsupported file gets the failed mark after one probe.
+    /// either, the row waits: no file row, no failed mark, and the job stays open. The next recovery finishes it. A
+    /// probe that was stopped gets no second try, and the recovery probes no other file. Control: an unsupported file
+    /// gets the failed mark after one probe.
     #[test]
     fn a_probe_that_is_not_done_waits() {
-        use super::super::ProbeError::{self, Damaged, NotDone, Unsupported};
+        use super::super::ProbeError::{self, Damaged, NotDone, Stopped, Unsupported};
         struct Fails(AtomicU64, u64, ProbeError);
         impl Media for Fails {
             fn probe(&self, _: &std::fs::File) -> Result<Probe, ProbeError> {
@@ -2106,6 +2162,7 @@ mod tests {
             (NotDone("no helper".into()), 1, 2, Some("read")),
             (NotDone("no helper".into()), 2, 2, None),
             (Unsupported, 1, 1, Some("no decoder reads the file")),
+            (Stopped, 1, 1, None),
         ] {
             let (root, db) = temp_library("recovery-not-done");
             std::fs::write(root.join("lib/a.jpg"), "file").unwrap();
@@ -2129,13 +2186,17 @@ mod tests {
                     .collect::<Result<_, _>>()
                     .unwrap()
             };
+            let waits = match e {
+                Stopped => "the import was cancelled or the library closed",
+                _ => "no helper",
+            };
             let media = Fails(AtomicU64::new(0), times, e);
             let r = recover(&db, &media).unwrap();
             assert_eq!(media.0.load(Ordering::Relaxed), calls, "{r:?}");
             assert_eq!(reasons(), Vec::from_iter(reason));
             assert_eq!(r.waiting, usize::from(reason.is_none()), "{r:?}");
             if reason.is_none() {
-                assert!(r.waiting_why.contains("no helper"), "{r:?}");
+                assert!(r.waiting_why.contains(waits), "{r:?}");
                 assert_eq!(recover(&db, &media).unwrap().finished, 1);
                 assert_eq!(reasons(), ["read"]);
             }

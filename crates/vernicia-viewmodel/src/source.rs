@@ -32,7 +32,7 @@ pub enum Failure {
     Answer(String),
     /// The reply failed its check, or the request was wrong: each try gives the same result.
     BadReply(String),
-    /// The request did not go out: the helper did not start.
+    /// No verdict on the file: the helper did not start, or the caller stopped the request.
     NotStarted(String),
     /// The helper crashed, hung, closed the channel or spent its log budget: a later try can work.
     Stopped(String),

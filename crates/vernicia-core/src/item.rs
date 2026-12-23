@@ -24,16 +24,12 @@ use rustix::fs::{AtFlags, FileType};
 use rustix::io::Errno;
 use vernicia_failpoint::failpoint;
 
-use crate::db::{Db, Error, Kind};
+use crate::db::{Db, Error, Kind, sql};
 use crate::grid::FileRef;
 use crate::import::{
     db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file, shown, split,
 };
 use crate::log::{Level, log};
-
-fn sql(e: rusqlite::Error) -> Error {
-    Error::new(Kind::Sqlite, e.to_string())
-}
 
 /// One version of an item: its number (0 is the original) and its file name.
 #[derive(Debug, Clone, PartialEq)]

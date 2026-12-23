@@ -18,8 +18,8 @@ use vernicia_core::grid::{Entry, FileRef, Row};
 use vernicia_core::item::{Details, Moved};
 use vernicia_core::thumbs;
 
-use crate::ErrorMessage;
 use crate::viewer::{Action, Viewer};
+use crate::{ErrorMessage, clean};
 
 /// The cell data loads in pages of this many items.
 pub const PAGE: usize = 128;
@@ -51,8 +51,8 @@ pub fn trash_text(restore: bool, moved: &Result<Moved, String>) -> String {
     };
     let m = match moved {
         Ok(m) => m,
-        Err(e) if restore => return format!("The restore failed: {e}"),
-        Err(e) => return format!("The move to the trash failed: {e}"),
+        Err(e) if restore => return clean(&format!("The restore failed: {e}")),
+        Err(e) => return clean(&format!("The move to the trash failed: {e}")),
     };
     let mut text = match (restore, m.done.len()) {
         (_, 0) => String::new(),
@@ -65,7 +65,7 @@ pub fn trash_text(restore: bool, moved: &Result<Moved, String>) -> String {
         }
         text += &format!("{} did not move: {why}", items(m.failed.len()));
     }
-    text
+    clean(&text)
 }
 
 /// The message of the start recovery of the trash (LIB-012) with the message `import` of the recovery of an import,
@@ -1069,9 +1069,6 @@ mod item_imp {
         /// The item is the cover of a burst set (LIB-046).
         #[property(get)]
         pub burst: Cell<bool>,
-        /// The cell has no thumbnail yet: the glue shows the placeholder style.
-        #[property(get)]
-        pub placeholder: Cell<bool>,
         pub thumb: RefCell<Option<Thumb>>,
     }
 
@@ -1108,14 +1105,12 @@ impl GridItem {
         *imp.caption.borrow_mut() = caption;
         imp.stacked.set(stacked);
         imp.burst.set(burst);
-        imp.placeholder.set(thumb.is_none());
         *imp.thumb.borrow_mut() = thumb;
         *imp.label.borrow_mut() = label;
         // The label goes last: the glue copies all values when it changes.
         self.notify_caption();
         self.notify_stacked();
         self.notify_burst();
-        self.notify_placeholder();
         self.notify_label();
     }
 }
@@ -1581,7 +1576,7 @@ mod tests {
             m.set_view(&view(300, 4, 2, 1));
             while ctx.iteration(false) {}
             assert_eq!(*fake.pages.borrow(), [0, 1]);
-            assert!(item.placeholder());
+            assert!(item.thumb().is_none());
             m.page_loaded(0, Some((1000..1128).map(|id| row(id, 1, 0)).collect()));
             while ctx.iteration(false) {}
             assert!(fake.thumbs.borrow().contains(&PathBuf::from("1010.jpg")));
@@ -1591,7 +1586,6 @@ mod tests {
                 ctx.iteration(true);
             }
             assert_eq!(item.label(), "Photo, 2024-09-29");
-            assert!(!item.placeholder());
             assert!(labels.get() >= 2);
             m.stop();
             // No thread keeps the last reference of the context: the drop of a pending local task on another
@@ -1684,8 +1678,8 @@ mod tests {
             }
             let left = items.iter().filter(|i| i.thumb().is_some()).count();
             assert_eq!(left, 20);
-            assert!(items[29].placeholder() && items[29].label().ends_with("loading"));
-            assert!(!items[0].placeholder());
+            assert!(items[29].thumb().is_none() && items[29].label().ends_with("loading"));
+            assert!(items[0].thumb().is_some());
             m.stop();
             while ctx.iteration(false) {}
         })
@@ -1743,7 +1737,7 @@ mod tests {
                 Some(vec![row(1000, 2, 3), row(1001, 1, 0), row(1002, 1, 0)]),
             );
             let seen = seen.borrow();
-            for p in ["caption", "stacked", "burst", "placeholder", "label"] {
+            for p in ["caption", "stacked", "burst", "label"] {
                 assert!(seen.iter().any(|n| n == p), "no notify of {p}: {seen:?}");
             }
             assert_eq!(seen.last().map(String::as_str), Some("label"));
@@ -2043,6 +2037,14 @@ mod tests {
             trash_text(false, &Err("no writer".into())),
             "The move to the trash failed: no writer"
         );
+        // A path in an error text shows no control or bidirectional character.
+        for m in [
+            moved(vec![], vec![(2, "a\u{202e}b".into())]),
+            Err("a\u{202e}b".into()),
+        ] {
+            let text = trash_text(true, &m);
+            assert!(text.ends_with(": a\\u{202e}b"), "{text:?}");
+        }
     }
 
     /// LIB-012: the items that the start recovery of the trash could not give back are in the message of the open,

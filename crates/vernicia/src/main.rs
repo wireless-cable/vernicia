@@ -8,11 +8,14 @@ mod grid;
 mod import;
 #[cfg(feature = "perf")]
 mod perf;
+mod thumb;
 
 use std::cell::{Cell as StdCell, OnceCell, RefCell};
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -20,6 +23,7 @@ use grid::Library as Source;
 use gtk::{gdk, gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
+use thumb::Thumb;
 use vernicia_core::settings;
 use vernicia_viewmodel::grid::{self as vgrid, GridItem, GridModel, selection_text};
 use vernicia_viewmodel::import::{IMPORT_PATHS, Importer};
@@ -79,12 +83,21 @@ struct App {
     open: RefCell<Option<GridModel>>,
     /// The image number (`GridModel::viewer_image_generation`) of the texture of the viewer picture.
     shown: StdCell<u64>,
+    /// A report of the view waits in the main loop ([`report_view_soon`]).
+    reporting: StdCell<bool>,
     importer: RefCell<Importer>,
     import_ui: import::Widgets,
     /// The database and the pool helpers of the open library, for an import.
     import_to: RefCell<Option<import::Target>>,
-    /// The window closed ([`leave`]): nothing shows any more, and no library opens.
-    left: StdCell<bool>,
+    /// The window closed ([`leave`]): nothing shows any more, and no library opens. Each helper request of the
+    /// libraries of this window ends.
+    left: Arc<AtomicBool>,
+}
+
+impl App {
+    fn has_left(&self) -> bool {
+        self.left.load(Ordering::Relaxed)
+    }
 }
 
 fn object<T: IsA<glib::Object>>(builder: &gtk::Builder, id: &str) -> T {
@@ -93,7 +106,22 @@ fn object<T: IsA<glib::Object>>(builder: &gtk::Builder, id: &str) -> T {
         .unwrap_or_else(|| panic!("the template has no object {id}"))
 }
 
+/// Selects the GL renderer of GTK when the user did not set `GSK_RENDERER`: the Vulkan renderer, the default of GTK on
+/// Wayland, misses more refreshes in a scroll (PERF-001). GTK has no function for this. The name `opengl` gives no
+/// warning, but `gl` gives one in GTK 4.18 and `ngl` in 4.20 and later. Before 4.18, `opengl` is the old GL renderer.
+/// When GL does not work, GTK uses the next renderer of its own list, at last cairo.
+fn prefer_gl() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: `main` calls this first, so the process has one thread, and nothing else reads the environment.
+        #[expect(unsafe_code)]
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "opengl");
+        }
+    }
+}
+
 fn main() -> glib::ExitCode {
+    prefer_gl();
     gio::resources_register_include!("vernicia.gresource").expect("the GResource is in the binary");
     let app = adw::Application::builder()
         .application_id(APP_ID)
@@ -213,10 +241,11 @@ fn new_window(gapp: &adw::Application) -> Rc<App> {
         settings: RefCell::new(settings),
         open: RefCell::new(None),
         shown: StdCell::new(0),
+        reporting: StdCell::new(false),
         importer: RefCell::default(),
         import_ui: import::Widgets::new(&window),
         import_to: RefCell::new(None),
-        left: StdCell::new(false),
+        left: Arc::default(),
     });
     close::on_signals(gapp);
     // The handler stays on the application, so it gives its `App` away at the end of the window.
@@ -336,7 +365,7 @@ fn new_window(gapp: &adw::Application) -> Rc<App> {
 /// The main window closed, by its button, the quit action or the end of the session: stops the import and closes the
 /// library. The program ends after that (`close`).
 fn leave(app: &Rc<App>) {
-    if app.left.replace(true) {
+    if app.left.swap(true, Ordering::Relaxed) {
         return;
     }
     app.import_ui.destroy();
@@ -410,15 +439,17 @@ fn start_open(app: &Rc<App>, folder: PathBuf, how: lib::How) {
         while close::running() {
             glib::timeout_future(Duration::from_millis(20)).await;
         }
-        if a.left.get() {
+        if a.has_left() {
             return;
         }
         let _work = close::Work::new();
-        let open = move || lib::open(&folder, how, &env, &migrates, Source::start);
+        let stop = Arc::clone(&a.left);
+        let start = move |db, cache: &Path, cap| Source::start(db, cache, cap, &stop);
+        let open = move || lib::open(&folder, how, &env, &migrates, start);
         let opened = gio::spawn_blocking(open)
             .await
             .unwrap_or_else(|_| Err(lib::internal_error().into()));
-        if a.left.get() {
+        if a.has_left() {
             if let Ok(o) = opened {
                 close::library(o.library.import_target());
             }
@@ -435,7 +466,7 @@ fn bind_lost(app: &Rc<App>) {
         let a = app.clone();
         gio::ActionEntry::<gio::SimpleActionGroup>::builder(name)
             .activate(move |_, _, _| {
-                // An import into the open library runs: its cancel would drop the adopt that waits behind it.
+                // An import into the open library runs: the owner sees its end and its report first.
                 if a.importer.borrow().busy() {
                     let e = vm::import::not_now_message(true);
                     a.main.borrow_mut().push_error(e);
@@ -538,7 +569,7 @@ fn opened_library(app: &Rc<App>, opened: Result<lib::Opened<Source>, lib::OpenEr
     model.connect_toast_notify(move |m| show_toast(&a, m));
     // The new model has a closed viewer: the viewer actions go off and the old picture goes.
     show_viewer(app, &model);
-    // LIB-048: the new database gets its rows from the files of the library folder.
+    // LIB-048, IMP-050: the new database gets its rows from the files of the library folder.
     if let Some((folder, id)) = adopt {
         app.importer.borrow_mut().adopt(folder, id);
         import::run_next(app);
@@ -565,7 +596,6 @@ fn bind_grid(app: &Rc<App>, model: &GridModel) {
             return;
         };
         let cell = Rc::new(Cell::new());
-        li.set_child(Some(&cell.root));
         let bound: RefCell<Option<(GridItem, glib::SignalHandlerId)>> = RefCell::default();
         let app = app_weak.clone();
         li.connect_item_notify(move |li| {
@@ -575,13 +605,17 @@ fn bind_grid(app: &Rc<App>, model: &GridModel) {
             let Some(item) = li.item().and_downcast::<GridItem>() else {
                 return;
             };
-            cell.show(&item);
+            cell.show(li, &item);
             // A new library with the same size changes no adjustment.
             if let Some(app) = app.upgrade() {
-                report_view(&app);
+                report_view_soon(&app);
             }
-            let c = cell.clone();
-            let h = item.connect_label_notify(move |i| c.show(i));
+            let (c, l) = (cell.clone(), li.downgrade());
+            let h = item.connect_label_notify(move |i| {
+                if let Some(li) = l.upgrade() {
+                    c.show(&li, i);
+                }
+            });
             *bound.borrow_mut() = Some((item, h));
         });
     });
@@ -627,6 +661,19 @@ fn report_view(app: &App) {
         let grid = grid.clone();
         glib::idle_add_local_once(move || grid.set_max_columns(n));
     }
+}
+
+/// Reports the view one time when the main loop is idle. A scroll gives a full row of new cells in one frame: the
+/// measure of a cell computes its style, so a report for each new cell makes this frame long.
+fn report_view_soon(app: &Rc<App>) {
+    if app.reporting.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    glib::idle_add_local_once(move || {
+        app.reporting.set(false);
+        report_view(&app);
+    });
 }
 
 /// `max-columns` when the window has no width yet: the default of GTK.
@@ -810,15 +857,46 @@ fn show_toast(app: &App, model: &GridModel) {
 }
 
 /// The widgets of one cell of the library grid. Each live cell costs time in each layout, so a plain cell has only the
-/// overlay and the picture. The first layout makes hundreds of cells in one step (PERF-007), and a `GtkBuilder` for
-/// each cell takes most of that time. Thus the code makes the widgets of the cell, and only the rare marks come from a
-/// template.
+/// picture. A cell with a date or a mark puts the picture into an overlay. The first layout makes hundreds of cells in
+/// one step (PERF-007), and a `GtkBuilder` for each cell takes most of that time. Thus the code makes the widgets of the
+/// cell, and only the rare marks come from a template.
 struct Cell {
+    picture: Thumb,
+    /// The accessible label of the picture.
+    label: RefCell<String>,
+    parts: OnceCell<Parts>,
+    marks: OnceCell<Marks>,
+}
+
+/// The parts of a cell with a date or a mark.
+struct Parts {
     root: gtk::Overlay,
     /// On the first cell of a day.
     caption: gtk::Label,
-    picture: gtk::Picture,
-    marks: OnceCell<Marks>,
+}
+
+impl Parts {
+    fn new() -> Self {
+        Self {
+            root: gtk::Overlay::new(),
+            caption: gtk::Label::builder()
+                .xalign(0.0)
+                .valign(gtk::Align::Start)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["grid-date"])
+                .build(),
+        }
+    }
+
+    /// Puts `part` into the overlay or takes it out. Returns `true` when it is new in the overlay.
+    fn overlay(&self, part: &impl IsA<gtk::Widget>, show: bool) -> bool {
+        match (show, part.parent().is_some()) {
+            (true, false) => self.root.add_overlay(part),
+            (false, true) => self.root.remove_overlay(part),
+            _ => return false,
+        }
+        show
+    }
 }
 
 /// The widgets of `grid-marks.blp`: the marks of a stack (VIEW-003) and of the cover of a burst (LIB-046).
@@ -841,72 +919,51 @@ impl Marks {
 
 impl Cell {
     fn new() -> Self {
-        let picture = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::Cover)
-            .can_shrink(true)
-            .css_classes(["grid-thumb"])
-            .build();
         Self {
-            root: gtk::Overlay::builder()
-                .child(&picture)
-                .css_classes(["grid-cell"])
-                .build(),
-            caption: gtk::Label::builder()
-                .xalign(0.0)
-                .valign(gtk::Align::Start)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["grid-date"])
-                .build(),
-            picture,
+            picture: Thumb::new(),
+            label: RefCell::default(),
+            parts: OnceCell::new(),
             marks: OnceCell::new(),
         }
     }
 
-    /// Puts `part` into the cell or takes it out. Returns `true` when it is new in the cell.
-    fn overlay(&self, part: &impl IsA<gtk::Widget>, show: bool) -> bool {
-        match (show, part.parent().is_some()) {
-            (true, false) => self.root.add_overlay(part),
-            (false, true) => self.root.remove_overlay(part),
-            _ => return false,
-        }
-        show
-    }
-
-    /// Copies the values of `item` into the widgets. The texture wraps the pixels of the item with no copy.
-    fn show(&self, item: &GridItem) {
+    /// Copies the values of `item` into the widgets of `li`.
+    fn show(&self, li: &gtk::ListItem, item: &GridItem) {
         let caption = item.caption();
-        self.caption.set_text(&caption);
-        if self.overlay(&self.caption, !caption.is_empty()) {
-            // A screen reader reads the date before the picture.
-            self.caption.insert_before(&self.root, Some(&self.picture));
-        }
         let marked = item.stacked() || item.burst();
-        if marked || self.marks.get().is_some() {
-            let marks = self.marks.get_or_init(Marks::new);
-            marks.stack.set_visible(item.stacked());
-            marks.burst.set_visible(item.burst());
-            self.overlay(&marks.root, marked);
-        }
-        match item.thumb() {
-            Some(t) => {
-                let texture = gdk::MemoryTexture::new(
-                    t.width as i32,
-                    t.height as i32,
-                    gdk::MemoryFormat::R8g8b8a8,
-                    &t.pixels,
-                    t.width as usize * 4,
-                );
-                self.picture.set_paintable(Some(&texture));
+        if caption.is_empty() && !marked {
+            if let Some(p) = self.parts.get() {
+                p.root.set_child(gtk::Widget::NONE);
             }
-            None => self.picture.set_paintable(None::<&gdk::Paintable>),
-        }
-        if item.placeholder() {
-            self.picture.add_css_class("placeholder");
+            if self.picture.parent().is_none() {
+                li.set_child(Some(&self.picture));
+            }
         } else {
-            self.picture.remove_css_class("placeholder");
+            let p = self.parts.get_or_init(Parts::new);
+            if p.root.child().is_none() {
+                li.set_child(gtk::Widget::NONE);
+                p.root.set_child(Some(&self.picture));
+                li.set_child(Some(&p.root));
+            }
+            p.caption.set_text(&caption);
+            if p.overlay(&p.caption, !caption.is_empty()) {
+                // A screen reader reads the date before the picture.
+                p.caption.insert_before(&p.root, Some(&self.picture));
+            }
+            if marked || self.marks.get().is_some() {
+                let marks = self.marks.get_or_init(Marks::new);
+                marks.stack.set_visible(item.stacked());
+                marks.burst.set_visible(item.burst());
+                p.overlay(&marks.root, marked);
+            }
         }
-        self.picture
-            .update_property(&[gtk::accessible::Property::Label(&item.label())]);
+        self.picture.show(item.thumb().as_ref());
+        let label = item.label();
+        if *self.label.borrow() != label {
+            self.picture
+                .update_property(&[gtk::accessible::Property::Label(&label)]);
+            self.label.replace(label);
+        }
     }
 }
 
@@ -1053,6 +1110,9 @@ mod tests {
     /// first frame has the right number of columns. GtkGridView makes 32 rows of `max-columns` cells in one step. The
     /// cases are an open library, and a first import into an empty library, each in a small and in a wide window. Run it
     /// with tools/test-ui.sh. The controls: the grid shows more than one column, and the wide window shows more.
+    ///
+    /// Then a live cell shows and loses its marks (VIEW-003, LIB-046), and a cell that GTK uses again loses its date
+    /// (VIEW-001).
     #[cfg(feature = "uitest")]
     #[test]
     fn the_first_layout_makes_only_the_cells_that_fit() {
@@ -1090,7 +1150,7 @@ mod tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         gapp.register(gio::Cancellable::NONE).unwrap();
-        let mut shown = Vec::new();
+        let mut columns = Vec::new();
         for (width, import) in [(960, false), (960, true), (1260, false), (1260, true)] {
             let app = new_window(&gapp);
             app.ui.window.set_default_size(width, 640);
@@ -1124,18 +1184,86 @@ mod tests {
                 "{made} cells for {max} columns (width {width}, import {import})"
             );
             assert_eq!(cells(), made, "the first layout changed the cells");
-            shown.push(fit);
+            // A live cell gets the marks of a stack and of a burst, and loses them. The first cell has a date, the
+            // third has none.
+            for (versions, frames, marks) in [(2, 3, 2), (1, 3, 1), (2, 0, 1), (1, 0, 0)] {
+                let row = |id| vernicia_core::grid::Row {
+                    id,
+                    video: false,
+                    versions,
+                    frames,
+                    file: None,
+                };
+                model.page_loaded(0, Some((0..128).map(row).collect()));
+                let first = grid.first_child().unwrap();
+                let third = first.next_sibling().and_then(|c| c.next_sibling());
+                assert_eq!(shown::<gtk::Image>(&first), marks, "with a date");
+                assert_eq!(shown::<gtk::Image>(&third.unwrap()), marks, "with no date");
+            }
+            // A scroll uses the cells again for other items, and each old date goes: 48 items have one day.
+            let dates = || shown::<gtk::Label>(grid.upcast_ref());
+            assert!(dates() > 1, "control: {} dates", dates());
+            let adjustment = grid.vadjustment().unwrap();
+            for step in 1..=10 {
+                frame.set(false);
+                adjustment.set_value(f64::from(step) * adjustment.page_size());
+                wait("frame of the scroll", &|| frame.get());
+            }
+            let days = cells() / 48 + 2;
+            assert!(dates() <= days, "{} dates for {days} days", dates());
+            columns.push(fit);
             app.ui.window.destroy();
         }
         assert!(
-            shown[0] > 1 && shown[0] == shown[1],
-            "control: {shown:?} columns"
+            columns[0] > 1 && columns[0] == columns[1],
+            "control: {columns:?} columns"
         );
         assert!(
-            shown[2] > shown[0] && shown[2] == shown[3],
-            "control: {shown:?} columns"
+            columns[2] > columns[0] && columns[2] == columns[3],
+            "control: {columns:?} columns"
         );
-        println!("columns {shown:?}");
+        println!("columns {columns:?}");
+        long_names_keep_the_width(&gapp);
+    }
+
+    /// UI-007: a name of 255 characters with no space in an error, in the progress line or on the button of the first
+    /// start does not make the window wider. Control: the same text in a label that cannot break is wider.
+    #[cfg(feature = "uitest")]
+    fn long_names_keep_the_width(gapp: &adw::Application) {
+        let app = new_window(gapp);
+        let ui = &app.ui;
+        let least = |w: &gtk::Widget| w.measure(gtk::Orientation::Horizontal, -1).0;
+        let window = ui.window.content().unwrap();
+        let before = least(&window);
+        let name = format!("/photos/{}", "W".repeat(255));
+        assert!(least(gtk::Label::new(Some(&name)).upcast_ref()) > 2 * before);
+        app.main.borrow_mut().push_error(vm::ErrorMessage {
+            what: name.clone(),
+            action: name.clone(),
+        });
+        app.main.borrow_mut().start(name.clone());
+        ui.use_default.set_label(&name);
+        show(&app);
+        for (what, w) in [
+            ("error", ui.error_what.upcast_ref()),
+            ("action", ui.error_action.upcast_ref()),
+            ("status", ui.status_label.upcast_ref::<gtk::Widget>()),
+            ("button", ui.use_default.upcast_ref()),
+        ] {
+            assert!(least(w) < before, "{what}: {} of {before}", least(w));
+        }
+        assert_eq!(least(&window), before);
+        ui.window.destroy();
+    }
+
+    /// The count of the visible widgets of the type `T` in `w`.
+    #[cfg(feature = "uitest")]
+    fn shown<T: IsA<gtk::Widget>>(w: &gtk::Widget) -> usize {
+        let below: usize = std::iter::successors(w.first_child(), |c| c.next_sibling())
+            .filter(|c| c.is_visible())
+            .map(|c| shown::<T>(&c))
+            .sum();
+        below + usize::from(w.is::<T>())
     }
 
     /// UI-005: the system text size sets each font size.

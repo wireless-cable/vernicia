@@ -315,14 +315,14 @@ fn raw_request(
     fds: &[std::os::fd::BorrowedFd],
 ) -> Result<Reply, ChannelError> {
     h.send(&encode(req).unwrap(), fds)?;
-    let frame = h.reply(DEADLINE)?;
+    let frame = h.reply(DEADLINE, &|| false)?;
     Ok(decode::<Reply>(&frame).unwrap())
 }
 
 #[test]
 fn hello_frame_refused() {
     let mut h = Helper::spawn(Path::new(BIN), &[], &[]).unwrap();
-    h.reply(DEADLINE).unwrap();
+    h.reply(DEADLINE, &|| false).unwrap();
     let ping = Request {
         seq: 1,
         op: Op::Ping,
@@ -364,7 +364,7 @@ fn recycle_after_max_requests() {
     assert_ne!(p.pid(), Some(first));
 
     let mut h = Helper::spawn(Path::new(BIN), &[], &[]).unwrap();
-    h.reply(DEADLINE).unwrap();
+    h.reply(DEADLINE, &|| false).unwrap();
     for seq in 1..=MAX_REQUESTS {
         let ping = Request { seq, op: Op::Ping };
         assert_eq!(
@@ -479,7 +479,7 @@ mod it {
         fds: &[std::os::fd::BorrowedFd],
     ) -> (Result<Reply, ChannelError>, Option<i32>) {
         let mut h = Helper::spawn(Path::new(BIN), args, &[]).unwrap();
-        h.reply(DEADLINE).unwrap();
+        h.reply(DEADLINE, &|| false).unwrap();
         let req = Request {
             seq: 1,
             op: Op::Ping,
@@ -579,18 +579,160 @@ mod it {
         assert_ne!(p.pid(), Some(first));
     }
 
+    /// A stop ends the request that runs: the helper is killed, and no crash counts. Each later request is stopped too
+    /// and starts no helper. After the stop of one job, the next request works. Control: a deadline counts as a crash.
+    #[test]
+    fn a_stop_ends_the_request_that_runs() {
+        for of_job in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            // Each start of a helper asks for a log sink.
+            let starts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let n = starts.clone();
+            let log = Box::new(move || {
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tx = tx.clone();
+                Box::new(move |l: &[u8]| drop(tx.send(l.to_vec()))) as _
+            });
+            let mut p =
+                HelperProc::new(Path::new(BIN), &["--it-ping", "hang"], Role::Image, log).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if !of_job {
+                p.stop = stop.clone();
+            }
+            let set = stop.clone();
+            let stopper = std::thread::spawn(move || {
+                while !rx.recv().unwrap().ends_with(b"hang") {}
+                set.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let ping = |p: &mut HelperProc, t| match of_job {
+                true => p.stop_with(&stop, |p| p.request(Op::Ping, &[], vec![], t)),
+                false => p.request(Op::Ping, &[], vec![], t),
+            };
+            let got = ping(&mut p, DEADLINE);
+            assert!(matches!(got, Err(ProcError::Stopped)), "{got:?}");
+            assert_eq!((p.pid(), p.crashes()), (None, 0));
+            stopper.join().unwrap();
+            let got = ping(&mut p, DEADLINE);
+            assert!(matches!(got, Err(ProcError::Stopped)), "{got:?}");
+            assert_eq!((p.pid(), p.crashes()), (None, 0));
+            let starts = starts.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(starts, 1, "a helper started");
+            if of_job {
+                let file = input("after-stop.png", &encoded(16, 16, ImageFormat::Png));
+                jpeg_of(thumb(&mut p, &file, 8, DEADLINE).unwrap());
+                let got = p.request(Op::Ping, &[], vec![], Duration::from_millis(100));
+                assert!(matches!(got, Err(ProcError::Channel(_))), "{got:?}");
+                assert_eq!(p.crashes(), 1, "control");
+            }
+        }
+    }
+
+    /// A helper that sleeps or uses the CPU in a request ends when the process of the app ends: by an exit while
+    /// another thread waits for the reply, as at the limit of the close, by SIGKILL, and by a crash.
+    #[test]
+    fn a_helper_that_hangs_ends_with_the_app() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        for action in ["hang", "busy"] {
+            for end in ["exit", "kill", "abort"] {
+                let mut app = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "it::app_child", "--ignored"])
+                    .args(["--nocapture", "--test-threads=1"])
+                    .env("VERNICIA_TEST_ACTION", action)
+                    .env("VERNICIA_TEST_END", end)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let pid = BufReader::new(app.stdout.take().unwrap())
+                    .lines()
+                    .find_map(|l| l.unwrap().split_once("helper=")?.1.parse().ok())
+                    .expect("the helper hangs");
+                let helper = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
+                let ended = |t: i64| {
+                    let t = Timespec {
+                        tv_sec: t,
+                        tv_nsec: 0,
+                    };
+                    let mut fds = [PollFd::new(&helper, PollFlags::IN)];
+                    poll(&mut fds, Some(&t)).unwrap() > 0
+                };
+                assert!(!ended(0), "control: {action} {end}");
+                match end {
+                    "kill" => app.kill().unwrap(),
+                    _ => app.stdin.take().unwrap().write_all(b"\n").unwrap(),
+                }
+                app.wait().unwrap();
+                let ok = ended(30);
+                let _ = pidfd_send_signal(&helper, Signal::KILL);
+                assert!(ok, "{action} {end}: the helper runs after the app");
+            }
+        }
+    }
+
+    /// The app of `a_helper_that_hangs_ends_with_the_app`.
+    #[test]
+    #[ignore = "a child process of a_helper_that_hangs_ends_with_the_app"]
+    fn app_child() {
+        let action = std::env::var("VERNICIA_TEST_ACTION").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = Box::new(move || {
+            let tx = tx.clone();
+            Box::new(move |l: &[u8]| {
+                let _ = tx.send(l.ends_with(b"hang"));
+            }) as _
+        });
+        let mut p =
+            HelperProc::new(Path::new(BIN), &["--it-ping", &action], Role::Image, log).unwrap();
+        let file = input(
+            &format!("app-{}.png", std::process::id()),
+            &encoded(16, 16, ImageFormat::Png),
+        );
+        jpeg_of(thumb(&mut p, &file, 8, DEADLINE).unwrap());
+        let pid = p.pid().unwrap();
+        std::thread::spawn(move || p.request(Op::Ping, &[], vec![], DEADLINE).map(drop));
+        while !rx.recv().unwrap() {}
+        println!("helper={pid}");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        if std::env::var("VERNICIA_TEST_END").unwrap() == "abort" {
+            std::process::abort();
+        }
+        std::process::exit(0);
+    }
+
+    /// The end of the thread that started a helper does not end the helper.
+    #[test]
+    fn a_helper_outlives_the_thread_that_started_it() {
+        for _ in 0..5 {
+            let start = || {
+                let mut p = slot(&[]);
+                p.request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+                p
+            };
+            let mut p = std::thread::spawn(start).join().unwrap();
+            let pid = p.pid();
+            for _ in 0..20 {
+                p.request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+            }
+            assert_eq!((p.pid(), p.crashes()), (pid, 0));
+        }
+    }
+
     /// The raw helper dies by SIGKILL at the deadline, not by its own end.
     #[test]
     fn it_arc_011_hang_signal() {
         let mut h = Helper::spawn(Path::new(BIN), &["--it-ping", "hang"], &[]).unwrap();
-        h.reply(DEADLINE).unwrap();
+        h.reply(DEADLINE, &|| false).unwrap();
         let req = Request {
             seq: 1,
             op: Op::Ping,
         };
         h.send(&encode(&req).unwrap(), &[]).unwrap();
         assert!(matches!(
-            h.reply(Duration::from_millis(500)),
+            h.reply(Duration::from_millis(500), &|| false),
             Err(ChannelError::Timeout)
         ));
         assert_eq!(
@@ -858,6 +1000,15 @@ mod it {
         };
         set_dumpable_behavior(DumpableBehavior::NotDumpable).unwrap();
         let tasks = || std::fs::read_dir("/proc/self/task").unwrap().count() as u64;
+        // The first helper starts the thread that starts each helper, and that thread stays. The reader thread of this
+        // helper can still end after the drop of the slot: it must not count.
+        let before = tasks();
+        slot(&[]).request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+        let end = Instant::now() + DEADLINE;
+        while tasks() != before + 1 {
+            assert!(Instant::now() < end, "{} tasks, {before} before", tasks());
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // `thread`: one task more, for the fork of the helper. Then the reader thread is over the limit. `fork`: no
         // task more, so the fork fails.
         let extra = match std::env::var("VERNICIA_TEST_NPROC").as_deref() {
@@ -1086,10 +1237,10 @@ fn the_helper_file_is_checked_and_kept_open() {
     assert!(new().is_err());
 }
 
-/// ARC-011: the deadline of a decode comes from the pixel count of the header and the size of the file. A PNG that claims
-/// 400 megapixels in a file of 64 MB gets the maximum, for the thumbnail and not for its probe. Controls: the same
-/// header in a small file, and a small image in a file of 64 MB, get 30 s. The viewer decode has the same rule. The
-/// files are sparse, and no file decodes 400 megapixels.
+/// ARC-011: the deadline of a thumbnail comes from the pixel count of the header and the size of the file. A PNG that
+/// claims 400 megapixels in a file of 64 MB gets the maximum, for the thumbnail and not for its probe. Controls: the
+/// same header in a small file, and a small image in a file of 64 MB, get 30 s. The files are sparse, and no file
+/// decodes 400 megapixels.
 #[test]
 fn the_deadline_of_a_decode_grows() {
     const MAX: Duration = DECODE_DEADLINE_MAX;
@@ -1122,15 +1273,16 @@ fn the_deadline_of_a_decode_grows() {
         assert_eq!(p.last_deadline(), want, "{name}");
         p.probe(file.as_fd()).unwrap().unwrap();
         assert_eq!(p.last_deadline(), DEADLINE, "{name}");
+        // The viewer has a fixed deadline, also for a file whose thumbnail gets more.
+        p.thumb(file.as_fd(), 64).unwrap().ok();
+        assert_eq!(p.last_deadline(), want, "{name}");
+        let size = Size {
+            width: 16,
+            height: 16,
+        };
+        assert_eq!(p.full(file.as_fd(), size).unwrap().is_ok(), ok, "{name}");
+        assert_eq!(p.last_deadline(), Duration::from_secs(30), "{name}");
     }
-    // A buffer of another size than the image: the helper refuses it before the decode.
-    let file = File::open(tmp("deadline-large.png")).unwrap();
-    let half = Size {
-        width: 20_000,
-        height: 10_000,
-    };
-    p.full(file.as_fd(), half).unwrap().unwrap_err();
-    assert_eq!(p.last_deadline(), MAX / 2);
 }
 
 /// The viewer decode: `Op::Full` gives the image at its full size in RGBA8, sized from the probe. A buffer of

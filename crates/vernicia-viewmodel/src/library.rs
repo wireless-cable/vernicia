@@ -50,7 +50,7 @@ pub fn cache_folder(xdg_cache_home: Option<OsString>, home: Option<OsString>) ->
 
 /// The label of the button that opens the proposed folder.
 pub fn use_default_label(folder: &Path) -> String {
-    format!("Use {}", folder.display())
+    format!("Use {}", shown_path(folder))
 }
 
 /// The byte cap of the thumbnail cache: `cache_limit_mib` of the settings.
@@ -68,7 +68,7 @@ pub enum How {
     /// The folder of the settings at the start. It opens only when it has a library (`db::How::Existing`): a changed
     /// settings file must not make a library in another folder.
     Saved,
-    /// The owner accepted the offer to make a lost database again (LIB-048).
+    /// The owner accepted the offer to make a lost or damaged database again (LIB-048).
     Rebuild,
     /// The owner opens the library without the files that a rebuild could not read (LIB-048).
     Finish,
@@ -83,32 +83,43 @@ fn shown_path(p: &Path) -> String {
 }
 
 /// How to put a copy of the database into the folder `dir` (`.vernicia`). SQLite applies an old side file next to the
-/// copy: that changes the copy or damages it. So the side files that exist must go out of the folder first. It reads
-/// the disk: call it on a worker thread.
+/// copy: that changes the copy or damages it. And the copy would replace a damaged `vernicia.db`. So the old files must
+/// go out of the folder first, when there is one. It reads the disk: call it on a worker thread.
 fn restore_text(dir: &Path) -> String {
-    let sides: Vec<String> = ["-wal", "-shm", "-journal"]
-        .iter()
-        .map(|s| format!("{}{s}", db::FILE))
-        .filter(|n| dir.join(n).symlink_metadata().is_ok())
-        .collect();
     let d = shown_path(dir);
-    match sides.is_empty() {
-        true => format!("Put the copy into the folder {d}."),
-        false => format!(
-            "First move {} out of the folder {d}. Then put the copy into this folder.",
-            sides.join(" and ")
+    let old = ["", "-wal", "-shm", "-journal"].iter().any(|s| {
+        dir.join(format!("{}{s}", db::FILE))
+            .symlink_metadata()
+            .is_ok()
+    });
+    let put = "The copy must be from a time when vernicia was closed.";
+    match old {
+        true => format!(
+            "Close vernicia. In the hidden folder {d}, move each file whose name starts with {} to another place. Then \
+             put the copy into this folder. {put}",
+            db::FILE
         ),
+        false => format!("Close vernicia. Then put the copy into the hidden folder {d}. {put}"),
     }
 }
 
-/// LIB-048: the offer to make a lost database again.
+/// Why the page of a lost database shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Lost,
+    /// The file exists, and SQLite cannot read it correctly.
+    Damaged,
+    /// An earlier rebuild of the database, or the first adopt of a new library, did not end.
+    Unfinished,
+}
+
+/// LIB-048: the offer to make a lost or damaged database again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lost {
     folder: PathBuf,
+    why: Why,
     /// The folder of the trash, when it has an entry.
     trash: Option<PathBuf>,
-    /// An earlier rebuild of the database did not end.
-    unfinished: bool,
     /// The count of the files and folders that the earlier rebuild could not read, and the first of them.
     unread: Option<(usize, String)>,
     /// [`restore_text`].
@@ -117,23 +128,31 @@ pub struct Lost {
 
 impl Lost {
     /// It reads the disk: call it on a worker thread.
-    fn new(folder: &Path) -> Self {
+    fn new(folder: &Path, damaged: bool) -> Self {
         let dir = folder.join(db::DIR);
         let trash = dir.join(TRASH);
         let used = std::fs::read_dir(&trash).is_ok_and(|mut d| d.next().is_some());
         Self {
             folder: folder.to_owned(),
             trash: used.then_some(trash),
-            unfinished: dir.join(db::REBUILD).is_dir(),
-            unread: db::unread(folder).map(|(n, first)| (n, shown(&first))),
+            why: match dir.join(db::REBUILD).is_dir() {
+                _ if damaged => Why::Damaged,
+                true => Why::Unfinished,
+                false => Why::Lost,
+            },
+            // A damaged database cannot open without them.
+            unread: db::unread(folder)
+                .filter(|_| !damaged)
+                .map(|(n, first)| (n, shown(&first))),
             restore: restore_text(&dir),
         }
     }
 
     pub fn title(&self) -> &'static str {
-        match self.unfinished {
-            true => "The New Library Database Is Not Complete",
-            false => "The Library Database Is Lost",
+        match self.why {
+            Why::Lost => "The Library Database Is Lost",
+            Why::Damaged => "The Library Database Is Damaged",
+            Why::Unfinished => "The New Library Database Is Not Complete",
         }
     }
 
@@ -142,15 +161,25 @@ impl Lost {
         let f = shown_path(&self.folder);
         let not_now = self.decline_label();
         let lost = "Ratings, tags, titles and events that were only in the old database are lost.";
-        let mut s = match self.unfinished {
-            true => format!(
+        let make = "vernicia can make a new database from the photos in this folder.";
+        let wait = format!(
+            "If a copy or a restore of this folder still runs, choose “{not_now}” and wait until it ends."
+        );
+        let mut s = match self.why {
+            Why::Unfinished => format!(
                 "vernicia did not finish the new database of the library folder {f}. Thus the library does not show \
-                 all photos yet. {lost}"
+                 all photos yet. If the folder had an older database, its ratings, tags, titles and events are not in \
+                 the new one."
             ),
-            false => format!(
-                "The library folder {f} has no database. vernicia can make a new database from the photos in this \
-                 folder. {lost}\n\nIf a copy or a restore of this folder still runs, choose “{not_now}” and wait \
-                 until it ends. If you have a copy of the file vernicia.db, choose “{not_now}” too. {}",
+            Why::Lost => format!(
+                "The library folder {f} has no database. {make} {lost}\n\n{wait} If you have a copy of the file \
+                 vernicia.db, choose “{not_now}” too. {}",
+                self.restore
+            ),
+            Why::Damaged => format!(
+                "The database of the library folder {f} is damaged. {make} {lost}\n\nA copy of the file vernicia.db is \
+                 better than a new database. If you have one, choose “{not_now}”. {}\n\n{wait}\n\nvernicia did not \
+                 delete the damaged database. If you make a new one, vernicia keeps the damaged one too.",
                 self.restore
             ),
         };
@@ -182,9 +211,9 @@ impl Lost {
     }
 
     pub fn rebuild_label(&self) -> &'static str {
-        match self.unfinished {
-            true => "Continue",
-            false => "Make a New Database",
+        match self.why {
+            Why::Unfinished => "Continue",
+            Why::Lost | Why::Damaged => "Make a New Database",
         }
     }
 
@@ -197,7 +226,7 @@ impl Lost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     Message(ErrorMessage),
-    /// The database is lost: the page shows the offer.
+    /// The database is lost or damaged: the page shows the offer.
     Lost(Lost),
 }
 
@@ -235,7 +264,8 @@ pub struct Opened<T> {
     pub library: T,
     pub entries: Vec<Entry>,
     pub warning: Option<ErrorMessage>,
-    /// LIB-048: the new database needs an adopt in place of `folder`. The value is its `folder_id`.
+    /// The new database needs an adopt in place of `folder`: after a lost database (LIB-048), or in a new library
+    /// whose folder has photos in the layout (IMP-050). The value is its `folder_id`.
     pub adopt: Option<(u64, u64)>,
 }
 
@@ -272,7 +302,8 @@ pub fn open<T>(
     })?;
     let db = Arc::new(
         Db::open_with(folder, state, want, migrates).map_err(|e| match e.kind {
-            db::Kind::Lost => OpenError::Lost(Lost::new(folder)),
+            db::Kind::Lost => OpenError::Lost(Lost::new(folder, false)),
+            db::Kind::Corrupt => OpenError::Lost(Lost::new(folder, true)),
             db::Kind::NoLibrary if folder.is_dir() => no_library_error(folder).into(),
             _ => open_error(folder, &e).into(),
         })?,
@@ -293,7 +324,12 @@ pub fn open<T>(
     let entries = db
         .reader()
         .and_then(|r| vernicia_core::grid::entries(&r))
-        .map_err(|e| open_error(folder, &e))?;
+        // The mark of the integrity check does not see damage that came with no write.
+        .map_err(|e| db::confirm_damage(folder, e))
+        .map_err(|e| match e.kind {
+            db::Kind::Corrupt => OpenError::Lost(Lost::new(folder, true)),
+            _ => open_error(folder, &e).into(),
+        })?;
     Ok(Opened {
         adopt: db.rebuilding().then(|| folder_id(&canonical)),
         folder: canonical,
@@ -411,7 +447,7 @@ impl Library {
         })
     }
 
-    /// The open found a lost database (LIB-048): the page shows the offer.
+    /// The open found a lost or damaged database (LIB-048): the page shows the offer.
     pub fn lost(&mut self, lost: Lost) {
         self.page = Page::Lost(lost);
     }
@@ -445,12 +481,7 @@ impl Library {
 /// The message of a failed open (UI-007): what happened and what the owner can do.
 pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
     use db::Kind as K;
-    let f = folder.display();
-    let restore = format!(
-        "If you have a copy of the file vernicia.db, close vernicia. {} Or choose another library folder. vernicia did \
-         not change the database.",
-        restore_text(&folder.join(db::DIR))
-    );
+    let f = shown_path(folder);
     let (what, action): (String, &str) = match e.kind {
         K::NoLibrary => (
             format!("The library folder {f} is not available."),
@@ -474,7 +505,6 @@ pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
             ),
             "Choose another library folder. vernicia did not change these files.",
         ),
-        K::Corrupt => (format!("The library database in {f} is damaged."), &restore),
         K::TrashId => (
             format!("vernicia cannot make a new database in {f}: {}.", e.text),
             "vernicia gives no folder of the trash such a number. Move this folder out of the trash, then start vernicia again. vernicia changed no file.",
@@ -489,6 +519,12 @@ pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
         K::Busy => (
             format!("Another vernicia window or process uses the library in {f} now."),
             "Close each vernicia window, then start vernicia again. vernicia did not change the library.",
+        ),
+        K::Full => (
+            format!(
+                "The drive of the library folder {f} does not have enough free space. Thus vernicia could not open the library."
+            ),
+            "Make free space on this drive, then open the library again. vernicia did not change your photos.",
         ),
         _ => (
             format!("vernicia could not open the library in {f}: {}.", e.text),
@@ -506,7 +542,7 @@ pub fn make_error(folder: &Path, e: &std::io::Error) -> ErrorMessage {
     ErrorMessage {
         what: format!(
             "vernicia could not make the folder {}: {e}.",
-            folder.display()
+            shown_path(folder)
         ),
         action: "Make the folder yourself, or choose another library folder.".into(),
     }
@@ -517,7 +553,7 @@ pub fn no_library_error(folder: &Path) -> ErrorMessage {
     ErrorMessage {
         what: format!(
             "The library folder {} of the settings has no vernicia library.",
-            folder.display()
+            shown_path(folder)
         ),
         action: "Choose the library folder again. vernicia did not change the folder.".into(),
     }
@@ -529,7 +565,7 @@ pub fn shared_warning(folder: &Path, mode: u32) -> Option<ErrorMessage> {
     (mode & 0o022 != 0 && mode & 0o1000 == 0).then(|| ErrorMessage {
         what: format!(
             "Other users can write to the library folder {}. They can change and remove your photos.",
-            folder.display()
+            shown_path(folder)
         ),
         action: "Remove the write permission of the group and other users from the folder, or choose another library folder."
             .into(),
@@ -651,7 +687,10 @@ mod tests {
         let lost = |unfinished| Lost {
             folder: "/l".into(),
             trash: Some("/l/.vernicia/trash".into()),
-            unfinished,
+            why: match unfinished {
+                true => Why::Unfinished,
+                false => Why::Lost,
+            },
             unread: unfinished.then(|| (2, "2023".into())),
             restore: "RESTORE".into(),
         };
@@ -677,8 +716,7 @@ mod tests {
             let t = lost(unfinished).text();
             for part in [
                 "library folder /l",
-                "Ratings, tags, titles and events",
-                "are lost",
+                "atings, tags, titles and events",
                 "vernicia changes none of your photos.",
                 "Files in the trash stay in the trash folder /l/.vernicia/trash.",
             ] {
@@ -696,6 +734,26 @@ mod tests {
             ..lost(false)
         };
         assert!(!none.text().contains("trash"));
+        // The text of a damaged database first tells the loss, then the copy, then where the file goes.
+        let damaged = Lost {
+            why: Why::Damaged,
+            ..lost(false)
+        };
+        let t = damaged.text();
+        let at = |part: &str| t.find(part).unwrap_or_else(|| panic!("{part}: {t}"));
+        let order = [
+            "of the library folder /l is damaged",
+            "events that were only in the old database are lost.",
+            "A copy of the file vernicia.db is better",
+            "RESTORE",
+            "wait until it ends",
+            "vernicia keeps the damaged one too.",
+            "vernicia changes none of your photos.",
+        ]
+        .map(at);
+        assert!(order.is_sorted(), "{t}");
+        assert_eq!(damaged.title(), "The Library Database Is Damaged");
+        assert_eq!(damaged.rebuild_label(), "Make a New Database");
     }
 
     /// The folders of the environment: XDG values first, then HOME. The cap comes from the setting.
@@ -740,6 +798,24 @@ mod tests {
         assert_eq!(save_message::<()>(Ok(Ok(()))), None);
     }
 
+    /// Each message with a path shows a control character, a bidirectional character and a byte that is not UTF-8 as an
+    /// escape.
+    #[test]
+    fn each_path_is_clean() {
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"/l\n\xe2\x80\xae\xff"));
+        let io = std::io::Error::other("x");
+        for text in [
+            use_default_label(p),
+            open_error(p, &err(db::Kind::Io)).what,
+            open_error(p, &err(db::Kind::Full)).what,
+            make_error(p, &io).what,
+            no_library_error(p).what,
+            shared_warning(p, 0o777).unwrap().what,
+        ] {
+            assert!(text.contains("/l\\n\\u{202e}\\xff"), "{text:?}");
+        }
+    }
+
     #[test]
     fn label_cap_and_warning() {
         assert_eq!(use_default_label(Path::new("/h/P")), "Use /h/P");
@@ -770,6 +846,7 @@ mod tests {
             K::Writer,
             K::Busy,
             K::TrashId,
+            K::Full,
         ] {
             let m = open_error(Path::new("/my/lib"), &err(kind));
             assert!(m.what.contains("/my/lib"), "{kind:?}: {m:?}");
@@ -778,6 +855,8 @@ mod tests {
                 "{kind:?}: {m:?}"
             );
         }
+        let full = open_error(Path::new("/my/lib"), &err(db::Kind::Full));
+        assert!(full.action.starts_with("Make free space on this drive"));
         let m = make_error(Path::new("/x"), &std::io::Error::other("no space"));
         assert!(m.what.contains("no space") && m.action.ends_with('.'));
         let m = thumbs_error("no helper");

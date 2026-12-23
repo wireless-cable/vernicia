@@ -394,10 +394,32 @@ fn decode_err(e: image::ImageError) -> HelperError {
     err(kind, e.to_string())
 }
 
-/// The pixel cap and the decoded byte cap. Then the allocation limit of the decoder becomes twice the declared bytes
-/// and 64 MiB: a buffer that the declared size does not need, for example a GIF frame larger than its screen, fails
-/// before the allocation. Returns the stored size.
-fn caps(decoder: &mut impl ImageDecoder) -> Result<Size, HelperError> {
+/// The allocation limit of a decoder for an image of `total` decoded bytes: twice these bytes and 64 MiB, at most
+/// `MAX_ALLOC`. A buffer that the declared size does not need, for example a GIF frame larger than its screen, fails
+/// before the allocation.
+///
+/// A TIFF gets more. Its decoder subtracts the bytes of the image from the limit, and refuses a strip that is larger
+/// than the rest. One strip can hold the whole image, and the bytes of a CMYK image are 4/3 of `total`. The decoder
+/// reads a strip in small parts, except a JPEG strip. `RLIMIT_AS` bounds the memory for that one.
+fn alloc_limit(total: u64, tiff: bool) -> u64 {
+    const EXTRA: u64 = 64 << 20;
+    match tiff {
+        true => total * 3 + EXTRA,
+        false => (total * 2 + EXTRA).min(MAX_ALLOC),
+    }
+}
+
+/// The decoder for `file` and its stored size, after the caps.
+fn open_decoder(file: &File) -> Result<(impl ImageDecoder, Size), HelperError> {
+    let reader = image_reader(file)?;
+    let tiff = reader.format() == Some(ImageFormat::Tiff);
+    let mut decoder = reader.into_decoder().map_err(decode_err)?;
+    let size = caps(&mut decoder, tiff)?;
+    Ok((decoder, size))
+}
+
+/// The pixel cap and the decoded byte cap. Then the decoder gets its `alloc_limit`. Returns the stored size.
+fn caps(decoder: &mut impl ImageDecoder, tiff: bool) -> Result<Size, HelperError> {
     let (width, height) = decoder.dimensions();
     let area = u64::from(width) * u64::from(height);
     if area == 0 {
@@ -411,7 +433,7 @@ fn caps(decoder: &mut impl ImageDecoder) -> Result<Size, HelperError> {
         return Err(err(ErrKind::TooLarge, format!("{n} decoded bytes")));
     }
     let mut limits = Limits::no_limits();
-    limits.max_alloc = Some((decoder.total_bytes() * 2 + (64 << 20)).min(MAX_ALLOC));
+    limits.max_alloc = Some(alloc_limit(decoder.total_bytes(), tiff));
     decoder.set_limits(limits).map_err(decode_err)?;
     Ok(Size { width, height })
 }
@@ -440,11 +462,13 @@ fn thumb(file: &File, edge: u32, out: OwnedFd) -> HelperResult {
     if edge == 0 {
         return Err(err(ErrKind::Unsupported, "edge 0"));
     }
-    let mut decoder = image_reader(file)?.into_decoder().map_err(decode_err)?;
-    let Size {
-        width: w,
-        height: h,
-    } = caps(&mut decoder)?;
+    let (
+        decoder,
+        Size {
+            width: w,
+            height: h,
+        },
+    ) = open_decoder(file)?;
     let orientation = orientation(file, || exif_block(file));
     let img = DynamicImage::from_decoder(decoder).map_err(decode_err)?;
     let mut img = if w > edge || h > edge {
@@ -481,8 +505,7 @@ fn full(file: &File, format: vernicia_proto::PixelFormat, out: OwnedFd) -> Helpe
     if format != vernicia_proto::PixelFormat::Rgba8 {
         return Err(err(ErrKind::Unsupported, format!("{format:?} output")));
     }
-    let mut decoder = image_reader(file)?.into_decoder().map_err(decode_err)?;
-    let stored = caps(&mut decoder)?;
+    let (decoder, stored) = open_decoder(file)?;
     let orientation = orientation(file, || exif_block(file));
     let turned = matches!(
         orientation,
@@ -561,7 +584,7 @@ fn decode_cached(
         limits.max_image_height = Some(edge);
         reader.limits(limits);
         let mut decoder = reader.into_decoder().map_err(decode_err)?;
-        let size = caps(&mut decoder)?;
+        let size = caps(&mut decoder, false)?;
         if size.width > edge || size.height > edge {
             return Err(err(
                 ErrKind::TooLarge,
@@ -644,7 +667,8 @@ fn reduce_by(rgb: &image::RgbImage, k: usize, out: &mut [u8]) {
 fn probe(file: &File) -> HelperResult {
     let reader = image_reader(file)?;
     let jpeg = reader.format() == Some(ImageFormat::Jpeg);
-    let size = caps(&mut reader.into_decoder().map_err(decode_err)?)?;
+    // The limit of the decoder has no effect: a probe decodes nothing.
+    let size = caps(&mut reader.into_decoder().map_err(decode_err)?, false)?;
     let block = exif_block(file);
     // The same source as the thumbnail, so the two never disagree.
     let orientation = orientation(file, || block.as_deref());
@@ -702,6 +726,20 @@ mod tests {
         assert_eq!(motion::MAX_STILL_US, vernicia_proto::MAX_STILL_US);
         assert_eq!(motion::MIN_LEN, vernicia_proto::MIN_MOTION_LEN);
         assert_eq!(motion::MAX_SCAN, MAX_EXIF_SCAN);
+    }
+
+    /// The decoder of a TIFF subtracts the bytes of the image from its limit. The rest takes a strip with all the
+    /// pixels: RGB at the pixel cap, and 4 CMYK bytes for 3 decoded bytes. Control: another format has the byte cap.
+    #[test]
+    fn the_limit_of_a_tiff_takes_one_strip() {
+        for (total, image) in [
+            (MAX_PIXELS * 3, MAX_PIXELS * 3),
+            (MAX_PIXELS * 3, MAX_PIXELS * 4),
+        ] {
+            assert!(alloc_limit(total, true) - image >= image);
+            assert_eq!(alloc_limit(total, false), MAX_ALLOC);
+        }
+        assert_eq!(alloc_limit(100, false), 200 + (64 << 20));
     }
 
     /// A blank character passes the format character map but fails `text_ok`: the text becomes the fixed text.
@@ -881,7 +919,7 @@ mod test_mode {
         }
 
         /// `connect:<port>` to 127.0.0.1, `write:<path>` (open and write a file), `write-fd` (write into the first
-        /// fd of the request), `log` (stderr lines), `hang`, `abort` or `raise:<signal>` to itself. The
+        /// fd of the request), `log` (stderr lines), `hang`, `busy`, `abort` or `raise:<signal>` to itself. The
         /// reply is `Ok` when the try succeeded.
         /// `inflight` and `inflight:nofd` reply `Err`, and `after_reply` sends the extra frame. `flood` writes
         /// 5000 lines of 2000 bytes to stderr and replies `Err`. `spin` writes newlines to stderr until the kill.
@@ -929,6 +967,13 @@ mod test_mode {
                     let _ = std::io::stderr().write_all(b"hang\n");
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
+                }
+                // As `hang`, but it uses the CPU.
+                ("busy", _) => {
+                    let _ = std::io::stderr().write_all(b"hang\n");
+                    loop {
+                        std::hint::spin_loop();
                     }
                 }
                 ("abort", _) => std::process::abort(),

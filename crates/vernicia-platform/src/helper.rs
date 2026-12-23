@@ -126,6 +126,9 @@ pub enum ProcError {
     /// The helper spent the log budget of the slot. The reader closed the stderr pipe and killed the helper. The
     /// slot handles this as a crash.
     LogBudget,
+    /// The caller stopped the request ([`HelperProc::stop`], [`HelperProc::stop_with`]). This says nothing about the
+    /// file.
+    Stopped,
 }
 
 /// Writes one warning line to stderr. A write that fails has no other place to report to. `eprintln!` panics on it, for
@@ -148,6 +151,9 @@ fn end_signal(helper: &mut Helper) -> Option<i32> {
 /// The error for `e`, after which `helper` is killed and reaped. A helper that ended before the kill keeps its own
 /// status.
 fn channel_error(helper: &mut Helper, e: ChannelError) -> ProcError {
+    if matches!(e, ChannelError::Stopped) {
+        return ProcError::Stopped;
+    }
     match end_signal(helper) {
         Some(n) => ProcError::Spawn(io::Error::other(format!("signal {n} ended the helper"))),
         None => ProcError::Channel(e),
@@ -256,6 +262,11 @@ pub struct HelperProc {
     motion_failures: u32,
     /// The deadline of the last request.
     last_deadline: Duration,
+    /// True stops the request that runs and each later request of this slot (ARC-011). The helper ends, and this is no
+    /// crash.
+    pub stop: Arc<AtomicBool>,
+    /// The same for the requests of one [`HelperProc::stop_with`].
+    job_stop: Option<Arc<AtomicBool>>,
 }
 
 impl HelperProc {
@@ -289,6 +300,8 @@ impl HelperProc {
             last_hello: None,
             motion_failures: 0,
             last_deadline: DEADLINE,
+            stop: Arc::default(),
+            job_stop: None,
         })
     }
 
@@ -300,6 +313,30 @@ impl HelperProc {
     /// The deadline of the last request, for the tests.
     pub fn last_deadline(&self) -> Duration {
         self.last_deadline
+    }
+
+    /// The crashes in a row, for the tests.
+    pub fn crashes(&self) -> u32 {
+        self.crashes
+    }
+
+    /// Runs `job` with this slot. True in `stop` ends the requests of `job` only.
+    pub fn stop_with<T>(&mut self, stop: &Arc<AtomicBool>, job: impl FnOnce(&mut Self) -> T) -> T {
+        /// A panic of `job` must not leave its flag for the later requests of the slot.
+        struct Clear<'a>(&'a mut HelperProc);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.job_stop = None;
+            }
+        }
+        self.job_stop = Some(Arc::clone(stop));
+        job(Clear(self).0)
+    }
+
+    /// The check of both stops, for a wait that does not borrow the slot.
+    fn stopped(&self) -> impl Fn() -> bool + use<> {
+        let stops = [Some(Arc::clone(&self.stop)), self.job_stop.clone()];
+        move || stops.iter().flatten().any(|s| s.load(Ordering::Relaxed))
     }
 
     fn start(&mut self, timeout: Duration) -> Result<Running, ProcError> {
@@ -342,7 +379,7 @@ impl HelperProc {
         };
         let checked = running
             .helper
-            .reply(timeout)
+            .reply(timeout, &self.stopped())
             .map_err(|e| channel_error(&mut running.helper, e))
             .and_then(|f| check_reply(&hello, &f, self.role, &[]).map_err(ProcError::Hello));
         match checked {
@@ -383,9 +420,9 @@ impl HelperProc {
     /// gave to a helper: the file offset belongs to the open file description, which the helper shares.
     ///
     /// Each error, and each `Err` reply of the helper, ends the helper. The next request starts a new one. Each
-    /// error other than `Usage` is a crash, and so is a helper that spent the log budget after a good reply. The
-    /// next start waits `backoff` of the crash count. The count goes back to 0 after `BACKOFF_QUIET` without a
-    /// crash.
+    /// error other than `Usage` and `Stopped` is a crash, and so is a helper that spent the log budget after a good
+    /// reply. The next start waits `backoff` of the crash count. The count goes back to 0 after `BACKOFF_QUIET`
+    /// without a crash.
     pub fn request(
         &mut self,
         op: Op,
@@ -416,6 +453,10 @@ impl HelperProc {
             return Err(ProcError::Usage(
                 "an input fd is not a read-only regular file",
             ));
+        }
+        let stopped = self.stopped();
+        if stopped() {
+            return Err(ProcError::Stopped);
         }
         self.last_deadline = timeout;
         self.seq = self.seq.wrapping_add(1);
@@ -454,7 +495,7 @@ impl HelperProc {
             None => {
                 std::thread::sleep(self.next_wait());
                 let started = self.start(timeout.min(DEADLINE));
-                if started.is_err() {
+                if matches!(&started, Err(e) if !matches!(e, ProcError::Stopped)) {
                     self.crash();
                 }
                 started?
@@ -463,7 +504,7 @@ impl HelperProc {
         let result = running
             .helper
             .send(&frame, &fds)
-            .and_then(|()| running.helper.reply(timeout))
+            .and_then(|()| running.helper.reply(timeout, &stopped))
             .map_err(|e| channel_error(&mut running.helper, e))
             .and_then(|reply| {
                 let sealed = outs
@@ -476,10 +517,10 @@ impl HelperProc {
                     check_reply(&req, &reply, self.role, &lens).map_err(ProcError::Reply)?;
                 Ok((checked, sealed))
             });
-        let result = if running.log_spent.load(Ordering::SeqCst) {
-            Err(ProcError::LogBudget)
-        } else {
-            result
+        let result = match result {
+            Err(ProcError::Stopped) => Err(ProcError::Stopped),
+            _ if running.log_spent.load(Ordering::SeqCst) => Err(ProcError::LogBudget),
+            r => r,
         };
         running.requests += files;
         let keep =
@@ -491,16 +532,15 @@ impl HelperProc {
         } else {
             running.stop()
         };
-        if result.is_err() || spent_late {
+        if spent_late || matches!(&result, Err(e) if !matches!(e, ProcError::Stopped)) {
             self.crash();
         }
         result
     }
 
     /// Sends `Op::Thumb` for `file` with an output buffer of `jpeg_buf_len(edge)` and the deadline of
-    /// [`decode_deadline`]. A file that is large enough for more than `DEADLINE` gets an `Op::Probe` first, for the
-    /// pixel count. Returns the JPEG bytes of the checked reply and the perceptual hash, or the `Err` reply of the
-    /// helper.
+    /// [`decode_deadline`]. A file above 12.5 MB gets an `Op::Probe` first, for the pixel count. Returns the JPEG bytes
+    /// of the checked reply and the perceptual hash, or the `Err` reply of the helper.
     pub fn thumb(&mut self, file: BorrowedFd, edge: u32) -> Result<ThumbReply, ProcError> {
         let len = len_of(file);
         let mut deadline = decode_deadline(MAX_PIXELS, len);
@@ -584,8 +624,8 @@ impl HelperProc {
     /// good helper sends none. The log gets the first failures of the slot and then a count (`logs_failure`).
     ///
     /// A `Sandbox` or `Internal` reply (the helper could not work) goes to the caller. It says nothing about the file.
-    /// An error says nothing about it either: `Usage`, or a helper that does not start, fails its `Hello` check or ends
-    /// by a signal of `END_SIGNALS`.
+    /// An error says nothing about it either: `Usage`, `Stopped`, or a helper that does not start, fails its `Hello`
+    /// check or ends by a signal of `END_SIGNALS`.
     pub fn motion(
         &mut self,
         file: BorrowedFd,
@@ -609,9 +649,12 @@ impl HelperProc {
                     });
                 }
             },
-            Err(e @ (ProcError::Usage(_) | ProcError::Spawn(_) | ProcError::Hello(_))) => {
-                return Err(e);
-            }
+            Err(
+                e @ (ProcError::Usage(_)
+                | ProcError::Spawn(_)
+                | ProcError::Hello(_)
+                | ProcError::Stopped),
+            ) => return Err(e),
             Err(e) => e,
         };
         Ok(Ok(self.motion_failed(&format!("{failed:?}"))))
@@ -630,11 +673,11 @@ impl HelperProc {
     }
 
     /// Sends `Op::Full` for `file` with an output buffer of `size` in RGBA8, the upright size of the image, and the
-    /// deadline of [`decode_deadline`]. Returns the size and the tightly packed RGBA8 pixels of the checked reply, or the `Err`
-    /// reply of the helper. `check_reply` proves that the buffer length is width x height x 4 of the reply. A reply
-    /// with another size than `size` is a bad reply (`Dims`), also when its area is the same: a forged shape such as
-    /// 50,000,000 x 2 would pass the area cap of `check_reply`. A size whose buffer length does not fit in `u64` and
-    /// `usize` is `Usage`.
+    /// deadline `DEADLINE`: the viewer asks for at most 50 megapixels. Returns the size and the tightly packed RGBA8
+    /// pixels of the checked reply, or the `Err` reply of the helper. `check_reply` proves that the buffer length is
+    /// width x height x 4 of the reply. A reply with another size than `size` is a bad reply (`Dims`), also when its
+    /// area is the same: a forged shape such as 50,000,000 x 2 would pass the area cap of `check_reply`. A size whose
+    /// buffer length does not fit in `u64` and `usize` is `Usage`.
     pub fn full(&mut self, file: BorrowedFd, size: Size) -> Result<DecodedReply, ProcError> {
         let len = u64::from(size.width)
             .checked_mul(u64::from(size.height))
@@ -647,8 +690,7 @@ impl HelperProc {
             format: PixelFormat::Rgba8,
             out: FdSlot(1),
         };
-        let deadline = decode_deadline(len / 4, len_of(file));
-        let (checked, sealed) = self.request(op, &[file], vec![out], deadline)?;
+        let (checked, sealed) = self.request(op, &[file], vec![out], DEADLINE)?;
         let got = match checked.into_result() {
             Ok(Payload::Pixels(got)) => got,
             Ok(_) => return Err(self.bad_reply(vernicia_proto::Error::WrongPayload)),
@@ -954,11 +996,12 @@ mod tests {
     }
 
     /// ARC-011: a small image keeps 30 s, and the deadline grows with the pixel count up to 120 s at the pixel cap. The
-    /// margin: 184 ns for each pixel, 4 times the slowest measured decode, fits at each count. A small file that claims
-    /// the pixel cap gets no more time. No count gives more than the maximum.
+    /// margin: `SLOW_NS` for each pixel, 4 times the slowest measured decode, fits at each count. A small file that
+    /// claims the pixel cap gets no more time. No count gives more than the maximum.
     #[test]
     fn the_decode_deadline_grows_with_the_pixels() {
         const MP: u64 = 1_000_000;
+        const SLOW_NS: u64 = 184;
         let secs = |pixels, len| decode_deadline(pixels, len).as_secs_f64();
         for (mp, want) in [
             (0, 30.0),
@@ -968,7 +1011,7 @@ mod tests {
             (400, 120.0),
         ] {
             assert_eq!(secs(mp * MP, mp * MP), want, "{mp} megapixels");
-            assert!((mp * MP * 184) as f64 / 1e9 < want);
+            assert!((mp * MP * SLOW_NS) as f64 / 1e9 < want);
         }
         assert_eq!(
             DECODE_DEADLINE_MAX.as_secs_f64(),
@@ -1111,6 +1154,24 @@ mod tests {
         st.st_uid = euid;
         st.st_mode |= 0o002;
         assert!(trusted(&st, &exe).is_err());
+    }
+
+    /// The flag of `stop_with` ends with its job, also when the job panics. Control: the flag stops the slot in the job.
+    #[test]
+    fn a_panic_of_a_job_clears_its_stop() {
+        let exe = std::env::current_exe().unwrap();
+        let mut p =
+            HelperProc::new(&exe, &[], Role::Image, Box::new(|| Box::new(|_: &[u8]| {}))).unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let job = std::panic::AssertUnwindSafe(|| {
+            p.stop_with(&stop, |p| {
+                assert!(p.stopped()(), "control");
+                std::panic::resume_unwind(Box::new("the panic of the job"));
+            })
+        });
+        let e = std::panic::catch_unwind(job).unwrap_err();
+        assert_eq!(e.downcast_ref(), Some(&"the panic of the job"));
+        assert!(!p.stopped()());
     }
 
     /// The crash count stays until `BACKOFF_QUIET` passes without a crash. Control: a crash just now keeps it.

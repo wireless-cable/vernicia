@@ -2916,7 +2916,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vernicia"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "atspi",
  "glib-unix",
@@ -2936,11 +2936,11 @@ dependencies = [
 
 [[package]]
 name = "vernicia-ai"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "vernicia-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "notify",
  "quick-xml",
@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "vernicia-decode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -2968,14 +2968,14 @@ dependencies = [
 
 [[package]]
 name = "vernicia-failpoint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "vernicia-helper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "vernicia-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gio",
  "landlock",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "vernicia-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "postcard",
  "serde",
@@ -3014,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "vernicia-testkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "kamadak-exif",
@@ -3026,7 +3026,7 @@ dependencies = [
 
 [[package]]
 name = "vernicia-viewmodel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gio",
  "vernicia-core",

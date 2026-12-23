@@ -51,17 +51,47 @@ fn drop_off<T: Send + 'static>(t: T) {
 /// The `Media` of the import: a pool job of the class `Import` sends `Probe`, then `Thumb` for the perceptual
 /// hash and then `Motion` (LIB-047) to the helper of its thread (B1). The import calls it on a thread of its own
 /// pool, which waits for the job.
-struct HelperMedia(Arc<Pool<Slot>>);
+struct HelperMedia {
+    pool: Arc<Pool<Slot>>,
+    /// The import is cancelled.
+    stop: Arc<AtomicBool>,
+}
+
+impl HelperMedia {
+    fn new(pool: &Arc<Pool<Slot>>) -> Self {
+        Self {
+            pool: Arc::clone(pool),
+            stop: Arc::default(),
+        }
+    }
+}
 
 impl Media for HelperMedia {
     fn probe(&self, file: &File) -> Result<Probe, ProbeError> {
         let file = reopen(file)?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.0.submit_with(Class::Import, move |slot: &mut Slot| {
-            let _ = tx.send(probe(&mut slot.0, &file));
-        });
-        rx.recv()
-            .unwrap_or_else(|_| Err(not_done("the pool dropped the probe job".into())))
+        let stop = Arc::clone(&self.stop);
+        self.pool
+            .submit_with(Class::Import, move |slot: &mut Slot| {
+                let _ = tx.send(slot.0.stop_with(&stop, |h| probe(h, &file)));
+            });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => return r,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(not_done("the pool dropped the probe job".into()));
+                }
+                // The job can wait behind the thumbnails of the grid, which a cancel does not stop.
+                Err(mpsc::RecvTimeoutError::Timeout) if self.stop.load(Ordering::Relaxed) => {
+                    return Err(ProbeError::Stopped);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -104,6 +134,7 @@ fn media_result<T>(r: Result<Result<T, HelperError>, ProcError>) -> Result<T, Pr
                 not_done(format!("helper: {:?}: {}", e.kind, e.text))
             }
         },
+        Err(ProcError::Stopped) => ProbeError::Stopped,
         Err(e @ (ProcError::Spawn(_) | ProcError::Hello(_) | ProcError::Usage(_))) => {
             not_done(format!("helper: {e:?}"))
         }
@@ -121,7 +152,7 @@ pub(crate) fn recovery_at_open(
     db: &Db,
     pool: &Arc<Pool<Slot>>,
 ) -> Option<vernicia_viewmodel::ErrorMessage> {
-    match import::recover(db, &HelperMedia(Arc::clone(pool))) {
+    match import::recover(db, &HelperMedia::new(pool)) {
         Ok(r) => vm::recovery_message(&r),
         Err(e) => Some(vm::recovery_error(&e.to_string())),
     }
@@ -366,7 +397,7 @@ pub(crate) fn propose(app: &Rc<App>, s: Sources) {
 /// Copies the state of the import view model into the dialog. The state of the mode action is a copy of the mode
 /// of the view model.
 fn show_dialog(app: &App) {
-    if app.left.get() {
+    if app.has_left() {
         return;
     }
     let (dialog, sources, summary, lines, mode, in_place) = {
@@ -428,7 +459,7 @@ pub(crate) fn run_next(app: &Rc<App>) {
     let started = Pool::from_system()
         .map_err(|e| e.to_string())
         .and_then(|pool| {
-            let media = Arc::new(HelperMedia(Arc::clone(&target.pool)));
+            let media = Arc::new(HelperMedia::new(&target.pool));
             import::start(Arc::clone(&target.db), Arc::new(pool), media, req, None)
                 .map_err(|e| e.to_string())
         });
@@ -487,7 +518,7 @@ fn finished(
                 .unwrap_or_default();
         {
             let mut i = a.importer.borrow_mut();
-            if a.left.get() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if a.has_left() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 i.cancel();
             }
             i.finished(report, names);
@@ -497,7 +528,7 @@ fn finished(
             run_next(&a);
         } else {
             a.main.borrow_mut().finish();
-            if let Some(t) = target.as_ref().filter(|_| !a.left.get()) {
+            if let Some(t) = target.as_ref().filter(|_| !a.has_left()) {
                 reload(&a, t);
             }
         }
@@ -642,6 +673,8 @@ mod tests {
             ))
         );
         assert_eq!(media_result::<u8>(Ok(Ok(7))), Ok(7));
+        let stopped = media_result::<()>(Err(ProcError::Stopped));
+        assert_eq!(stopped, Err(ProbeError::Stopped));
     }
 
     /// The tests with the real sandboxed helper (`cargo test --features it` builds it next to the test program).
@@ -741,7 +774,7 @@ mod tests {
             let r = import::start(
                 Arc::clone(&db),
                 Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
-                Arc::new(HelperMedia(helper_pool())),
+                Arc::new(HelperMedia::new(&helper_pool())),
                 Request::new(&src, import::folder_id(&src), Mode::Copy),
                 None,
             )
@@ -796,11 +829,11 @@ mod tests {
             std::fs::remove_dir_all(&d).unwrap();
         }
 
-        /// IT-LIB-015: the six files of the acceptance through the real sandboxed helper. The library has a photo. Three
-        /// copies with its capture time are duplicates of it: a recompressed one, one with half the width and height,
-        /// and one with other EXIF values and an XMP packet. A copy with no capture time is a new item and a possible
-        /// duplicate. The controls: another photo with the same capture time, and another photo with no capture time,
-        /// are new items and not in the list.
+        /// IT-LIB-015: the six files of the acceptance through the real sandboxed helper. The library has a photo.
+        /// Three copies with its capture time are duplicates of it: a recompressed one, one with half the width and
+        /// height, and one with other EXIF values and an XMP packet. A copy with no capture time is a new item and a
+        /// possible duplicate. The controls: another photo with the same capture time, and another photo with no
+        /// capture time, are new items and not in the list.
         #[test]
         fn near_copies_through_the_real_helper() {
             let d = root("near");
@@ -846,7 +879,7 @@ mod tests {
                 import::start(
                     Arc::clone(&db),
                     Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
-                    Arc::new(HelperMedia(Arc::clone(&pool))),
+                    Arc::new(HelperMedia::new(&pool)),
                     Request::new(dir, import::folder_id(dir), Mode::Copy),
                     None,
                 )
@@ -908,7 +941,7 @@ mod tests {
             .unwrap();
             let file = File::open(&path).unwrap();
             let pool = helper_pool();
-            let media = HelperMedia(Arc::clone(&pool));
+            let media = HelperMedia::new(&pool);
             for signal in ["HUP", "INT", "TERM", "KILL"] {
                 // Each of the two threads has one job at the same time, so each slot gets a helper.
                 let both = Arc::new(std::sync::Barrier::new(2));
@@ -1041,7 +1074,7 @@ mod tests {
                 let r = import::start(
                     Arc::clone(&db),
                     Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
-                    Arc::new(HelperMedia(helper_pool_with(action))),
+                    Arc::new(HelperMedia::new(&helper_pool_with(action))),
                     Request::new(&src, import::folder_id(&src), Mode::Copy),
                     None,
                 )
@@ -1086,6 +1119,161 @@ mod tests {
                 drop(db);
                 std::fs::remove_dir_all(&d).unwrap();
             }
+        }
+
+        /// Two pool helpers that hang at the video part of a file with the mark `!`, and a receiver that gets a message
+        /// for each hang. True in the flag is the close of the library.
+        fn hanging_pool() -> (Arc<Pool<Slot>>, mpsc::Receiver<()>, Arc<AtomicBool>) {
+            let (tx, rx) = mpsc::channel();
+            let stop = Arc::<AtomicBool>::default();
+            let slots = (0..2)
+                .map(|_| {
+                    let tx = tx.clone();
+                    let log = Box::new(move || {
+                        let tx = tx.clone();
+                        Box::new(move |l: &[u8]| {
+                            if l.ends_with(b"hang") {
+                                let _ = tx.send(());
+                            }
+                        }) as _
+                    });
+                    let mut h = helper(&["--it-motion", "hang"], log);
+                    h.stop = Arc::clone(&stop);
+                    Slot(h)
+                })
+                .collect();
+            (Arc::new(Pool::with_helpers(slots).unwrap()), rx, stop)
+        }
+
+        fn count(db: &Db, sql: &str) -> i64 {
+            let r = db.reader().unwrap();
+            r.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+
+        /// IMP-013: a cancel ends the probe that hangs in its helper, long before its deadline. The photo stays at the
+        /// source, is not done in the report, and has no row and no temp file. The helpers then work for the next job,
+        /// and a later import gets the photo. A probe that waits behind another job of the pool ends too.
+        #[test]
+        fn a_cancel_ends_the_probe_that_runs() {
+            let d = root("cancel-probe");
+            let src = d.join("src");
+            let mut bytes = jpeg_of(
+                &scene(64, 48, 0),
+                90,
+                &exif("2024:05:01 12:00:00", "F", None),
+            );
+            // The helper hangs at a file that ends with this mark.
+            bytes.push(b'!');
+            std::fs::write(src.join("a.jpg"), &bytes).unwrap();
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            let start = |pool: &Arc<Pool<Slot>>| {
+                import::start(
+                    Arc::clone(&db),
+                    Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                    Arc::new(HelperMedia::new(pool)),
+                    Request::new(&src, import::folder_id(&src), Mode::Move),
+                    None,
+                )
+                .unwrap()
+            };
+            let (pool, hangs, _) = hanging_pool();
+            let run = start(&pool);
+            hangs.recv().unwrap();
+            let t = std::time::Instant::now();
+            run.cancel();
+            let r = run.wait();
+            assert!(t.elapsed() < DEADLINE / 2, "{:?}", t.elapsed());
+            assert_eq!(r.not_done, [PathBuf::from("a.jpg")], "{r:?}");
+            assert!(r.cancelled && r.entries.is_empty(), "{r:?}");
+            assert!(src.join("a.jpg").is_file());
+            assert_eq!(count(&db, "SELECT count(*) FROM file"), 0);
+            assert_eq!(count(&db, "SELECT count(*) FROM import_op"), 0);
+            let temps = std::fs::read_dir(d.join("lib/.vernicia/tmp")).unwrap();
+            assert_eq!(temps.count(), 0);
+
+            // Both helpers work again: the two jobs are in the pool at the same time.
+            let both = Arc::new(std::sync::Barrier::new(2));
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..2 {
+                let (both, tx) = (Arc::clone(&both), tx.clone());
+                pool.submit_with(Class::Import, move |s: &mut Slot| {
+                    both.wait();
+                    let ping = s.0.request(vernicia_proto::Op::Ping, &[], vec![], DEADLINE);
+                    let _ = tx.send((ping.is_ok(), s.0.crashes()));
+                });
+            }
+            assert_eq!([rx.recv().unwrap(), rx.recv().unwrap()], [(true, 0); 2]);
+
+            let (busy, ready) = (mpsc::channel::<()>(), mpsc::channel());
+            let hold = Arc::new(std::sync::Mutex::new(busy.1));
+            for _ in 0..2 {
+                let (hold, ready) = (Arc::clone(&hold), ready.0.clone());
+                pool.submit_with(Class::VisibleThumbnail, move |_: &mut Slot| {
+                    ready.send(()).unwrap();
+                    let _ = hold.lock().unwrap().recv();
+                });
+            }
+            ready.1.recv().unwrap();
+            ready.1.recv().unwrap();
+            let media = HelperMedia::new(&pool);
+            media.stop();
+            let file = File::open(src.join("a.jpg")).unwrap();
+            assert_eq!(media.probe(&file), Err(ProbeError::Stopped));
+            drop(busy.0);
+
+            let r = start(&helper_pool()).wait();
+            assert!(!src.join("a.jpg").exists(), "{r:?}");
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM file WHERE state = 'ok'"),
+                1
+            );
+            drop(db);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// IMP-011: the close of the library ends the probe of the recovery that hangs. The file waits with no row and
+        /// no failed mark, and the next open finishes it.
+        #[test]
+        fn the_close_ends_the_probe_of_the_recovery() {
+            let d = root("recover-stop");
+            let lib = d.join("lib");
+            let mut bytes = jpeg_of(&scene(64, 48, 1), 90, &Exif::default());
+            bytes.push(b'!');
+            std::fs::write(lib.join("a.jpg"), &bytes).unwrap();
+            let sha: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let db = Db::open_at(&lib, &d.join("state")).unwrap();
+            let sql = format!(
+                "INSERT INTO import_job (id, source, mode, started_ts) VALUES (7, x'2f', 'copy', 0); \
+                 INSERT INTO import_op (job_id, source_path, final_path, sha256, step, size) \
+                 VALUES (7, x'2f78', CAST('a.jpg' AS BLOB), x'{sha}', 'renamed', {})",
+                bytes.len()
+            );
+            db.writer()
+                .call(move |c| c.execute_batch(&sql))
+                .recv()
+                .unwrap()
+                .unwrap();
+            let (pool, hangs, stop) = hanging_pool();
+            let stopper = std::thread::spawn(move || {
+                hangs.recv().unwrap();
+                stop.store(true, Ordering::Relaxed);
+                std::time::Instant::now()
+            });
+            recovery_at_open(&db, &pool).expect("a message");
+            let t = stopper.join().unwrap().elapsed();
+            assert!(t < DEADLINE / 2, "{t:?}");
+            assert_eq!(count(&db, "SELECT count(*) FROM file"), 0);
+            assert_eq!(count(&db, "SELECT count(*) FROM import_op"), 1);
+            recovery_at_open(&db, &helper_pool()).expect("a message");
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM file WHERE state = 'ok'"),
+                1
+            );
+            drop(db);
+            std::fs::remove_dir_all(&d).unwrap();
         }
 
         /// IMP-011: the recovery at the open finishes a journal row at `renamed` with the probe of the real helper,

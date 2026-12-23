@@ -54,13 +54,16 @@ fn log_factory(name: String) -> LogFactory {
     })
 }
 
-pub(crate) fn slot(helper: &Path, name: String) -> std::io::Result<HelperProc> {
-    HelperProc::new(helper, &[], Role::Image, log_factory(name))
+/// A helper slot of the app. True in `stop` ends its requests.
+fn slot(helper: &Path, name: String, stop: &Arc<AtomicBool>) -> std::io::Result<HelperProc> {
+    let mut h = HelperProc::new(helper, &[], Role::Image, log_factory(name))?;
+    h.stop = Arc::clone(stop);
+    Ok(h)
 }
 
 /// A helper result as a `Failure`: an `Err` reply is `Answer`. `ProcError::Reply` and `ProcError::Usage` are
-/// `BadReply`: each try gives the same result. `Spawn` is `NotStarted`: the request did not go out. Each other error
-/// (`Channel`, `Hello`, `Seal`, `LogBudget`) is `Stopped`.
+/// `BadReply`: each try gives the same result. `Spawn` and `Stopped` are `NotStarted`: no helper read the file. Each
+/// other error (`Channel`, `Hello`, `Seal`, `LogBudget`) is `Stopped`.
 fn result<T>(r: Result<Result<T, HelperError>, ProcError>) -> Result<T, Failure> {
     match r {
         Ok(Ok(v)) => Ok(v),
@@ -68,7 +71,9 @@ fn result<T>(r: Result<Result<T, HelperError>, ProcError>) -> Result<T, Failure>
         Err(e @ (ProcError::Reply(_) | ProcError::Usage(_))) => {
             Err(Failure::BadReply(format!("{e:?}")))
         }
-        Err(e @ ProcError::Spawn(_)) => Err(Failure::NotStarted(format!("{e:?}"))),
+        Err(e @ (ProcError::Spawn(_) | ProcError::Stopped)) => {
+            Err(Failure::NotStarted(format!("{e:?}")))
+        }
         Err(e) => Err(Failure::Stopped(format!("{e:?}"))),
     }
 }
@@ -154,7 +159,13 @@ struct Open {
 impl Library {
     /// Starts the pool helpers, the cache in `cache` and the grid and viewer helpers. Each helper process starts at
     /// its first request. Call it on a worker thread: it starts processes and threads and opens the cache database.
-    pub fn start(db: Arc<Db>, cache: &Path, cap: u64) -> Result<Self, String> {
+    /// True in `stop` ends the request of each helper, also in the recovery of this call.
+    pub fn start(
+        db: Arc<Db>,
+        cache: &Path,
+        cap: u64,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         // The folder that the database open checked, not a second open by path.
         let root = db
             .library_fd()
@@ -180,7 +191,7 @@ impl Library {
         let helper = helper_path().map_err(|e| format!("cannot find the helper program: {e}"))?;
         let n = worker_count(system_cpus()).get();
         let slots = (0..n)
-            .map(|i| slot(&helper, format!("pool{i}")).map(Slot))
+            .map(|i| slot(&helper, format!("pool{i}"), stop).map(Slot))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("helper {}: {e}", helper.display()))?;
         let pool = Arc::new(Pool::with_helpers(slots).map_err(|e| e.to_string())?);
@@ -200,7 +211,7 @@ impl Library {
         };
         // An error below drops `library`: the drop stops the helper threads that started.
         for i in 0..GRID_HELPERS {
-            let s = slot(&helper, format!("grid{i}")).map_err(|e| e.to_string())?;
+            let s = slot(&helper, format!("grid{i}"), stop).map_err(|e| e.to_string())?;
             let s = Arc::new(Mutex::new(s));
             // Two threads for each helper: one makes and reads buffers while the helper works for the other.
             for t in 0..2 {
@@ -229,7 +240,7 @@ impl Library {
                     .map_err(|e| format!("cannot start a grid helper thread: {e}"))?;
             }
         }
-        let mut s = Viewer(slot(&helper, "viewer".into()).map_err(|e| e.to_string())?);
+        let mut s = Viewer(slot(&helper, "viewer".into(), stop).map_err(|e| e.to_string())?);
         let (l, root) = (Arc::clone(&library.viewer), Arc::clone(&library.root));
         std::thread::Builder::new()
             .name("viewer".into())
@@ -386,8 +397,8 @@ mod tests {
     use std::io;
     use vernicia_proto::ErrKind;
 
-    /// The mapping onto the generator errors: an `Err` reply, `Reply` and `Usage` are `File`; `Spawn` is
-    /// `Unavailable`; each other error is `Crash`.
+    /// The mapping onto the generator errors: an `Err` reply, `Reply` and `Usage` are `File`; `Spawn` and
+    /// `Stopped` are `Unavailable`, so a stop at the end of the program leaves no failed mark; each other error is `Crash`.
     #[test]
     fn helper_errors_map_to_the_generator_errors() {
         let map = |r: Result<Result<(), HelperError>, ProcError>| {
@@ -406,6 +417,10 @@ mod tests {
         assert!(file(Err(ProcError::Usage("u"))));
         assert!(matches!(
             map(Err(ProcError::Spawn(io::Error::other("s")))),
+            Err(GenError::Unavailable(_))
+        ));
+        assert!(matches!(
+            map(Err(ProcError::Stopped)),
             Err(GenError::Unavailable(_))
         ));
         for e in [

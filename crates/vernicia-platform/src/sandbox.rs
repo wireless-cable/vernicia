@@ -85,10 +85,12 @@ pub fn apply(policy: &Policy) -> Result<Applied, SandboxError> {
     if net_namespace().is_ok() {
         layer(Layer::NetNamespace, Ok(()));
     }
-    // After the unshare: no core file, and no ptrace or /proc/<pid>/mem access from other processes of the user.
+    // No core file, no ptrace or /proc/<pid>/mem access from other processes of the user, and the parent-death signal.
     layer(
         Layer::Rlimits,
-        rlimits(policy.address_space, policy.open_files).and_then(|()| not_dumpable()),
+        rlimits(policy.address_space, policy.open_files)
+            .and_then(|()| not_dumpable())
+            .and_then(|()| end_with_parent()),
     );
     layer(Layer::NoNewPrivs, no_new_privs());
     let mut landlock_abi = 0;
@@ -132,6 +134,15 @@ fn open_fds() -> io::Result<Vec<i32>> {
         }
     }
     Ok(fds)
+}
+
+/// PR_SET_PDEATHSIG: the kernel sends SIGKILL to the helper when the thread that started it ends. After seccomp, no
+/// call can change this. When that thread ended before this call, the channel is closed, and the send of `Hello` ends
+/// the helper.
+fn end_with_parent() -> io::Result<()> {
+    use rustix::process::{Signal, set_parent_process_death_signal};
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    Ok(())
 }
 
 /// PR_SET_DUMPABLE 0: no core file, and only a process with CAP_SYS_PTRACE can read the memory of the helper.

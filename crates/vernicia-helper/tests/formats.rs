@@ -917,6 +917,32 @@ fn it_med_002_tiff_ifd0_after_8_mib() {
     }
 }
 
+/// MED-001: an uncompressed CMYK TIFF of 18 megapixels with 16 bits and one strip. The strip is larger than the limit
+/// of the other formats leaves for it. The file is sparse.
+#[test]
+fn it_med_001_tiff_with_one_strip() {
+    const SIDE: u32 = 4200;
+    let entries = [
+        (256, 4, 1, SIDE),
+        (257, 4, 1, SIDE),
+        (258, 3, 4, 8 + 2 + 9 * 12 + 4),
+        (259, 3, 1, 1),
+        (262, 3, 1, 5),
+        (273, 4, 1, 4096),
+        (277, 3, 1, 4),
+        (278, 4, 1, SIDE),
+        (279, 4, 1, SIDE * SIDE * 8),
+    ];
+    let mut b = [b"II*\0\x08\0\0\0".to_vec(), le_ifd(&entries, 0)].concat();
+    b.extend([16, 0].repeat(4));
+    let fx = Fixtures::new().unwrap();
+    let path = fx.write("strip.tif", &b).unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_len(4096 + u64::from(SIDE * SIDE * 8)).unwrap();
+    let t = ok_thumb(&mut slot(), &File::open(&path).unwrap(), 32, "one strip");
+    assert_eq!((t.size.width, t.size.height), (32, 32));
+}
+
 /// LIB-046: the burst identifier of a Samsung trailer at the end of a JPEG reaches the probe reply. A Panasonic
 /// SequenceNumber gives the frame number. A value that the reply check would refuse (too long) is `None`, and the
 /// other fields stay. A PNG and a TIFF with the same trailer have no burst identifier: only a JPEG gets the trailer
@@ -954,4 +980,28 @@ fn it_lib_046_burst_tags() {
     );
     let info = ok_probe(&mut p, &file(&fx, &jpeg), "JPEG");
     assert_eq!(info.burst_id, None);
+}
+
+/// IMP-050: the look at the first bytes that starts the adopt of a new library agrees with the probe of the helper: yes for
+/// each format, no for a text, a PDF and a RAW file that starts as a TIFF file.
+#[test]
+fn the_look_at_a_new_library_agrees_with_the_probe() {
+    use vernicia_core::import::looks_supported;
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot();
+    for f in FORMATS {
+        let name = format!("a.{}", f.extensions_str()[0]);
+        let file = file(&fx, &encode(&quadrants(64, 48), f));
+        assert!(looks_supported(&file, name.as_ref()), "{name}");
+        assert!(p.probe(file.as_fd()).unwrap().is_ok(), "{name}");
+    }
+    let tiff = encode(&quadrants(64, 48), ImageFormat::Tiff);
+    for (name, bytes) in [
+        ("notes.txt", b"some notes".as_slice()),
+        ("invoice.pdf", b"%PDF-1.7 "),
+        ("a.nef", &tiff),
+        ("empty.jpg", b""),
+    ] {
+        assert!(!looks_supported(&file(&fx, bytes), name.as_ref()), "{name}");
+    }
 }

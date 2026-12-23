@@ -84,6 +84,9 @@ fn put(dir: &Path, rel: impl AsRef<Path>, bytes: &[u8]) -> PathBuf {
     p
 }
 
+/// The start of a JPEG file. The open of a new library looks for it; the fake media skips it.
+const JPEG: &[u8] = b"\xff\xd8\xff";
+
 #[derive(Default)]
 struct Fake {
     /// For a photo with the tag `WAIT`: the probe sends on the first channel, then waits on the second.
@@ -98,7 +101,8 @@ impl Media for Fake {
         let n = f
             .read_at(&mut head, 0)
             .map_err(|e| ProbeError::Damaged(e.to_string()))?;
-        let text = String::from_utf8_lossy(&head[..n]).into_owned();
+        let head = head[..n].strip_prefix(JPEG).unwrap_or(&head[..n]);
+        let text = String::from_utf8_lossy(head).into_owned();
         let line = text.lines().next().unwrap_or_default();
         let word = |key: &str| {
             line.split_whitespace()
@@ -444,7 +448,8 @@ fn item_of(r: &Report, path: &str) -> i64 {
 }
 
 /// IT-IMP-002, IT-IMP-003, IT-LIB-002, IT-LIB-011, IT-IMP-040, MED-003: copy mode imports a tree with three levels into
-/// the date folders, keeps the bytes, the time and the mode of each source, and fills the rows. The control: the unsupported file and the damaged file.
+/// the date folders, keeps the bytes, the time and the mode of each source, and fills the rows. The control: the
+/// unsupported file and the damaged file.
 #[test]
 fn copy_imports_a_tree() {
     let d = dirs("copy");
@@ -3023,7 +3028,7 @@ fn old_files(d: &Dirs) -> BTreeMap<Vec<u8>, State> {
 /// A library that lost its database: photos in date folders and in `undated`, a sidecar, an item with a rating, a
 /// tag and a title, and one photo in the trash. `.vernicia` also has an old temp file, an old backup and a `-wal`,
 /// `-shm` and `-journal` of the old database. The `-wal` is a real one: SQLite applies it to a database next to it.
-/// Gives the path of the file in the trash below the library folder.
+/// Gives the path of the file in the trash below the library folder. `<root>/kept.db` is a copy of the database.
 fn lost_library(name: &str) -> (Dirs, String) {
     use vernicia_core::db::{Edit, Origin, apply_edit};
     let d = dirs(name);
@@ -3058,7 +3063,7 @@ fn lost_library(name: &str) -> (Dirs, String) {
     let kept = ["-wal", "-shm"].map(|s| (side(s), fs::read(side(s)).unwrap()));
     assert!(kept[0].1.len() > 4096, "the -wal has pages");
     drop(db);
-    fs::remove_file(side("")).unwrap();
+    fs::rename(side(""), d.root.join("kept.db")).unwrap();
     for (p, b) in kept {
         fs::write(p, b).unwrap();
     }
@@ -3070,6 +3075,38 @@ fn lost_library(name: &str) -> (Dirs, String) {
     let rel = format!(".vernicia/trash/{bin}/2024/05/01/bin.jpg");
     assert!(d.lib.join(&rel).is_file());
     (d, rel)
+}
+
+/// The names and the changes of a damaged database file: SQLite cannot read it, or the integrity check finds it.
+type Damage = (&'static str, fn(&mut Vec<u8>));
+const DAMAGES: [Damage; 4] = [
+    ("no-database", |b| b.fill(0xff)),
+    ("first-page", |b| b[..4096].fill(0)),
+    ("half", |b| b.truncate(b.len() / 2)),
+    ("last-pages", |b| {
+        let n = b.len();
+        b[n - 8 * 4096..].fill(0xff);
+    }),
+];
+
+/// [`lost_library`] with a damaged database file and its `-wal`. The `-wal` has no valid frame, so that SQLite does not
+/// read good pages from it. Gives the bytes of the two files.
+fn damaged_library(name: &str, damage: fn(&mut Vec<u8>)) -> (Dirs, [Vec<u8>; 2]) {
+    let (d, _) = lost_library(name);
+    let dir = d.lib.join(".vernicia");
+    let mut b = fs::read(d.root.join("kept.db")).unwrap();
+    damage(&mut b);
+    fs::remove_file(dir.join("vernicia.db-journal")).unwrap();
+    fs::remove_file(dir.join("vernicia.db-shm")).unwrap();
+    let wal = vec![1u8; 5000];
+    fs::write(dir.join("vernicia.db"), &b).unwrap();
+    fs::write(dir.join("vernicia.db-wal"), &wal).unwrap();
+    (d, [b, wal])
+}
+
+/// The bytes of the database file `name` and of its `-wal` in `dir`.
+fn database_files(dir: &Path, name: &str) -> [Vec<u8>; 2] {
+    ["", "-wal"].map(|s| fs::read(dir.join(format!("{name}{s}"))).unwrap_or_default())
 }
 
 /// The checks after a complete rebuild: one record for each file of the library folder, nothing of the old database,
@@ -3158,6 +3195,245 @@ fn a_lost_database_is_made_again() {
     run(&db, request(&d.lib, Mode::Adopt));
     drop(db);
     check_rebuilt(&d, &old, &photos);
+}
+
+/// LIB-048: a damaged database. The open gives `Corrupt` and changes nothing: that is the control run with the declined
+/// offer. `How::Rebuild` sets the file and its `-wal` aside with their bytes, and the adopt in place records each file. A
+/// second damage gets its own folder. Control: the same database with no damage opens, and `How::Rebuild` moves nothing.
+#[test]
+fn a_damaged_database_is_made_again() {
+    use vernicia_core::db::Kind;
+    for (name, damage) in DAMAGES {
+        let (d, files) = damaged_library(&format!("damaged-{name}"), damage);
+        let dir = d.lib.join(".vernicia");
+        let (photos, old) = (originals(&d.lib), old_files(&d));
+        for how in [How::New, How::Existing, How::Finish] {
+            let e = open_how(&d, how).err().expect("the control");
+            assert_eq!(e.kind, Kind::Corrupt, "{name}: {e}");
+            assert_eq!(database_files(&dir, "vernicia.db"), files, "{name}");
+            assert_eq!(
+                (originals(&d.lib), old_files(&d)),
+                (photos.clone(), old.clone())
+            );
+            assert!(!dir.join("rebuild").exists());
+        }
+        for n in [1, 2] {
+            let db = open_how(&d, How::Rebuild).expect("rebuild");
+            assert!(db.rebuilding(), "{name}");
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 0, "{name}");
+            let aside = dir.join("rebuild");
+            assert_eq!(database_files(&aside, "vernicia.db"), files, "{name}");
+            let r = run(&db, request(&d.lib, Mode::Adopt));
+            assert!(!r.rebuild_open, "{name}: {r:#?}");
+            // The library is open, and a copy of the database file alone has each photo.
+            let copy = d.root.join("copy.db");
+            fs::copy(dir.join("vernicia.db"), &copy).unwrap();
+            let c = rusqlite::Connection::open(&copy).unwrap();
+            let rows = c.query_row("SELECT count(*) FROM item", [], |r| r.get::<_, i64>(0));
+            assert_eq!(rows, Ok(71), "{name}");
+            drop(c);
+            drop(db);
+            check_rebuilt(&d, &old, &photos);
+            for n in 1..=n {
+                let aside = dir.join(format!("old-{n}"));
+                assert_eq!(database_files(&aside, "vernicia.db"), files, "{name} {n}");
+            }
+            if n == 1 {
+                fs::write(dir.join("vernicia.db"), &files[0]).unwrap();
+                fs::write(dir.join("vernicia.db-wal"), &files[1]).unwrap();
+            }
+        }
+    }
+    let (d, _) = damaged_library("damaged-control", |_| ());
+    let db = open_how(&d, How::Rebuild).expect("a good library");
+    assert!(!db.rebuilding());
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 72);
+    assert!(!d.lib.join(".vernicia/rebuild").exists());
+}
+
+/// LIB-048: the new database is damaged before its rebuild ended. The second damaged file goes next to the first one,
+/// with a name that its `-wal` keeps. A stop between the two moves does not mix the files.
+#[test]
+fn a_damaged_database_replaces_no_older_one() {
+    use vernicia_core::db::Kind;
+    let (d, first) = damaged_library("damaged-twice", |b| b.fill(0xff));
+    let dir = d.lib.join(".vernicia");
+    let photos = originals(&d.lib);
+    drop(open_how(&d, How::Rebuild).expect("rebuild"));
+    let second = [vec![0xee; 9000], vec![2; 6000]];
+    let put_second = |s: &str, b: &[u8]| fs::write(dir.join(format!("vernicia.db{s}")), b).unwrap();
+    put_second("", &second[0]);
+    put_second("-wal", &second[1]);
+    let e = open_how(&d, How::Existing).err().expect("damaged again");
+    assert_eq!(e.kind, Kind::Corrupt, "{e}");
+    drop(open_how(&d, How::Rebuild).expect("rebuild again"));
+    let aside = dir.join("rebuild");
+    assert_eq!(database_files(&aside, "vernicia.db"), first);
+    assert_eq!(database_files(&aside, "vernicia.db-1"), second);
+    // The state after a stop between the moves of a third file and its -wal.
+    let third = [vec![0xdd; 9000], vec![3; 6000]];
+    let _ = fs::remove_file(dir.join("vernicia.db-shm"));
+    fs::remove_file(dir.join("vernicia.db")).unwrap();
+    fs::write(aside.join("vernicia.db-2"), &third[0]).unwrap();
+    put_second("-wal", &third[1]);
+    let db = open_how(&d, How::Rebuild).expect("the third rebuild");
+    assert_eq!(database_files(&aside, "vernicia.db"), first);
+    assert_eq!(database_files(&aside, "vernicia.db-1"), second);
+    assert_eq!(database_files(&aside, "vernicia.db-2"), third);
+    assert!(!run(&db, request(&d.lib, Mode::Adopt)).rebuild_open);
+    assert_eq!(originals(&d.lib), photos);
+}
+
+/// The files of a dated folder of another program, with a file outside the layout and a hidden one.
+fn dated_folder(name: &str) -> Dirs {
+    let d = dirs(name);
+    for i in 0..70 {
+        let b = [JPEG, &photo(Some(MAY_1 + i), &format!("p{i}"))].concat();
+        put(&d.lib, format!("2024/05/01/p{i:02}.jpg"), &b);
+    }
+    put(&d.lib, "undated/u.jpg", &photo(None, "u"));
+    put(&d.lib, "misc/x.jpg", &photo(Some(MAY_1), "x"));
+    put(&d.lib, "2024/05/01/.hidden.jpg", b"hidden");
+    d
+}
+
+/// B7, IMP-018: a crafted version with the highest number does not stop an import. The next version of the stack gets a
+/// free number, and the other file of the batch imports too.
+#[test]
+fn a_crafted_version_number_does_not_stop_the_import() {
+    let d = dirs("version-number");
+    let db = open(&d);
+    put(&d.src, "a/X.jpg", &photo(Some(MAY_1), "X"));
+    put(&d.src, "a/X_modified.jpg", &photo(Some(MAY_1), "Xm"));
+    assert_eq!(run(&db, request(&d.src, Mode::Copy)).stopped, None);
+    db.writer()
+        .call(|c| {
+            c.execute(
+                "UPDATE version SET seq = 9223372036854775807 WHERE seq = 1",
+                [],
+            )
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+    put(
+        &d.src,
+        "a/darktable_exported/X.png",
+        &photo(Some(MAY_1), "E"),
+    );
+    put(&d.src, "a/Y.jpg", &photo(Some(MAY_1), "Y"));
+    put(&d.src, "a/Y_modified.jpg", &photo(Some(MAY_1), "Ym"));
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(
+        (r.stopped.as_deref(), r.counts().imported),
+        (None, 3),
+        "{r:#?}"
+    );
+    let c = db.reader().unwrap();
+    let mut s = c
+        .prepare("SELECT seq FROM version ORDER BY item_id, seq")
+        .unwrap();
+    let got: Vec<i64> = s
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(got, [0, 1, i64::MAX, 0, 1]);
+}
+
+/// IMP-050: a dated folder that cannot be read also needs an adopt: the report then names it, and no empty library
+/// shows with no word. Control: the same folder with no file and with the read permission needs none.
+#[test]
+fn a_new_library_with_an_unreadable_dated_folder_tells_it() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, tells) in [(0o000, true), (0o755, false)] {
+        let d = dirs(&format!("first-unreadable-{mode:o}"));
+        let year = d.lib.join("2024");
+        fs::create_dir(&year).unwrap();
+        fs::set_permissions(&year, fs::Permissions::from_mode(mode)).unwrap();
+        let db = open(&d);
+        let adopts = db.rebuilding();
+        let r = tells.then(|| run(&db, request(&d.lib, Mode::Adopt)));
+        // Before the checks: a run that fails must leave a folder that the next run can delete.
+        fs::set_permissions(&year, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(adopts, tells);
+        if let Some(r) = r {
+            let named = r.outcome("2024");
+            assert!(
+                matches!(named, Some(Outcome::Skipped(Skip::Unreadable(_)))),
+                "{r:#?}"
+            );
+            assert!(r.rebuild_open);
+        }
+    }
+}
+
+/// IMP-050: a new library in a folder with files in the layout needs an adopt in place. The adopt records each file and
+/// changes none, and then the library opens as each other one. After a cancel, the next open tells it, and it never
+/// opens a library with a part of the files with no word. Controls: an empty folder, folders with no file in the
+/// layout, and folders whose files in the layout are no pictures, need no adopt, also at the next open.
+#[test]
+fn a_new_library_in_a_dated_folder_needs_an_adopt() {
+    use vernicia_core::db::Kind;
+    let d = dated_folder("first-dated");
+    let photos = originals(&d.lib);
+    let db = open(&d);
+    assert!(db.rebuilding());
+    assert_eq!(originals(&d.lib), photos);
+    // A second window waits for the end of the adopt.
+    let e = open_how(&d, How::New).err().expect("another window");
+    assert_eq!(e.kind, Kind::Busy, "{e}");
+    let req = || request(&d.lib, Mode::Adopt);
+    let media = Arc::new(Fake::default());
+    let job = import::start(Arc::clone(&db), pool(), media, req(), None).unwrap();
+    job.cancel();
+    let r = job.wait();
+    assert!(r.cancelled && r.rebuild_open, "{r:#?}");
+    drop(db);
+    assert_eq!(originals(&d.lib), photos);
+    for how in [How::New, How::Existing] {
+        let e = open_how(&d, how).err().expect("not complete");
+        assert_eq!(e.kind, Kind::Lost, "{e}");
+    }
+    let db = open_how(&d, How::Rebuild).unwrap();
+    let r = run(&db, req());
+    assert_eq!((r.counts().imported, r.rebuild_open), (71, false), "{r:#?}");
+    assert_eq!(
+        r.outcome("misc/x.jpg"),
+        Some(&Outcome::Skipped(Skip::OutsideLayout))
+    );
+    drop(db);
+    assert_eq!(originals(&d.lib), photos);
+    let dir = d.lib.join(".vernicia");
+    assert!(!dir.join("rebuild").exists() && !dir.join("old-1").exists());
+    let db = open(&d);
+    assert!(!db.rebuilding(), "the next open needs no adopt");
+    assert_eq!(count(&db, "SELECT count(*) FROM file"), 71);
+
+    let controls: [(&str, &[&str]); 6] = [
+        ("text", &["2024/05/01/notes.txt"]),
+        ("pdf", &["2024/05/01/invoice.pdf"]),
+        ("empty", &[]),
+        ("other", &["misc/x.jpg", "2024/x.jpg", "2024/5/1/x.jpg"]),
+        ("hidden", &["2024/05/01/.x.jpg", ".2024/05/01/x.jpg"]),
+        ("deep", &["2024/05/01/other/x.jpg", "old/2024/05/01/x.jpg"]),
+    ];
+    for (name, files) in controls {
+        let d = dirs(&format!("first-{name}"));
+        for f in files {
+            let bytes: &[u8] = match f.rsplit_once('.').unwrap().1 {
+                "txt" => b"some notes",
+                "pdf" => b"%PDF-1.7 ",
+                _ => JPEG,
+            };
+            put(&d.lib, f, bytes);
+        }
+        fs::create_dir_all(d.lib.join("2023/01/01")).unwrap();
+        std::os::unix::fs::symlink(&d.lib, d.lib.join("undated")).unwrap();
+        assert!(!open(&d).rebuilding(), "{name}");
+        assert!(!open(&d).rebuilding(), "{name}");
+        assert!(!d.lib.join(".vernicia/rebuild").exists(), "{name}");
+    }
 }
 
 /// LIB-048: a rebuild that did not read each file stays open: a cancel, and a helper that reads no file. The next
@@ -3481,7 +3757,7 @@ fn a_rebuild_makes_no_library_in_another_folder() {
     drop(open(&d));
 }
 
-/// The child of `a_crash_in_the_rebuild_gives_the_offer_again`: the rebuild. Does nothing in a normal run.
+/// The child of the crash tests of the rebuild and of a new library in a dated folder. Does nothing in a normal run.
 #[cfg(feature = "it")]
 #[test]
 fn rebuild_child() {
@@ -3495,75 +3771,129 @@ fn rebuild_child() {
         state: root.join("state"),
         root,
     };
-    let db = open_how(&d, How::Rebuild).unwrap();
+    let how = match d.lib.join(".vernicia").exists() {
+        true => How::Rebuild,
+        false => How::New,
+    };
+    let db = open_how(&d, how).unwrap();
     db.library_id().unwrap();
     vernicia_core::item::finish_trash(&db).unwrap();
     import::recover(&db, &Fake::default()).unwrap();
     run(&db, request(&d.lib, Mode::Adopt));
 }
 
-/// LIB-048: a kill at each step of the rebuild. The next open gives the offer again, or the library is complete. It
-/// never opens a library with a part of the files. After a second rebuild, the library is complete, and each old file
-/// has its bytes. Control: the child with no failpoint ends the rebuild.
+/// Runs `rebuild_child` on the folders of `d`, with a kill at the failpoint `point`.
+#[cfg(feature = "it")]
+fn crash_in_a_rebuild(d: &Dirs, point: Option<&str>) {
+    use std::os::unix::process::ExitStatusExt;
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "rebuild_child",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("VERNICIA_REBUILD_CHILD", &d.root)
+    .env_remove(vernicia_failpoint::ENV);
+    if let Some(p) = point {
+        cmd.env(vernicia_failpoint::ENV, p);
+    }
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match point {
+        None => assert!(out.status.success(), "{:?} {stderr}", out.status),
+        Some(p) => {
+            assert_eq!(out.status.signal(), Some(6), "{p}: {stderr}");
+            let line = format!("failpoint {p}: abort");
+            assert!(stderr.contains(&line), "{stderr}");
+        }
+    }
+}
+
+/// The failpoints of a rebuild from the new database file on, and whether the library is complete after each one.
+#[cfg(feature = "it")]
+const REBUILD_POINTS: [(Option<&str>, bool); 11] = [
+    (None, true),
+    (Some("rebuild-after-mark"), false),
+    (Some("rebuild-after-file"), false),
+    (Some("db-after-migration"), false),
+    (Some("rebuild-after-migration"), false),
+    (Some("rebuild-after-ids"), false),
+    (Some("import-after-planned"), false),
+    (Some("import-after-recorded"), false),
+    (Some("import-before-bursts"), false),
+    (Some("rebuild-before-end"), false),
+    (Some("rebuild-after-end"), true),
+];
+
+/// LIB-048: a kill at each step of the rebuild of a lost and of a damaged database. The next open gives the offer
+/// again, or the library is complete. It never opens a library with a part of the files, and never an empty one. After
+/// a second rebuild, the library is complete, and each old file has its bytes: the damaged database is next to its
+/// `-wal`. Control: the child with no failpoint ends the rebuild.
 #[cfg(feature = "it")]
 #[test]
 fn a_crash_in_the_rebuild_gives_the_offer_again() {
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::Command;
-    // The failpoint, and whether the library is complete after it.
-    let points = [
-        (None, true),
-        (Some("rebuild-after-mark"), false),
-        (Some("rebuild-after-move"), false),
-        (Some("rebuild-after-moves"), false),
-        (Some("rebuild-after-file"), false),
-        (Some("db-after-migration"), false),
-        (Some("rebuild-after-migration"), false),
-        (Some("rebuild-after-ids"), false),
-        (Some("import-after-planned"), false),
-        (Some("import-after-recorded"), false),
-        (Some("import-before-bursts"), false),
-        (Some("rebuild-before-end"), false),
-        (Some("rebuild-after-end"), true),
-    ];
-    for (point, complete) in points {
-        let (d, _) = lost_library(&format!("rebuild-crash-{}", point.unwrap_or("none")));
-        let (photos, old) = (originals(&d.lib), originals(&d.lib.join(".vernicia")));
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "rebuild_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("VERNICIA_REBUILD_CHILD", &d.root)
-        .env_remove(vernicia_failpoint::ENV);
-        if let Some(p) = point {
-            cmd.env(vernicia_failpoint::ENV, p);
-        }
-        let out = cmd.output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        match point {
-            None => assert!(out.status.success(), "{:?} {stderr}", out.status),
-            Some(p) => {
-                assert_eq!(out.status.signal(), Some(6), "{p}: {stderr}");
-                let line = format!("failpoint {p}: abort");
-                assert!(stderr.contains(&line), "{stderr}");
+    use vernicia_core::db::Kind;
+    let moves = ["rebuild-after-move", "rebuild-after-moves"].map(|p| (Some(p), false));
+    let first = (Some("rebuild-after-database"), false);
+    for damaged in [false, true] {
+        let points = REBUILD_POINTS.into_iter().chain(moves);
+        for (point, complete) in points.chain(damaged.then_some(first)) {
+            let name = format!("rebuild-crash-{damaged}-{}", point.unwrap_or("none"));
+            let (d, files) = match damaged {
+                true => damaged_library(&name, |b| b.fill(0xff)),
+                false => (lost_library(&name).0, Default::default()),
+            };
+            let (photos, old) = (originals(&d.lib), old_files(&d));
+            crash_in_a_rebuild(&d, point);
+            for how in [How::New, How::Existing] {
+                let got = open_how(&d, how).err().map(|e| e.kind);
+                let want = match point {
+                    _ if complete => None,
+                    Some("rebuild-after-mark") if damaged => Some(Kind::Corrupt),
+                    _ => Some(Kind::Lost),
+                };
+                assert_eq!(got, want, "{damaged} {point:?} {how:?}");
+            }
+            if !complete {
+                let db = open_how(&d, How::Rebuild).expect("the second rebuild");
+                import::recover(&db, &Fake::default()).unwrap();
+                let r = run(&db, request(&d.lib, Mode::Adopt));
+                assert_eq!(r.stopped, None);
+                assert!(!db.rebuilding(), "{point:?}");
+            }
+            check_rebuilt(&d, &old, &photos);
+            if damaged {
+                let aside = d.lib.join(".vernicia/old-1");
+                assert_eq!(database_files(&aside, "vernicia.db"), files, "{point:?}");
             }
         }
+    }
+}
+
+/// IMP-050: a kill at each step of the first open of a dated folder and of its adopt. No file changes. The next open
+/// gives the offer to go on, or the library is complete: never a library with a part of the files and no word. Control:
+/// the child with no failpoint ends the adopt.
+#[cfg(feature = "it")]
+#[test]
+fn a_crash_in_the_first_adopt_gives_the_offer() {
+    use vernicia_core::db::Kind;
+    for (point, complete) in REBUILD_POINTS {
+        let d = dated_folder(&format!("first-crash-{}", point.unwrap_or("none")));
+        let photos = originals(&d.lib);
+        crash_in_a_rebuild(&d, point);
+        assert_eq!(originals(&d.lib), photos, "{point:?}");
         for how in [How::New, How::Existing] {
             let got = open_how(&d, how).err().map(|e| e.kind);
-            let want = (!complete).then_some(vernicia_core::db::Kind::Lost);
-            assert_eq!(got, want, "{point:?} {how:?}");
+            assert_eq!(got, (!complete).then_some(Kind::Lost), "{point:?} {how:?}");
         }
         if !complete {
-            let db = open_how(&d, How::Rebuild).expect("the second rebuild");
-            import::recover(&db, &Fake::default()).unwrap();
-            let r = run(&db, request(&d.lib, Mode::Adopt));
-            assert_eq!(r.stopped, None);
-            assert!(!db.rebuilding(), "{point:?}");
+            let db = open_how(&d, How::Rebuild).expect("go on");
+            assert!(!run(&db, request(&d.lib, Mode::Adopt)).rebuild_open);
         }
-        check_rebuilt(&d, &old, &photos);
+        let db = open(&d);
+        assert_eq!(count(&db, "SELECT count(*) FROM file"), 71, "{point:?}");
+        assert_eq!(originals(&d.lib), photos, "{point:?}");
     }
 }
 
@@ -5133,7 +5463,8 @@ fn a_library_path_of_4096_bytes_is_the_limit() {
 /// B6: a FIFO in a dropped folder, and a dropped file that another program replaced by a FIFO, do not block the
 /// import. An open of a FIFO for a read waits for a writer, so the FIFO comes at three times: before the walk, at the
 /// name of a dropped file, and between the walk and the read of the file. The gate: the probe of the first file holds
-/// the first batch of 64 files, and `z.jpg` is in the second batch. The FIFO stays. The control: each photo is imported.
+/// the first batch of 64 files, and `z.jpg` is in the second batch. The FIFO stays. The control: the import gets each
+/// photo.
 #[test]
 fn a_fifo_does_not_block_the_import() {
     let fifo = |p: &Path| {

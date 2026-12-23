@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use atspi::connection::AccessibilityConnection;
@@ -355,6 +356,42 @@ fn a_missing_name_fails() {
     });
 }
 
+/// IT-PERF-001 (renderer): with no `GSK_RENDERER`, GTK tries the GL renderer first. A value of the user stays. When GL
+/// does not work, the window shows with another renderer. GTK writes the lines of `GSK_DEBUG=renderer` to stderr.
+#[test]
+fn gl_is_the_default_renderer_and_a_set_renderer_stays() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Home::new("ui-renderer");
+    let log = home.path("stderr");
+    let run = |env: &[(&str, &str)]| {
+        assert!(std::env::var_os(RUN_MARKER).is_some());
+        let app = App(Command::new(env!("CARGO_BIN_EXE_vernicia"))
+            .env_remove("GSK_RENDERER")
+            .env("GSK_DEBUG", "renderer")
+            .envs(env.iter().copied())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("cannot start the app"));
+        block_on(async {
+            let a11y = connect().await;
+            app_tree(&a11y).await;
+        });
+        drop(app);
+        std::fs::read_to_string(&log).unwrap()
+    };
+    let gl = "GSK_RENDERER=opengl set, trying GskGLRenderer";
+    let used = "Using renderer 'Gsk";
+    let out = run(&[]);
+    assert!(out.contains(gl) && out.contains(used), "{out}");
+    assert!(!out.contains("Unrecognized renderer"), "{out}");
+    let out = run(&[("GDK_DISABLE", "gl")]);
+    assert!(out.contains(gl) && out.contains(used), "{out}");
+    assert!(!out.contains("Using renderer 'GskGLRenderer'"), "{out}");
+    let out = run(&[("GSK_RENDERER", "cairo")]);
+    assert!(out.contains("GSK_RENDERER=cairo set"), "{out}");
+    assert!(out.contains("Using renderer 'GskCairoRenderer'"), "{out}");
+}
+
 /// The private folders of one app run below the build output: HOME, the settings, the cache and the state.
 struct Home {
     root: PathBuf,
@@ -407,9 +444,19 @@ impl Home {
 async fn wait_for<T>(
     a11y: &AccessibilityConnection,
     what: &str,
+    check: impl FnMut(&[Node<'_>]) -> Option<T>,
+) -> T {
+    wait_within(a11y, what, DEADLINE, check).await
+}
+
+/// [`wait_for`] with the deadline `limit`.
+async fn wait_within<T>(
+    a11y: &AccessibilityConnection,
+    what: &str,
+    limit: Duration,
     mut check: impl FnMut(&[Node<'_>]) -> Option<T>,
 ) -> T {
-    let end = Instant::now() + DEADLINE;
+    let end = Instant::now() + limit;
     loop {
         let nodes = app_tree(a11y).await;
         if let Some(t) = check(&nodes) {
@@ -455,6 +502,9 @@ fn the_first_start_proposes_the_default_folder() {
             has(n, "No photos yet.", Role::Label).then_some(())
         })
         .await;
+        let nodes = app_tree(&a11y).await;
+        assert!(label_with(&nodes, "Imported: ").is_none(), "a report");
+        assert!(label_with(&nodes, "New database of ").is_none(), "progress");
         // The save runs on a worker thread after the open: wait for the file.
         let want = format!(
             "library_folder = \"{}\"",
@@ -807,6 +857,158 @@ fn a_rebuild_opens_without_an_unreadable_folder() {
     mode(0o755);
 }
 
+/// LIB-048: a library with a damaged database. The page tells the loss first, then that a copy is better. "Not Now"
+/// changes no file. "Make a New Database" sets the damaged file aside with its bytes, and the report and the photos show.
+/// The next start opens the library. No photo changes.
+#[test]
+fn a_damaged_database_is_offered_again() {
+    use vernicia_testkit::library::{Shot, make};
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-damaged");
+    let lib = home.path("lib");
+    let shots = [("a.jpg", 0), ("b.jpg", 1)].map(|(name, seed)| Shot {
+        name,
+        capture: 19_860 * 86_400 + i64::from(seed) * 100,
+        seed,
+        burst: None,
+    });
+    make(&lib, &home.path("src"), &home.path("state"), &shots);
+    let lib = lib.canonicalize().unwrap();
+    save_library(&home, &lib);
+    let file = lib.join(".vernicia/vernicia.db");
+    let mut bad = std::fs::read(&file).unwrap();
+    bad[4096..].fill(0xff);
+    std::fs::write(&file, &bad).unwrap();
+    let photos = library_states(&lib);
+    assert_eq!(photos.len(), 2);
+    let offer = |n: &[Node<'_>]| {
+        (has(n, "The Library Database Is Damaged", Role::Label)
+            && has(n, "Make a New Database", Role::Button))
+        .then(|| label_with(n, "The database of the library folder "))
+        .flatten()
+    };
+    for accept in [false, true] {
+        let app = home.start();
+        block_on(async {
+            let a11y = connect().await;
+            let text = wait_for(&a11y, "the offer", offer).await;
+            let lost = text.find("Ratings, tags, titles and events").expect(&text);
+            let copy = text
+                .find("A copy of the file vernicia.db is better")
+                .expect(&text);
+            assert!(lost < copy, "{text}");
+            assert!(text.contains("vernicia keeps the damaged one"), "{text}");
+            if !accept {
+                press(&a11y, "Not Now", Role::Button).await;
+                wait_for(&a11y, "the choice of a folder", |n| {
+                    has(n, LIBRARY_TEXT, Role::Label).then_some(())
+                })
+                .await;
+                return;
+            }
+            press(&a11y, "Make a New Database", Role::Button).await;
+            let summary = wait_for(&a11y, "the report", |n| label_with(n, "Imported: ")).await;
+            assert!(summary.starts_with("Imported: 2. "), "{summary}");
+            assert!(!summary.contains("next start"), "{summary}");
+            press(&a11y, "Close Report", Role::Button).await;
+            wait_for(&a11y, "two cells", |n| (cells(n).len() == 2).then_some(())).await;
+        });
+        drop(app);
+        assert!(library_states(&lib) == photos, "a photo changed");
+        let aside = lib.join(".vernicia/old-1/vernicia.db");
+        let now = if accept { &aside } else { &file };
+        assert!(std::fs::read(now).unwrap() == bad, "{}", now.display());
+        assert_eq!(aside.exists(), accept);
+    }
+    let _app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        wait_for(&a11y, "no offer", |n| (cells(n).len() == 2).then_some(())).await;
+    });
+}
+
+/// IMP-050 and LIB-001: at the first start, the proposed folder already has photos in dated folders. vernicia adds them
+/// at once: no dialog asks, the progress line shows, and the report comes. No file changes. A quit in the adopt leaves a
+/// library that is not complete: the next start tells it, and "Continue" adds the other photos. The start after that
+/// opens the library with no report. Control: `the_first_start_proposes_the_default_folder` has an empty folder and gets
+/// no progress and no report.
+#[test]
+fn the_first_start_adds_the_photos_in_dated_folders() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-first-dated");
+    let folder = home.path("home").join("Pictures/vernicia");
+    let day = folder.join("2024/05/01");
+    std::fs::create_dir_all(&day).unwrap();
+    // The quit must come before the adopt ends. The app has no hold for it: the 2000 files give the time.
+    many_photos(&day);
+    let folder = folder.canonicalize().unwrap();
+    let photos = library_states(&folder);
+    assert_eq!(photos.len(), 2000);
+    let progress = |n: &[Node<'_>]| {
+        assert!(!has(n, "Import", Role::Button), "a dialog asks");
+        label_with(n, &format!("New database of {}: ", folder.display()))
+            .filter(|l| l.contains(" of 2000 files done, "))
+    };
+    let mut app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        press(&a11y, &format!("Use {}", folder.display()), Role::Button).await;
+        wait_for(&a11y, "the progress line", progress).await;
+        find(&app_tree(&a11y).await, "Cancel the operation", Role::Button);
+        // The next start needs the folder in the settings.
+        wait_for(&a11y, "the settings", |_| {
+            home.settings().is_file().then_some(())
+        })
+        .await;
+        quit_action();
+    });
+    wait_end(&mut app, DEADLINE);
+    drop(app);
+    assert!(library_states(&folder) == photos, "a file changed");
+
+    let app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        let text = wait_for(&a11y, "the offer to go on", |n| {
+            has(n, "The New Library Database Is Not Complete", Role::Label)
+                .then(|| label_with(n, "vernicia did not finish"))
+                .flatten()
+        })
+        .await;
+        assert!(
+            text.contains("If the folder had an older database"),
+            "{text}"
+        );
+        press(&a11y, "Continue", Role::Button).await;
+        let limit = Duration::from_secs(120);
+        let summary =
+            wait_within(&a11y, "the report", limit, |n| label_with(n, "Imported: ")).await;
+        assert!(summary.contains("Failed: 0."), "{summary}");
+        assert!(!summary.contains("next start"), "{summary}");
+    });
+    drop(app);
+    assert!(library_states(&folder) == photos, "a file changed");
+    let db = vernicia_core::db::Db::open_at(&folder, &home.path("state")).expect("complete");
+    let files: i64 = db
+        .reader()
+        .unwrap()
+        .query_row("SELECT count(*) FROM file", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(files, 2000);
+    drop(db);
+    let _app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        wait_for(&a11y, "the library", |n| {
+            (!cells(n).is_empty()).then_some(())
+        })
+        .await;
+        assert!(label_with(&app_tree(&a11y).await, "Imported: ").is_none());
+    });
+}
+
 /// The app finds the helper next to its program (`helper_path` of `vm::source`). `cargo test -p vernicia` does not
 /// build the helper of the other package: `tools/test-ui.sh` builds it into the same target folder first.
 fn helper_is_built() {
@@ -951,6 +1153,29 @@ fn the_grid_shows_the_library_with_thumbnails() {
             has(n, "3 items selected", Role::Label).then_some(())
         })
         .await;
+        // UI-004: a screen reader gets the name, the selection and the focus of each cell, with and without a date.
+        let mut table = Vec::new();
+        for n in app_tree(&a11y).await {
+            if n.role == Role::TableCell {
+                let s = n.proxy.get_state().await.unwrap();
+                table.push((
+                    n.name,
+                    s.contains(State::Selected),
+                    s.contains(State::Focused),
+                ));
+            }
+        }
+        table.sort();
+        let cell = |name: &str, selected, focused| (name.to_owned(), selected, focused);
+        let burst = "2024-05-17 Photo, 2024-05-17, burst of 3 frames Burst";
+        let stack = "Photo, 2024-05-17, stack of 2 versions More than one version";
+        let want = [
+            cell("2024-05-16 Photo, 2024-05-16", false, false),
+            cell(burst, true, false),
+            cell("Photo, 2024-05-17", true, true),
+            cell(stack, true, false),
+        ];
+        assert_eq!(table, want);
     });
     // VIEW-010: the thumbnails are in the cache folder of the settings, outside the library. After a delete of the
     // cache, the next start makes each thumbnail again, and no file of the library changed.
@@ -1845,8 +2070,13 @@ fn delete_moves_a_photo_to_the_trash_and_undo_brings_it_back() {
         keys.generate_keyboard_event(DELETE, "", KeySynthType::Pressrelease)
             .await
             .unwrap();
-        wait_for(&a11y, "one cell and the Undo button", |n| {
-            (cells(n).len() == 1 && has(n, "Undo", Role::Button)).then_some(())
+        // VIEW-001: the first cell of the day has the date, also when it is another cell than before.
+        let dates = |n: &[Node<'_>]| {
+            let date = |n: &&Node<'_>| n.name == "2024-05-17" && n.role == Role::Label;
+            n.iter().filter(date).count()
+        };
+        wait_for(&a11y, "one cell with the date and the Undo button", |n| {
+            (cells(n).len() == 1 && dates(n) == 1 && has(n, "Undo", Role::Button)).then_some(())
         })
         .await;
         assert!(!lib.join(rel).exists());
@@ -1861,8 +2091,8 @@ fn delete_moves_a_photo_to_the_trash_and_undo_brings_it_back() {
             .await
             .unwrap();
         assert!(undo.do_action(0).await.unwrap());
-        wait_for(&a11y, "two cells again", |n| {
-            (cells(n).len() == 2).then_some(())
+        wait_for(&a11y, "two cells again and one date", |n| {
+            (cells(n).len() == 2 && dates(n) == 1).then_some(())
         })
         .await;
     });
@@ -2492,7 +2722,8 @@ fn a_signal_to_the_group_in_a_recovery() {
     let mut app = home.start();
     block_on(async {
         let a11y = connect().await;
-        wait_for(&a11y, "the library", |n| {
+        // The quit stops the recovery, so this open can have each photo to probe.
+        wait_within(&a11y, "the library", 4 * DEADLINE, |n| {
             (!cells(n).is_empty()).then_some(())
         })
         .await;
@@ -2500,6 +2731,100 @@ fn a_signal_to_the_group_in_a_recovery() {
     send("TERM", app.0.id());
     wait_end(&mut app, DEADLINE);
     assert_eq!(counts(), [PHOTOS, 0, 0]);
+}
+
+/// Stops the process of each helper of the app `pid` until `done`, so each request hangs. `first` gets a message after
+/// the first one.
+fn freeze_helpers(pid: u32, first: &std::sync::mpsc::Sender<()>, done: &AtomicBool) {
+    let mut old = Vec::new();
+    while !done.load(Ordering::Relaxed) {
+        for h in helpers_of(pid) {
+            if !old.contains(&h) {
+                // The app can end a helper at each time, so a helper that is gone is no error.
+                Command::new("kill")
+                    .args(["-s", "STOP", &h.to_string()])
+                    .output()
+                    .unwrap();
+                old.push(h);
+                let _ = first.send(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// IT-LIB-005 and IT-ARC-011: helpers that hang do not hold a quit, in the recovery at the open and with the thumbnails
+/// of the grid. The library closes cleanly, long before the limit of the close. No photo gets the failed mark.
+#[test]
+fn a_quit_ends_the_helpers_that_hang() {
+    const PHOTOS: i64 = 8;
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    for recovery in [true, false] {
+        let home = Home::new("ui-quit-frozen");
+        let lib = empty_library(&home);
+        let shots = (0..PHOTOS).map(|i| vernicia_testkit::library::Shot {
+            name: format!("{i:02}.jpg").leak(),
+            capture: (19_860 + i) * 86_400,
+            seed: i as u32 % 2,
+            burst: None,
+        });
+        let shots = Vec::from_iter(shots);
+        vernicia_testkit::library::make(&lib, &home.path("src"), &home.path("state"), &shots);
+        let open = || vernicia_core::db::Db::open_at(&lib, &home.path("state")).unwrap();
+        // The first open makes the thumbnail cache.
+        let mut app = home.start();
+        block_on(async {
+            let a11y = connect().await;
+            wait_for(&a11y, "a cell", |n| (!cells(n).is_empty()).then_some(())).await;
+        });
+        send("TERM", app.0.id());
+        wait_end(&mut app, DEADLINE);
+        std::fs::remove_dir_all(home.path("cache/vernicia")).unwrap();
+        if recovery {
+            // The rows of a crash before the records.
+            let sql = "INSERT INTO import_job (id, source, mode, started_ts) VALUES (7, x'2f', 'copy', 0);
+                 INSERT INTO import_op (job_id, source_path, final_path, sha256, step, size)
+                 SELECT 7, x'2f78', rel_path, sha256, 'renamed', size FROM file;
+                 DELETE FROM item; DELETE FROM file;";
+            let done = open().writer().call(|c| c.execute_batch(sql));
+            done.recv().unwrap().unwrap();
+        }
+        let mut app = home.start();
+        let (pid, done) = (app.0.id(), AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct End<'a>(&'a AtomicBool);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let time = std::thread::scope(|s| {
+            // Also a panic ends the thread.
+            let _end = End(&done);
+            s.spawn(|| freeze_helpers(pid, &tx, &done));
+            rx.recv_timeout(DEADLINE).expect("a helper");
+            if !recovery {
+                block_on(async {
+                    let a11y = connect().await;
+                    wait_for(&a11y, "a cell", |n| (!cells(n).is_empty()).then_some(())).await;
+                });
+            }
+            send("TERM", pid);
+            wait_end(&mut app, DEADLINE)
+        });
+        eprintln!("recovery {recovery}: the program ended after {time:?}");
+        closed_cleanly(&home, &lib, "a quit with helpers that hang");
+        let db = open();
+        let count = |q: &str| -> i64 {
+            let r = db.reader().unwrap();
+            r.query_row(q, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count("SELECT count(*) FROM file WHERE state = 'failed'"), 0);
+        let left = count("SELECT count(*) FROM import_op");
+        assert!(!recovery || left > 0, "control: the recovery ended");
+        assert_eq!(left + count("SELECT count(*) FROM file"), PHOTOS);
+    }
 }
 
 /// IT-IMP-013 and IT-IMP-050: a quit during an adopt in place cancels it, and the library closes after that. No file

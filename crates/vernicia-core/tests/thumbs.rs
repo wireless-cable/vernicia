@@ -398,11 +398,11 @@ fn eviction_removes_the_least_recently_used() {
     assert_eq!(s.calls(), 5, "b went first");
 }
 
-/// Waits until the `thumb` table of the cache has `n` rows, at most `LIMIT`. The eviction after the open runs in
-/// batches on the cache thread.
+/// Waits until the `thumb` table of the cache has `n` rows. The eviction after the open runs in batches on the cache
+/// thread. `LIMIT` applies to the time with no change: the time of all batches depends on the load of the computer.
 fn wait_rows(root: &Path, n: i64) {
     let c = Connection::open(root.join("thumbs.db")).unwrap();
-    let end = Instant::now() + LIMIT;
+    let (mut last, mut end) = (-1, Instant::now() + LIMIT);
     loop {
         let rows: i64 = c
             .query_row("SELECT count(*) FROM thumb", [], |r| r.get(0))
@@ -410,8 +410,12 @@ fn wait_rows(root: &Path, n: i64) {
         if rows == n {
             return;
         }
+        if rows != last {
+            (last, end) = (rows, Instant::now() + LIMIT);
+        }
         assert!(Instant::now() < end, "the cache has {rows} rows, not {n}");
-        std::thread::yield_now();
+        // A count reads the full table: a loop with no rest slows the eviction.
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

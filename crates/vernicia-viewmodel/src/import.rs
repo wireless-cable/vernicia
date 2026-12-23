@@ -304,7 +304,7 @@ pub struct Importer {
     mode: Mode,
     /// Each proposed folder is the library folder or is in it: the only mode is adopt in place (IMP-050).
     in_place: bool,
-    /// LIB-048: the running import fills a new database.
+    /// LIB-048, IMP-050: the import that runs or waits fills a new database.
     rebuild: bool,
     dialog: Dialog,
     proposed: Vec<Folder>,
@@ -421,12 +421,15 @@ impl Importer {
         self.dialog = Dialog::Hidden;
     }
 
-    /// LIB-048: queues the adopt in place of the whole library folder `dir` after its lost database was made again.
-    /// It shows no dialog before its report: the owner accepted the offer. The glue takes no offer while an import runs.
+    /// Queues the adopt in place of the whole library folder `dir`: after its lost database was made again (LIB-048), and
+    /// for a new library whose folder has photos in the layout (IMP-050). It shows no dialog before its report. An
+    /// import into the library before this one can still run: the adopt waits for it.
     pub fn adopt(&mut self, dir: PathBuf, id: (u64, u64)) {
-        self.done.clear();
-        self.names.clear();
-        self.lines.clear();
+        if !self.busy() {
+            self.done.clear();
+            self.names.clear();
+            self.lines.clear();
+        }
         self.rebuild = true;
         self.queue.push_back(Request::new(dir, id, Mode::Adopt));
     }
@@ -522,9 +525,10 @@ impl Importer {
     }
 
     /// The owner cancelled (IMP-013): the requests that wait go. The running import stops, and its report comes
-    /// with [`Importer::finished`].
+    /// with [`Importer::finished`]. The adopt of a new database stays: it is not a part of the import that the owner sees
+    /// now, and the library is not complete without it.
     pub fn cancel(&mut self) {
-        self.queue.clear();
+        self.queue.retain(|r| self.rebuild && r.mode == Mode::Adopt);
     }
 
     /// The action *Import anyway* of report line `index` (LIB-017): it imports that one file. Returns `false` when
@@ -810,8 +814,8 @@ mod tests {
         i.start();
     }
 
-    /// IMP-001, B6: a folder and a file import, a URL, a symbolic link and a FIFO are ignored. Two files of one folder go into
-    /// one request with their names.
+    /// IMP-001, B6: a folder and a file import, a URL, a symbolic link and a FIFO are ignored. Two files of one
+    /// folder go into one request with their names.
     #[test]
     fn a_drop_keeps_files_and_folders_only() {
         let d = std::env::temp_dir().join(format!("vm-import-drop-{}", std::process::id()));
@@ -916,13 +920,13 @@ mod tests {
     }
 
     /// IMP-050: for the library folder, a folder in it, a file in it and a symbolic link to it, the only mode is adopt
-    /// in place. Controls: a folder next to the library, also one whose name starts with the name of the library, the
-    /// folder that holds the library, and a mix of both kinds start at copy and have no adopt.
+    /// in place. Controls: a folder next to the library, also one whose name starts with the name of the library and
+    /// one with dated folders, the folder that holds the library, and a mix of both kinds start at copy and have no adopt.
     #[test]
     fn adopt_is_the_mode_for_files_in_the_library() {
         let d = std::env::temp_dir().join(format!("vm-import-adopt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        for f in ["lib/2024/05/01", "lib2", "src"] {
+        for f in ["lib/2024/05/01", "lib2", "src", "dated/2023/05/01"] {
             std::fs::create_dir_all(d.join(f)).unwrap();
         }
         let d = d.canonicalize().unwrap();
@@ -936,6 +940,7 @@ mod tests {
             (vec!["link/2024"], true),
             (vec!["src"], false),
             (vec!["lib2"], false),
+            (vec!["dated"], false),
             (vec!["."], false),
             (vec!["lib/2024", "src"], false),
         ] {
@@ -978,6 +983,44 @@ mod tests {
             i.lines()[0].text,
             "/lib/2024/05/01/a.jpg: skipped, its content is not the content that vernicia recorded. vernicia did not \
              change the record or the file."
+        );
+    }
+
+    /// IMP-050: the owner changes to a new library in a dated folder while an import runs. The cancel of that import drops
+    /// its folders that wait, and the adopt of the new library still runs. One report shows both.
+    #[test]
+    fn a_cancel_keeps_the_adopt_of_a_new_library() {
+        let mut i = Importer::default();
+        i.queue.push_back(Request::new("/src", (1, 1), Mode::Copy));
+        assert_eq!(i.next_request().unwrap().mode, Mode::Copy);
+        i.queue.push_back(Request::new("/src2", (1, 3), Mode::Copy));
+        i.adopt("/lib".into(), (1, 2));
+        i.cancel();
+        let r = Report {
+            cancelled: true,
+            ..Report::default()
+        };
+        i.finished(r.clone(), HashMap::new());
+        assert_eq!(
+            i.dialog(),
+            Dialog::Hidden,
+            "the adopt comes before the report"
+        );
+        let next = i.next_request().expect("the adopt");
+        assert_eq!((next.source, next.mode), ("/lib".into(), Mode::Adopt));
+        // The cancel of the adopt itself ends it.
+        i.cancel();
+        let r = Report {
+            rebuild_open: true,
+            ..r
+        };
+        i.finished(r, HashMap::new());
+        assert!(!i.busy() && i.dialog() == Dialog::Report);
+        let s = i.summary();
+        assert!(s.contains("You cancelled the import:"), "{s}");
+        assert!(
+            s.contains("At the next start, vernicia offers to continue."),
+            "{s}"
         );
     }
 

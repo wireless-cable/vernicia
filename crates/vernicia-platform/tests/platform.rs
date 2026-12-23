@@ -180,7 +180,7 @@ fn it_arc_010_file_write() -> TestResult {
 /// The `Hello` of a sandboxed helper names each required layer and passes `check_reply`.
 fn it_arc_010_hello_layers() -> TestResult {
     let mut h = spawn("hello");
-    let frame = h.reply(LONG).map_err(|e| format!("{e:?}"))?;
+    let frame = h.reply(LONG, &|| false).map_err(|e| format!("{e:?}"))?;
     let req = Request {
         seq: 0,
         op: Op::Hello,
@@ -372,7 +372,7 @@ fn apply_not_dumpable() -> TestResult {
     let read = |case: &str| {
         let mut h = spawn(case);
         h.send(b"ping", &[]).unwrap();
-        h.reply(LONG).unwrap();
+        h.reply(LONG, &|| false).unwrap();
         std::fs::read(format!("/proc/{}/environ", h.id())).map(drop)
     };
     match (read("echo-plain"), read("echo")) {
@@ -386,7 +386,7 @@ fn spawn_closes_fds() -> TestResult {
     let (_r, w) = pipe();
     rustix::io::fcntl_setfd(&w, rustix::io::FdFlags::empty()).unwrap();
     let mut h = spawn("list-fds");
-    let got = h.reply(LONG).map_err(|e| format!("{e:?}"))?;
+    let got = h.reply(LONG, &|| false).map_err(|e| format!("{e:?}"))?;
     let got = String::from_utf8_lossy(&got).into_owned();
     if got == "0 1 2 3" {
         Ok(())
@@ -430,7 +430,7 @@ fn spawn_copies_no_page_tables() -> TestResult {
     };
     let first = write();
     let mut h = spawn("list-fds");
-    h.reply(LONG).map_err(|e| format!("{e:?}"))?;
+    h.reply(LONG, &|| false).map_err(|e| format!("{e:?}"))?;
     let after = write();
     // SAFETY: the mapping from above. Nothing uses it after this line.
     #[expect(unsafe_code)]
@@ -447,7 +447,7 @@ fn spawn_copies_no_page_tables() -> TestResult {
 /// The helper gets only the variables that the main process names.
 fn spawn_clears_env() -> TestResult {
     let mut h = spawn_env("env", &[("VERNICIA_PROBE", "1")]);
-    let got = h.reply(LONG).map_err(|e| format!("{e:?}"))?;
+    let got = h.reply(LONG, &|| false).map_err(|e| format!("{e:?}"))?;
     let got = String::from_utf8_lossy(&got).into_owned();
     if got == "VERNICIA_PROBE" {
         Ok(())
@@ -459,7 +459,7 @@ fn spawn_clears_env() -> TestResult {
 /// stderr of a sandboxed helper is a pipe to the main process. Stdout is /dev/null.
 fn spawn_stderr_pipe() -> TestResult {
     let mut h = spawn("stderr");
-    h.reply(LONG).map_err(|e| format!("{e:?}"))?;
+    h.reply(LONG, &|| false).map_err(|e| format!("{e:?}"))?;
     let mut log = String::new();
     h.take_stderr()
         .ok_or("no stderr pipe")?
@@ -475,7 +475,7 @@ fn spawn_stderr_pipe() -> TestResult {
 
 fn helper_fd_once() -> TestResult {
     let mut h = spawn("fd-twice");
-    match h.reply(LONG) {
+    match h.reply(LONG, &|| false) {
         Ok(f) if f == b"refused" => Ok(()),
         other => Err(format!("{other:?}")),
     }
@@ -558,7 +558,7 @@ fn reply_with_fd_rejected() -> TestResult {
     let mut h = spawn("reply-fd");
     h.send(b"take", &[w.as_fd()]).unwrap();
     drop(w);
-    let got = h.reply(LONG);
+    let got = h.reply(LONG, &|| false);
     let status = h.try_wait().unwrap();
     match got {
         Err(ChannelError::ControlTruncated) if writers_closed(&mut r) && status.is_some() => Ok(()),
@@ -595,7 +595,9 @@ fn outbuf_mmap_write_sandboxed() -> TestResult {
     let buf = OutBuf::new(3 * 4096 + 5).unwrap();
     let mut h = spawn("write-out");
     h.send(b"write", &[buf.as_fd()]).unwrap();
-    let reply = h.reply(LONG).map_err(|e| format!("reply: {e:?}"))?;
+    let reply = h
+        .reply(LONG, &|| false)
+        .map_err(|e| format!("reply: {e:?}"))?;
     if reply != b"done" {
         return Err(format!("reply {reply:?}"));
     }
@@ -625,7 +627,8 @@ fn outbuf_busy_mapping() -> TestResult {
     let keep = rustix::io::dup(&buf).unwrap();
     let mut h = spawn("keep-map");
     h.send(b"write", &[buf.as_fd()]).unwrap();
-    h.reply(LONG).map_err(|e| format!("reply: {e:?}"))?;
+    h.reply(LONG, &|| false)
+        .map_err(|e| format!("reply: {e:?}"))?;
     let got = buf.seal();
     if !matches!(got, Err(SealError::Busy)) {
         return Err(format!("{got:?}"));
@@ -641,14 +644,14 @@ fn it_arc_011_deadline_kill() -> TestResult {
     // Control: a helper that answers gives its reply before the deadline.
     let mut h = spawn("echo");
     h.send(b"ping", &[]).unwrap();
-    match h.reply(LONG) {
+    match h.reply(LONG, &|| false) {
         Ok(f) if f == b"ping" => {}
         other => return Err(format!("control: {other:?}")),
     }
     drop(h);
     let mut h = spawn("silent");
     h.send(b"ping", &[]).unwrap();
-    let got = h.reply(Duration::from_millis(300));
+    let got = h.reply(Duration::from_millis(300), &|| false);
     let status = h.try_wait().unwrap();
     match (got, status.and_then(|s| s.signal())) {
         (Err(ChannelError::Timeout), Some(SIGKILL)) => Ok(()),
@@ -660,7 +663,7 @@ fn it_arc_011_deadline_kill() -> TestResult {
 fn it_arc_011_closed_socket() -> TestResult {
     let mut h = spawn("exit");
     h.send(b"ping", &[]).ok();
-    let got = h.reply(LONG);
+    let got = h.reply(LONG, &|| false);
     let status = h.try_wait().unwrap();
     match got {
         Err(ChannelError::Closed) if status.is_some() => Ok(()),

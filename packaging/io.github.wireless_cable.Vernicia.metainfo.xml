@@ -38,6 +38,18 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-23">
+      <description>
+        <p>Smoother scrolling, and a safer library database.</p>
+        <ul>
+          <li>The photo grid scrolls with fewer missed frames. vernicia draws with GL by default.</li>
+          <li>vernicia offers a new database when the old one is damaged. It keeps the damaged file.</li>
+          <li>A new library adds the photos that are already in its dated folders.</li>
+          <li>A cancel and a quit stop the work on photos at once.</li>
+          <li>A stop of vernicia at its first start no longer blocks the new library.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-23">
       <description>
         <p>The first release: import, photo grid, viewer, trash and recovery of the database.</p>

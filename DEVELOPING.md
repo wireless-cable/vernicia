@@ -34,7 +34,7 @@ The build needs these tools and libraries. The floor is the lowest version that 
 | Item | Floor | Why |
 |---|---|---|
 | Rust | `rust-version` of `Cargo.toml` | The workspace |
-| GTK 4 | 4.10 | The app, `gst-plugin-gtk4` |
+| GTK 4 | 4.12 | The app (`gtk4` feature `v4_12`) |
 | libadwaita | 1.0 | The app |
 | libshumate | 1.0 | The map |
 | libheif | 1.17 | The HEIF helper (`libheif-rs` feature `v1_17`) |
@@ -215,7 +215,13 @@ values worse, so read the load average first.
 |---|---|
 | Second argument | The seconds of the scroll at 5,000 px/s. The default is 60. |
 | `VERNICIA_PERF_FAST` | The seconds of the scroll at 20,000 px/s. By default it goes to the end of the library. |
+| `VERNICIA_PERF_MODE` | The size and the rate of the monitor, for example `2560x1440@144`. `PERF-001` limits the missed refreshes at 60 and 144 Hz. The default is `2560x1440@60`. |
+| `VERNICIA_PERF_RENDERERS` | The renderers: `gl`, `vulkan` or both. The default is `gl vulkan`. For `gl`, the script does not set `GSK_RENDERER`, so it also tests that vernicia selects GL. |
+| `VERNICIA_PERF_HAND`, `VERNICIA_PERF_START` | `0` leaves out the part with starts, stops and turns, or the program starts. |
 | `VERNICIA_PERF_OUT` | A folder that keeps the raw files: one line for each frame and each second. `crates/vernicia/src/perf.rs` tells the format. |
+
+`sh tools/test-perf.sh --table <raw file>` applies the limits again to one `scroll-*.txt` or `hand-*.txt` file of
+`VERNICIA_PERF_OUT` and measures nothing.
 
 The script builds vernicia with the cargo feature `perf`, which adds the scroll script and the counters. A build without
 the feature has none of this code. The script leaves the binary with the feature in `target/release`. It does nothing more
@@ -295,7 +301,7 @@ The distro builds of 2026-12-20 gave these versions. Each target passed the buil
 
 | Item | Debian 13 | Ubuntu 26.04.1 | Fedora 45 | Arch Linux | Flatpak (GNOME 51) | Floor |
 |---|---|---|---|---|---|---|
-| GTK | 4.18.6 | 4.22.4 | 4.24.2 | 4.24.2 | 4.24.2 | 4.10 |
+| GTK | 4.18.6 | 4.22.4 | 4.24.2 | 4.24.2 | 4.24.2 | 4.12 |
 | libadwaita | 1.7.6 | 1.9.1 | 1.10.0 | 1.10.0 | 1.10.0 | 1.0 |
 | libshumate | 1.4.0 | 1.6.beta | 1.7.1 | 1.7.1 | 1.7.1 (manifest) | 1.0 |
 | libheif | 1.23.7 | 1.21.2 | 1.23.7 | 1.23.7 | 1.23.1 | 1.17 |
@@ -314,7 +320,7 @@ Each target meets each floor of `ARCHITECTURE.md`, section *Notes for the build*
 features that the crates turn on:
 
 - GLib 2.70: `glib-sys` and `gio-sys` feature `v2_70`.
-- GTK 4.10: `gtk4-sys` and `gdk4-sys` feature `v4_10`, from `gst-plugin-gtk4`.
+- GTK 4.12: `gtk4-sys` and `gdk4-sys` feature `v4_12`. The templates use `can-shrink` of a button.
 - GStreamer: the crates turn on `v1_18`. The architecture floor 1.20 is higher, and it applies.
 - libsoup 3.0: `soup3-sys` feature `v3_0`.
 - libheif 1.17: `libheif-sys` feature `v1_17`.

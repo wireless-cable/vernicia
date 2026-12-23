@@ -41,11 +41,15 @@ Adw.ApplicationWindow window {
 
           Label error_what {
             wrap: true;
+            // A long name with no space breaks at any character, so the window keeps its width.
+            wrap-mode: word_char;
             xalign: 0;
           }
 
           Label error_action {
             wrap: true;
+            // A long name with no space breaks at any character, so the window keeps its width.
+            wrap-mode: word_char;
             xalign: 0;
           }
         }
@@ -81,7 +85,10 @@ Adw.ApplicationWindow window {
           "status-line",
         ]
 
-        Label status_label {}
+        // The label can have a long path before the counts.
+        Label status_label {
+          ellipsize: middle;
+        }
 
         ProgressBar status_progress {
           hexpand: true;

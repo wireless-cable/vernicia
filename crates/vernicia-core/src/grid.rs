@@ -6,11 +6,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::db::{Error, Kind};
-
-fn sql(e: rusqlite::Error) -> Error {
-    Error::new(Kind::Sqlite, e.to_string())
-}
+use crate::db::{Error, sql};
 
 /// One item of the grid order and its capture time in seconds. The day of the item is
 /// `capture_ts.div_euclid(86_400)`, as the import writes `item.day`.

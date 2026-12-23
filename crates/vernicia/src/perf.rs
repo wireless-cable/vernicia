@@ -12,9 +12,12 @@
 //!   `window`: the window is ready and the library starts to open. `rows`: the end of the first paint with cells.
 //!   `thumbs`: the end of the first paint with a thumbnail in each cell in view. The process start has a resolution of
 //!   10 ms.
-//! - `frame PHASE PRESENTED WORK CELLS ROWS PLACEHOLDERS`: the time at which the compositor showed the frame (0 when it
-//!   gave no time) and the time of the UI thread for the frame, both in microseconds. CELLS and ROWS count the live
-//!   widgets. PLACEHOLDERS counts the cells in view with no thumbnail.
+//! - `frame PHASE PRESENTED WORK CELLS ROWS PLACEHOLDERS UPDATE LAYOUT PAINT WALK`: the time at which the compositor
+//!   showed the frame (0 when it gave no time) and the time of the UI thread for the frame, both in microseconds. CELLS
+//!   and ROWS count the live widgets. PLACEHOLDERS counts the cells in view with no thumbnail. UPDATE, LAYOUT and PAINT
+//!   are the parts of WORK in microseconds. UPDATE has the scroll step with the bind of new cells. PAINT has the
+//!   snapshot and the renderer. WALK is the time of this hook for the count of the cells, after WORK.
+//! - `refresh MICROSECONDS`: the time between two frames of the monitor, as the frame clock of GTK knows it.
 //! - `second PHASE RSS ANON FILE SHMEM BUSY DECODES UI_DECODES`: the memory in KiB, the most pool helpers that were
 //!   busy at the same time in this second, and the decodes since the start, on all threads and on the UI thread.
 //! - `end POSITION UPPER`: the last scroll position and the end of the library.
@@ -87,6 +90,9 @@ struct Frame {
     cells: usize,
     rows: usize,
     placeholders: usize,
+    /// The ends of the parts of the frame, from its begin: update, layout and paint.
+    parts_us: [u128; 3],
+    walk_us: u128,
 }
 
 struct State {
@@ -95,6 +101,8 @@ struct State {
     start: Instant,
     /// The begin of the current frame on the UI thread.
     begin: Instant,
+    /// The ends of the update, the layout and the paint of the current frame, from `begin`.
+    parts_us: [u128; 3],
     /// The current phase and its first frame time. `None` before the first full view.
     phase: Option<(usize, i64)>,
     last_tick: i64,
@@ -111,8 +119,10 @@ fn cells(grid: &gtk::GridView) -> (usize, usize, usize, usize) {
     let mut child = grid.first_child();
     while let Some(c) = child {
         n += 1;
-        if let Some(b) = c.compute_bounds(grid)
-            && c.is_child_visible()
+        // GtkGridView hides the cells out of view. The test of each live cell must stay cheap: its time is a part of the
+        // time of a frame.
+        if c.is_child_visible()
+            && let Some(b) = c.compute_bounds(grid)
             && b.intersection(&view).is_some_and(|i| i.height() > 0.0)
         {
             shown += 1;
@@ -128,8 +138,8 @@ fn cells(grid: &gtk::GridView) -> (usize, usize, usize, usize) {
 }
 
 fn has_placeholder(w: &gtk::Widget) -> bool {
-    if w.has_css_class("placeholder") {
-        return true;
+    if let Some(t) = w.downcast_ref::<crate::thumb::Thumb>() {
+        return t.is_empty();
     }
     let mut child = w.first_child();
     while let Some(c) = child {
@@ -167,8 +177,16 @@ impl State {
             let shown = t.map_or(0, |t| t.presentation_time());
             let f = self.frames.pop_front().expect("a front");
             self.line(format_args!(
-                "frame {} {shown} {} {} {} {}",
-                f.phase, f.work_us, f.cells, f.rows, f.placeholders
+                "frame {} {shown} {} {} {} {} {} {} {} {}",
+                f.phase,
+                f.work_us,
+                f.cells,
+                f.rows,
+                f.placeholders,
+                f.parts_us[0],
+                f.parts_us[1].saturating_sub(f.parts_us[0]),
+                f.parts_us[2].saturating_sub(f.parts_us[1]),
+                f.walk_us
             ));
         }
     }
@@ -216,6 +234,7 @@ pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
             .collect(),
         start: now.checked_sub(age()).expect("a start time"),
         begin: now,
+        parts_us: [0; 3],
         phase: None,
         last_tick: 0,
         second: now,
@@ -233,9 +252,27 @@ pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
             .borrow_mut()
             .line(format_args!("renderer {}", renderer.unwrap_or("none")));
         let s = state.clone();
-        clock.connect_before_paint(move |_| s.borrow_mut().begin = Instant::now());
-        let (s, g) = (state.clone(), grid.clone());
-        clock.connect_update(move |clock| scroll(&s, &g, clock));
+        clock.connect_before_paint(move |_| {
+            let mut s = s.borrow_mut();
+            s.begin = Instant::now();
+            s.parts_us = [0; 3];
+        });
+        // GTK connected its handlers of the layout and the paint before, so these run after them.
+        let end_of = |part: usize| {
+            let s = state.clone();
+            move |_: &gdk::FrameClock| {
+                let mut s = s.borrow_mut();
+                let us = s.begin.elapsed().as_micros();
+                s.parts_us[part..].fill(us);
+            }
+        };
+        let (s, g, end) = (state.clone(), grid.clone(), end_of(0));
+        clock.connect_update(move |clock| {
+            scroll(&s, &g, clock);
+            end(clock);
+        });
+        clock.connect_layout(end_of(1));
+        clock.connect_paint(end_of(2));
         let (s, g, w) = (state.clone(), grid.clone(), w.downgrade());
         clock.connect_after_paint(move |clock| {
             if painted(&mut s.borrow_mut(), &g, clock)
@@ -269,6 +306,7 @@ fn scroll(state: &RefCell<State>, grid: &gtk::GridView, clock: &gdk::FrameClock)
 /// Records the frame. Returns `true` after the last phase.
 fn painted(s: &mut State, grid: &gtk::GridView, clock: &gdk::FrameClock) -> bool {
     let work_us = s.begin.elapsed().as_micros();
+    let walk = Instant::now();
     let (n, columns, missing, shown) = match grid.is_mapped() {
         true => cells(grid),
         false => (0, 1, 0, 0),
@@ -285,6 +323,8 @@ fn painted(s: &mut State, grid: &gtk::GridView, clock: &gdk::FrameClock) -> bool
             cells: n,
             rows: n.div_ceil(columns),
             placeholders: missing,
+            parts_us: s.parts_us,
+            walk_us: walk.elapsed().as_micros(),
         });
     }
     s.flush(clock, false);
@@ -321,6 +361,7 @@ fn painted(s: &mut State, grid: &gtk::GridView, clock: &gdk::FrameClock) -> bool
     if s.phase.is_some_and(|(i, _)| i >= s.phases.len()) {
         s.flush(clock, true);
         s.memory(s.phases.len().saturating_sub(1));
+        s.line(format_args!("refresh {}", clock.refresh_info(now).0));
         if let Some(a) = grid.vadjustment() {
             s.line(format_args!(
                 "end {:.0} {:.0}",

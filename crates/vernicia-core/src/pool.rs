@@ -128,8 +128,7 @@ pub struct JobHandle<H = ()> {
 
 impl<H> JobHandle<H> {
     /// Removes the job from the queue. Returns `false` when the job already started or the pool is gone.
-    // ponytail: a started closure runs to its end. A cancel of a started job comes with the helper of each
-    // thread, as a helper kill.
+    /// A started closure runs to its end. Its helper can have a stop of its own.
     pub fn cancel(&self) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return false;

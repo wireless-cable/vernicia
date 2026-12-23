@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType};
 use rustix::io::Errno;
@@ -172,12 +173,19 @@ pub enum ProbeError {
     /// No helper read the file or looked for its video part, for this reason. It says nothing about the file. The
     /// import skips it ([`Skip::NoAnswer`]), and the recovery tries again at the next open. The owner reads the reason.
     NotDone(String),
+    /// [`Media::stop`], or the close of the library, ended the probe. It says nothing about the file. The import counts
+    /// the file as not done, and the recovery probes no other file. The next open tries again.
+    Stopped,
 }
 
 /// The metadata source of the import. The real one sends the file to a helper (B1). A value from it is hostile:
 /// the import writes NULL for each value out of range.
 pub trait Media: Send + Sync {
     fn probe(&self, file: &File) -> Result<Probe, ProbeError>;
+
+    /// The import is cancelled: each probe that runs or comes later gives [`ProbeError::Stopped`] at once. A media
+    /// whose probes are fast does nothing.
+    fn stop(&self) {}
 }
 
 /// Why the import skipped a file. The file stays at the source.
@@ -350,6 +358,7 @@ pub type Notify = Box<dyn Fn(&Progress) + Send>;
 /// A running import.
 pub struct Import {
     cancel: Arc<AtomicBool>,
+    media: Arc<dyn Media>,
     progress: Arc<Mutex<Progress>>,
     thread: JoinHandle<Report>,
 }
@@ -360,10 +369,12 @@ impl Import {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Stops the import (IMP-013). A hash or a copy that runs stops at its next unit of 256 KiB, and a file of one
-    /// unit that is in a copy ends. Each file is then imported or unchanged at the source.
+    /// Stops the import (IMP-013). A probe stops at once ([`Media::stop`]). A hash or a copy that runs stops at its
+    /// next unit of 256 KiB, and a file of one unit that is in a copy ends. Each file is then imported or unchanged at
+    /// the source.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.media.stop();
     }
 
     pub fn is_finished(&self) -> bool {
@@ -392,7 +403,7 @@ pub fn start(
     let run = Run {
         db,
         pool,
-        media,
+        media: Arc::clone(&media),
         req,
         cancel: Arc::clone(&cancel),
         progress: Arc::clone(&progress),
@@ -422,6 +433,7 @@ pub fn start(
         })?;
     Ok(Import {
         cancel,
+        media,
         progress,
         thread,
     })
@@ -438,17 +450,24 @@ pub fn old_temps_note(dir: &Path) -> String {
 
 /// The probe of `file`: the inner `Err` has the reason when the file is damaged. An unsupported file gives it too: only
 /// the recovery calls this for a file that the import accepted before. The outer `Err` has the reason when two probes
-/// in a row were not done.
-fn probe(media: &dyn Media, file: &File) -> Result<Result<Probe, String>, String> {
+/// in a row were not done, and is `None` when the probe was stopped. There is no second probe when the first one takes
+/// `time` or longer.
+fn probe(
+    media: &dyn Media,
+    file: &File,
+    time: Duration,
+) -> Result<Result<Probe, String>, Option<String>> {
+    let start = Instant::now();
     let probe = match media.probe(file) {
-        Err(ProbeError::NotDone(_)) => media.probe(file),
+        Err(ProbeError::NotDone(_)) if start.elapsed() < time => media.probe(file),
         r => r,
     };
     match probe {
         Ok(p) => Ok(Ok(p)),
         Err(ProbeError::Unsupported) => Ok(Err("no decoder reads the file".into())),
         Err(ProbeError::Damaged(why)) => Ok(Err(why)),
-        Err(ProbeError::NotDone(why)) => Err(why),
+        Err(ProbeError::NotDone(why)) => Err(Some(why)),
+        Err(ProbeError::Stopped) => Err(None),
     }
 }
 
@@ -504,6 +523,51 @@ fn can_hold_layout(rel: &Path) -> bool {
     ["", "x", "01/x", "01/01/x", "undated/x"]
         .iter()
         .any(|rest| in_layout(&rel.join(rest)))
+}
+
+/// True when `file` with the name `name` starts as a file of a format that the import helper decodes. The probe of the
+/// helper decides later whether the import takes the file. A RAW file can start as a TIFF file: its name tells it.
+pub fn looks_supported(file: &File, name: &OsStr) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut head = [0u8; 12];
+    let n = file.read_at(&mut head, 0).unwrap_or(0);
+    let is = |magic: &[u8]| head[..n].starts_with(magic);
+    let ext = Path::new(name).extension().map(OsStr::to_ascii_lowercase);
+    is(b"\xff\xd8\xff")
+        || is(b"\x89PNG\r\n\x1a\n")
+        || is(b"GIF8")
+        || is(b"BM")
+        || is(b"RIFF") && head[8..] == *b"WEBP"
+        || (is(b"II*\0") || is(b"MM\0*")) && ext.is_some_and(|e| e == "tif" || e == "tiff")
+}
+
+/// True when the folder `library` has a file in the layout ([`in_layout`]) that is not hidden and that
+/// [`looks_supported`]. It reads only the folders of the layout, up to the first such file, and follows no symlink. Also
+/// true for a folder of the layout that cannot be read: the adopt then puts it into its report.
+pub(crate) fn holds_layout(library: &Path) -> bool {
+    fn supported(path: &Path, name: &OsStr) -> bool {
+        use rustix::fs::OFlags;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+            .is_ok_and(|fd| looks_supported(&File::from(fd), name))
+    }
+    fn below(library: &Path, rel: &Path) -> bool {
+        let dir = match std::fs::read_dir(library.join(rel)) {
+            Ok(dir) => dir,
+            Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        };
+        dir.flatten().any(|e| {
+            let name = e.file_name();
+            let rel = rel.join(&name);
+            !name.as_bytes().starts_with(b".")
+                && can_hold_layout(&rel)
+                && e.file_type().is_ok_and(|t| {
+                    t.is_file() && in_layout(&rel) && supported(&e.path(), &name)
+                        || t.is_dir() && below(library, &rel)
+                })
+        })
+    }
+    below(library, Path::new(""))
 }
 
 /// Runs `f` for each item as a pool job of class `Import`, and gives the results in the order of the items. A job
@@ -719,7 +783,7 @@ impl Run {
     ) -> Result<SourceCheck, String> {
         let lib = self.db.library().to_owned();
         let source = &self.req.source;
-        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", source.display());
+        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", show(source));
         // The path of the open folder, with no symlink: a later change of the path does not change it.
         let canon = std::fs::read_link(format!("/proc/self/fd/{}", src_fd.as_raw_fd()))
             .map_err(|e| err(&e))?;
@@ -766,7 +830,7 @@ impl Run {
                 return Err(err(&format!(
                     "the source folder is in the library folder {}, so vernicia cannot copy or move its files. \
                          Choose only this folder, at its path in the library folder, to add its files where they are",
-                    lib.display()
+                    show(&lib)
                 )));
             }
             // A move of a folder that holds the library would delete the files of the library. A request with `only`
@@ -790,11 +854,11 @@ impl Run {
 
     fn run(&mut self) -> Result<(), String> {
         let lib = self.db.library().to_owned();
-        let lib_fd = fsx::open_root(&lib)
-            .map_err(|e| format!("the library folder {}: {e}", lib.display()))?;
+        let lib_fd =
+            fsx::open_root(&lib).map_err(|e| format!("the library folder {}: {e}", show(&lib)))?;
         let source = &self.req.source.clone();
         let src_fd = fsx::open_root(source)
-            .map_err(|e| format!("the source folder {}: {e}", source.display()))?;
+            .map_err(|e| format!("the source folder {}: {e}", show(source)))?;
         // The inode number of a folder that did not change can also be another one (FAT, FUSE), and the read of the
         // id can have failed. The text is true in each case.
         if rustix::fs::fstat(&src_fd).map(|st| fsx::file_id(&st)) != Ok(self.req.source_id) {
@@ -1324,6 +1388,7 @@ impl Run {
                     Ok(probe) => Ok(probe),
                     Err(ProbeError::Unsupported) => return CopyResult::Skip(p, Skip::Unsupported),
                     Err(ProbeError::NotDone(_)) => return CopyResult::Skip(p, Skip::NoAnswer),
+                    Err(ProbeError::Stopped) => return CopyResult::Cancelled(p),
                     Err(ProbeError::Damaged(why)) => Err(why),
                 };
                 let mut sides: Vec<SideCopy> = side_temps

@@ -200,11 +200,88 @@ fn only_a_lost_database_gives_the_offer() {
     assert_eq!(offer(How::Saved).rebuild_label(), "Continue");
 }
 
-/// LIB-048: the texts about a copy of `vernicia.db` tell to move the side files out first, when they exist: SQLite
-/// applies an old `-wal` to the copy. A copy that the test puts in place as the text says opens with its bytes.
-/// Control: with no side file, the text has no such step.
+/// LIB-048: a damaged database gives the offer, and the offer changes nothing. `How::Rebuild` sets the file aside and
+/// asks for the adopt. Damage that comes with no write of SQLite after the check of the open gives the offer too, and
+/// `How::Rebuild` finds it, although the mark of the check has the stamp of the file. Control: with no damage, the same
+/// steps open the library.
 #[test]
-fn the_restore_text_names_the_old_side_files() {
+fn a_damaged_database_gives_the_offer() {
+    let r = root("damaged");
+    for (case, damaged) in [("before", true), ("after", true), ("none", false)] {
+        let lib = r.join(case);
+        fs::create_dir(&lib).unwrap();
+        drop(open(&lib, How::Chosen, &env(&r), &|| (), start).unwrap());
+        let dir = lib.join(DIR);
+        let file = dir.join(FILE);
+        let good = fs::read(&file).unwrap();
+        let mut bad = good.clone();
+        // The schema page stays: the checks before the integrity check pass.
+        bad[4096..].fill(0xff);
+        if case == "before" {
+            fs::write(&file, &bad).unwrap();
+        }
+        let e = open(&lib, How::Saved, &env(&r), &|| (), |db, _, _| {
+            if case == "after" {
+                fs::write(db.path(), &bad).unwrap();
+            }
+            Ok::<_, String>(db)
+        })
+        .err();
+        if !damaged {
+            assert_eq!(e, None, "{case}");
+            continue;
+        }
+        let Some(OpenError::Lost(l)) = e else {
+            panic!("{case}: no offer: {e:?}");
+        };
+        assert_eq!(l.title(), "The Library Database Is Damaged", "{case}");
+        assert!(!l.can_finish());
+        assert!(fs::read(&file).unwrap() == bad && !dir.join("rebuild").exists());
+        let o = open(&lib, How::Rebuild, &env(&r), &|| (), start).unwrap();
+        assert!(o.adopt.is_some(), "{case}");
+        assert!(
+            fs::read(dir.join("rebuild").join(FILE)).unwrap() == bad,
+            "{case}"
+        );
+    }
+}
+
+/// IMP-050: the first open of a folder with photos in dated folders asks for the adopt, also for the proposed folder.
+/// Controls: an empty folder, a folder with other photos and one with no picture do not, and the folder of the settings makes no library.
+#[test]
+fn the_first_open_of_a_dated_folder_asks_for_the_adopt() {
+    let r = root("first");
+    for (name, file, how, want) in [
+        ("notes", Some("2024/05/01/notes.txt"), How::Chosen, false),
+        ("chosen", Some("2024/05/01/a.jpg"), How::Chosen, true),
+        ("proposed", Some("undated/a.jpg"), How::Create, true),
+        ("other", Some("holiday/a.jpg"), How::Chosen, false),
+        ("empty", None, How::Create, false),
+    ] {
+        let lib = r.join(name);
+        fs::create_dir(&lib).unwrap();
+        if let Some(f) = file {
+            fs::create_dir_all(lib.join(f).parent().unwrap()).unwrap();
+            let b: &[u8] = if name == "notes" {
+                b"notes"
+            } else {
+                b"\xff\xd8\xff"
+            };
+            fs::write(lib.join(f), b).unwrap();
+        }
+        let e = open(&lib, How::Saved, &env(&r), &|| (), start).err();
+        assert!(message(e.unwrap()).what.contains("has no vernicia library"));
+        let o = open(&lib, how, &env(&r), &|| (), start).unwrap();
+        let id = vernicia_core::import::folder_id(&lib);
+        assert_eq!(o.adopt, want.then_some(id), "{name}");
+    }
+}
+
+/// LIB-048: the texts about a copy of `vernicia.db` tell to move the old files out first, when they exist: SQLite
+/// applies an old `-wal` to the copy, and the copy would replace the damaged file. A copy that the test puts in place as the text says opens with its bytes.
+/// Control: with no old file, the text has no such step.
+#[test]
+fn the_restore_text_names_the_old_files() {
     let r = root("restore");
     let lib = r.join("lib");
     fs::create_dir(&lib).unwrap();
@@ -219,17 +296,19 @@ fn the_restore_text_names_the_old_side_files() {
     let copy = fs::read(&file).unwrap();
     let text = || match open(&lib, How::Saved, &env(&r), &|| (), start).err() {
         Some(OpenError::Lost(l)) => l.text(),
-        Some(OpenError::Message(m)) => m.action,
-        None => panic!("the library opened"),
+        e => panic!("no offer: {e:?}"),
     };
-    let put = format!("Put the copy into the folder {}.", dir.display());
+    let put = format!(
+        "Then put the copy into the hidden folder {}.",
+        dir.display()
+    );
     let first = format!(
-        "First move vernicia.db-wal and vernicia.db-shm out of the folder {}.",
+        "In the hidden folder {}, move each file whose name starts with vernicia.db to another place.",
         dir.display()
     );
     fs::remove_file(&file).unwrap();
     let t = text();
-    assert!(t.contains(&put) && !t.contains("First move"), "{t}");
+    assert!(t.contains(&put) && !t.contains("another place"), "{t}");
     for n in ["vernicia.db-wal", "vernicia.db-shm"] {
         fs::write(dir.join(n), [1u8; 64]).unwrap();
     }
@@ -243,14 +322,23 @@ fn the_restore_text_names_the_old_side_files() {
     let half = bad.len() / 2;
     bad[half..].fill(0xff);
     fs::write(&file, &bad).unwrap();
+    // A file that is not SQLite gets no side file from the open: the damaged file is alone.
+    fs::write(&file, [0xff; 9000]).unwrap();
+    let t = text();
+    assert!(!dir.join("vernicia.db-wal").exists() && !dir.join("vernicia.db-shm").exists());
+    assert!(t.contains(&first), "the damaged file alone: {t}");
+    fs::write(&file, &bad).unwrap();
     fs::write(dir.join("vernicia.db-wal"), b"").unwrap();
     fs::write(dir.join("vernicia.db-shm"), b"").unwrap();
     let t = text();
-    assert!(
-        t.contains(&first) && t.contains("did not change the database"),
-        "{t}"
-    );
-    for n in ["vernicia.db-wal", "vernicia.db-shm"] {
+    for part in [
+        &first,
+        "when vernicia was closed",
+        "did not delete the damaged",
+    ] {
+        assert!(t.contains(part), "{part}: {t}");
+    }
+    for n in ["vernicia.db", "vernicia.db-wal", "vernicia.db-shm"] {
         fs::rename(dir.join(n), r.join(n)).unwrap();
     }
     fs::write(&file, &copy).unwrap();

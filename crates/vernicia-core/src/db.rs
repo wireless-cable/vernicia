@@ -30,8 +30,8 @@ use vernicia_failpoint::failpoint;
 use crate::log::{Level, log};
 pub use crate::pinned::{SQLITE_MIN, check_sqlite, refusal};
 use crate::pinned::{
-    check_side_files, existing_dir, file_id, open_pinned, private_dir, private_file, proc_link,
-    same_file, secure,
+    check_side_files, existing_dir, file_id, mtime_ns, open_pinned, private_dir, private_file,
+    proc_link, same_file, secure,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,8 @@ pub enum Kind {
     Newer,
     /// The file is not a vernicia database, or its schema differs from the schema of its version.
     Foreign,
-    /// `PRAGMA integrity_check` or a read found damage. Nothing was written.
+    /// LIB-048: SQLite cannot read the file as a database, or `PRAGMA integrity_check` or a read found damage. Nothing
+    /// was written. A file that cannot be read now (a lock, no permission, an I/O error, a full disk) has another kind.
     Corrupt,
     /// A migration failed. The database keeps its old version and data.
     Migration,
@@ -62,13 +63,22 @@ pub enum Kind {
     TrashId,
     /// Another open of the library holds a lock for too long. Nothing was written.
     Busy,
+    /// The file system has no space, or the user has no quota left.
+    Full,
 }
 
 pub type Error = crate::error::Error<Kind>;
 
-fn sql(e: rusqlite::Error) -> Error {
+pub(crate) fn sql(e: rusqlite::Error) -> Error {
     let kind = match e.sqlite_error_code() {
-        Some(rusqlite::ErrorCode::DatabaseCorrupt) => Kind::Corrupt,
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+            Kind::Corrupt
+        }
+        Some(rusqlite::ErrorCode::DiskFull) => Kind::Full,
+        // SQLite cannot make the `-shm` larger: it gives this code also with no space on the drive.
+        _ if e.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_IOERR_SHMSIZE) => {
+            Kind::Full
+        }
         _ => Kind::Sqlite,
     };
     Error::new(kind, e.to_string())
@@ -83,13 +93,14 @@ impl From<crate::pinned::Error> for Error {
             P::Unsafe => Kind::Unsafe,
             P::Sqlite => Kind::Sqlite,
             P::Corrupt => Kind::Corrupt,
+            P::Full => Kind::Full,
         };
         Error::new(kind, e.text)
     }
 }
 
 fn io(path: &Path, e: Errno) -> Error {
-    Error::new(Kind::Io, format!("{}: {e}", path.display()))
+    crate::pinned::io(path, e).into()
 }
 
 /// The folder below the library that holds the database, its backups, the trash and temp files.
@@ -272,7 +283,7 @@ pub struct Db {
     long_paths: bool,
     /// The lock of the library folder ([`library_lock`]), `None` on a file system with no flock.
     lock: Option<OwnedFd>,
-    /// LIB-048: the rebuild of the database did not end ([`Db::rebuilding`]).
+    /// LIB-048, IMP-050: the new database does not have all files yet ([`Db::rebuilding`]).
     rebuild: AtomicBool,
     /// [`Db::old_temps`].
     old_temps: Vec<PathBuf>,
@@ -339,6 +350,7 @@ impl Db {
         migrates: &dyn Fn(),
     ) -> Result<Self, Error> {
         Self::open_in(library, state_home, how, migrates, Path::new("/proc"))
+            .map_err(|e| confirm_damage(library, e))
     }
 
     /// [`Db::open_with`] with the check of `/proc` at the path `proc`.
@@ -387,32 +399,35 @@ impl Db {
                 format!("the library folder {} has no database", library.display()),
             ));
         }
-        let rebuild = how == How::Rebuild && found != Found::Library;
+        // IMP-050: a new library in a folder that has files in the layout gets their rows from an adopt in place. It
+        // goes the way of a rebuild from here: the mark is there before the database, so that a stop never leaves a
+        // library that shows a part of the files and tells nothing.
+        let first = found == Found::New && crate::import::holds_layout(&library);
+        if first && let Some(l) = &lock {
+            let alone = rustix::fs::flock(l, FlockOperation::NonBlockingLockExclusive);
+            if alone == Err(Errno::WOULDBLOCK) {
+                return Err(busy(&library));
+            }
+        }
         let dir_fd = private_dir(&lib_fd, DIR, &dir)?;
+        // The check runs again under the lock of the library: the offer that the owner accepted can be old.
+        let damaged = (how == How::Rebuild && matches!(found, Found::Library | Found::Unfinished))
+            .then(|| is_damaged(&dir_fd, &dir))
+            .transpose()?
+            .flatten();
+        let rebuild = first || damaged.is_some() || how == How::Rebuild && found != Found::Library;
         let finish =
             how == How::Finish && found == Found::Unfinished && unread_in(&dir_fd).is_some();
         let floor = match rebuild {
-            true => prepare_rebuild(&dir_fd, &dir, found == Found::Lost)?,
+            true => prepare_rebuild(&dir_fd, &dir, found, damaged)?,
             false => 0,
         };
         let path = dir.join(FILE);
-        // Before the database file is made: a refused open of a new library leaves no empty database file.
-        let wal = check_side_files(&dir_fd, FILE, &dir)?;
-        let db_fd = private_file(&dir_fd, FILE, &path, false)?;
+        let (mut conn, id, stamp) = open_refusable(&dir_fd, FILE, &dir)?;
         if rebuild {
             failpoint!("rebuild-after-file");
         }
-        let mut conn = open_pinned(&dir_fd, FILE, &path)?;
-        let id = same_file(&db_fd, &dir_fd, FILE, &path)?;
-        let stamp = stamp(&db_fd, "", AtFlags::EMPTY_PATH, &path)?;
-        drop(db_fd);
-        // A refused database must stay as it is: no checkpoint of its -wal into it when the connection closes.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(sql)?;
-        configure(&conn)?;
         check(&conn, MIGRATIONS)?;
-        // A -wal with pages changes the database without a change of the file, so the mark does not apply.
-        let stamp = stamp.filter(|_| !wal);
         integrity_check_once(&conn, state_home, &library, stamp.as_deref())?;
         // After the checks: a newer, foreign or damaged database gives its own error and no offer.
         if found == Found::Unfinished && !rebuild && !finish {
@@ -424,6 +439,7 @@ impl Db {
                 ),
             ));
         }
+        remove_old_check(&dir_fd, &dir);
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .map_err(sql)?;
         // After the checks: journal_mode=WAL writes the file header.
@@ -623,8 +639,9 @@ impl Db {
         Ok((u64::from(st.st_dev), u64::from(st.st_ino)))
     }
 
-    /// LIB-048: true from an open with [`How::Rebuild`] that made the database again, or went on with it, until an
-    /// adopt in place of the whole library folder ended.
+    /// True until an adopt in place of the whole library folder ended, from an open with [`How::Rebuild`] that made the
+    /// database again, or went on with it (LIB-048), or from the open that made a library in a folder with files in the
+    /// layout (IMP-050).
     pub fn rebuilding(&self) -> bool {
         self.rebuild.load(Ordering::Relaxed)
     }
@@ -663,6 +680,20 @@ impl Db {
     /// after a crash of a move, a file there can be the only copy.
     pub(crate) fn end_rebuild(&self) -> Result<Vec<PathBuf>, Error> {
         let dir = self.library.join(DIR);
+        // A copy of the database file alone then has each photo. A reader can keep the `-wal`: that is no error.
+        let checkpoint = self.writer.call(|c| {
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        });
+        match checkpoint.recv() {
+            Ok(Ok(0)) => {}
+            r => log(
+                Level::Warn,
+                "db",
+                &format!("the -wal of the new database stays: {r:?}"),
+            ),
+        }
         let mut old = None;
         failpoint!("rebuild-before-end");
         match rustix::fs::unlinkat(&self.dir_fd, REBUILD, AtFlags::REMOVEDIR) {
@@ -748,11 +779,13 @@ impl Deref for Reader {
 /// How an open treats a library folder with no database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
-    /// A folder with no `.vernicia`, or with an empty one, gets a new library.
+    /// A folder with no `.vernicia`, or with an empty one, gets a new library. When the folder has files in the layout,
+    /// the library needs an adopt in place, as after `Rebuild` ([`Db::rebuilding`]).
     New,
     /// Only a library that exists opens. A folder with no `.vernicia` gives [`Kind::NoLibrary`].
     Existing,
-    /// LIB-048: as `Existing`, and a lost database is made again. Only after the owner accepted the offer. The new
+    /// LIB-048: as `Existing`, and a lost or damaged database is made again. The damaged file goes into the folder
+    /// [`REBUILD`]. Only after the owner accepted the offer. The new
     /// database has no item: an adopt in place of the library folder ([`crate::import::Mode::Adopt`]) fills it and
     /// ends the rebuild.
     Rebuild,
@@ -776,7 +809,8 @@ enum Found {
 }
 
 /// LIB-048: the folder below `.vernicia` that marks a rebuild that did not end. It holds the old files that a new
-/// database must not touch. At the end of the rebuild it becomes `old-<n>`.
+/// database must not touch. At the end of the rebuild it becomes `old-<n>`. It also marks the first adopt in place of a
+/// new library (IMP-050): then it holds no old file.
 pub const REBUILD: &str = "rebuild";
 
 /// LIB-048: the list of the files and folders that the adopt of a rebuild could not read: a text file in [`REBUILD`],
@@ -818,8 +852,9 @@ fn unread_in(dir: &OwnedFd) -> Option<(usize, Vec<u8>)> {
 }
 
 /// The names below `.vernicia` that vernicia makes, without the database file and its `-journal`.
-const OWN_NAMES: [&str; 7] = [
+const OWN_NAMES: [&str; 8] = [
     REBUILD,
+    CHECK,
     ID_FILE,
     crate::item::TRASH,
     crate::import::TMP,
@@ -912,12 +947,236 @@ fn library_lock(lib_fd: &OwnedFd, how: How, library: &Path) -> Result<Option<Own
         How::New | How::Existing => FlockOperation::NonBlockingLockShared,
     };
     match dir_lock_as(lib_fd, LIBRARY_LOCK_WAIT, op) {
-        Err(Errno::WOULDBLOCK) => Err(Error::new(
-            Kind::Busy,
-            format!("{}: the library is open", library.display()),
-        )),
+        Err(Errno::WOULDBLOCK) => Err(busy(library)),
         lock => Ok(lock.ok()),
     }
+}
+
+fn busy(library: &Path) -> Error {
+    Error::new(
+        Kind::Busy,
+        format!("{}: the library is open", library.display()),
+    )
+}
+
+/// A connection, the device and inode of its file, and the [`stamp`] of the file.
+type Refusable = (Connection, (u64, u64), Option<String>);
+
+/// Opens the database file `name` in the folder `dir_fd` with the path `dir`, and makes an empty file when it is absent.
+/// The file and its `-wal` stay as they are when the connection closes: the caller can refuse the database.
+fn open_refusable(dir_fd: &OwnedFd, name: &str, dir: &Path) -> Result<Refusable, Error> {
+    let path = dir.join(name);
+    // Before the database file is made: a refused open of a new library leaves no empty database file.
+    let wal = check_side_files(dir_fd, name, dir)?;
+    let db_fd = private_file(dir_fd, name, &path, false)?;
+    let conn = open_pinned(dir_fd, name, &path)?;
+    let id = same_file(&db_fd, dir_fd, name, &path)?;
+    let stamp = stamp(&db_fd, "", AtFlags::EMPTY_PATH, &path)?;
+    // No checkpoint of the -wal into the file when the connection closes.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(sql)?;
+    configure(&conn)?;
+    // A -wal with pages changes the database without a change of the file, so the mark does not apply.
+    Ok((conn, id, stamp.filter(|_| !wal)))
+}
+
+/// LIB-048: the key of the database file when it is damaged, else `None`. It always runs the integrity check: the mark
+/// does not see damage that came with no write. SQLite reads the file first, with its locks: a good database needs no
+/// copy. `Corrupt` counts only after the check of a copy ([`check_copy`]). An error of the copy is the error of the
+/// open. Each other error gives `None`, and the open that follows reports it.
+fn is_damaged(dir_fd: &OwnedFd, dir: &Path) -> Result<Option<FileKey>, Error> {
+    let r = open_refusable(dir_fd, FILE, dir)
+        .and_then(|(conn, ..)| check(&conn, MIGRATIONS).and_then(|_| integrity_check(&conn)));
+    match r {
+        Err(e) if e.kind == Kind::Corrupt => check_copy(dir_fd, dir).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Tells a database file from another file at its name, and from the same file with new content: device, inode, size
+/// and the time of the last write. A rename keeps it.
+type FileKey = (u64, u64, i64, i64);
+
+// The fields have other types on some targets.
+#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+fn file_key(st: &rustix::fs::Stat) -> FileKey {
+    let (dev, ino) = (u64::from(st.st_dev), u64::from(st.st_ino));
+    (dev, ino, st.st_size as i64, mtime_ns(st))
+}
+
+/// LIB-048: the folder below `.vernicia` for the copy of a database that SQLite calls damaged ([`check_copy`]).
+const CHECK: &str = "check";
+
+/// The name of the copy in [`CHECK`].
+const COPY: &str = "copy.db";
+
+/// The side files of a SQLite database, after the database file itself.
+const SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// The most bytes of a database and its `-wal` that [`check_copy`] copies. The library with 500,000 photos needs less
+/// than a tenth of it.
+const CHECK_MAX: u64 = 16 << 30;
+
+/// LIB-048: the key of the database file of `.vernicia` (`dir_fd`, with the path `dir`) when a copy of it is damaged,
+/// else an error. SQLite gives `SQLITE_CORRUPT` also for a read that failed (`EIO`, a short read), so its verdict on the
+/// file says nothing about the bytes. The copy has the bytes of plain reads that all succeeded, and SQLite checks the
+/// copy. A failed or short read, a write while the copy ran and a good copy give [`Kind::Io`]. A full disk gives
+/// [`Kind::Full`].
+///
+/// The lock of `.vernicia` lets one check run at a time. A second open waits for it, and then makes its own copy.
+///
+/// The copy is in `.vernicia`: it needs the space that a new database needs too, and the content of the database gets
+/// no new place on another drive.
+// ponytail: a read of the copy itself can fail one time and be good in the second read. The pages are in memory after
+// the write, so this needs a full memory too. An own SQLite VFS that keeps the read errors would close it.
+fn check_copy(dir_fd: &OwnedFd, dir: &Path) -> Result<FileKey, Error> {
+    let shown = dir.join(CHECK);
+    let lock = dir_lock(dir_fd, MIGRATION_LOCK_WAIT);
+    if matches!(lock, Err(Errno::WOULDBLOCK)) {
+        return Err(busy(dir));
+    }
+    let to = private_dir(dir_fd, CHECK, &shown)?;
+    // Also the copy of a process that a kill ended.
+    clear_check(&to);
+    let r = copy_database(dir_fd, dir, &to, CHECK_MAX).and_then(|(key, hashes)| {
+        let verdict = open_refusable(&to, COPY, &shown)
+            .and_then(|(conn, ..)| check(&conn, MIGRATIONS).and_then(|_| integrity_check(&conn)));
+        match verdict {
+            Ok(()) => Err(Error::new(
+                Kind::Io,
+                "a read of the database failed, and the database is not damaged",
+            )),
+            Err(e) if e.kind == Kind::Corrupt => {
+                for (s, hash) in ["", "-wal"].into_iter().zip(hashes) {
+                    let name = format!("{COPY}{s}");
+                    if let Some(want) = hash
+                        && read_all(&to, &name, &shown, |_| Ok(()))?.1 != want
+                    {
+                        let text = format!("{}: another content than before", name);
+                        return Err(Error::new(Kind::Io, text));
+                    }
+                }
+                Ok(key)
+            }
+            Err(e) => Err(e),
+        }
+    });
+    clear_check(&to);
+    let _ = rustix::fs::unlinkat(dir_fd, CHECK, AtFlags::REMOVEDIR);
+    r
+}
+
+/// Deletes the copy of [`check_copy`] in its folder `to`. Only a caller with the lock of `.vernicia` calls it.
+fn clear_check(to: &OwnedFd) {
+    for s in SUFFIXES {
+        let _ = rustix::fs::unlinkat(to, format!("{COPY}{s}"), AtFlags::empty());
+    }
+}
+
+/// Deletes the folder [`CHECK`] that a killed process left. A good database makes no copy, so [`check_copy`] does not
+/// delete it. With no such folder, this is one failed open. A check that runs holds the lock, and its folder stays. It
+/// also stays on a file system with no flock.
+fn remove_old_check(dir_fd: &OwnedFd, dir: &Path) {
+    if let Ok(Some(to)) = existing_dir(dir_fd, CHECK, &dir.join(CHECK))
+        && let Ok(_lock) = dir_lock(dir_fd, Duration::ZERO)
+    {
+        clear_check(&to);
+        let _ = rustix::fs::unlinkat(dir_fd, CHECK, AtFlags::REMOVEDIR);
+    }
+}
+
+/// The key of a database file, and the sha256 of it and of its `-wal`.
+type Copied = (FileKey, [Option<Vec<u8>>; 2]);
+
+/// Copies the database file and the `-wal` of `.vernicia` to [`COPY`] in the folder `to`. Fails when they have more than
+/// `max` bytes, and when one of them changed while the copy ran.
+fn copy_database(dir_fd: &OwnedFd, dir: &Path, to: &OwnedFd, max: u64) -> Result<Copied, Error> {
+    use std::io::Write;
+    let names = ["", "-wal"].map(|s| format!("{FILE}{s}"));
+    let key = |name: &str| match rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(file_key(&st))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(io(&dir.join(name), e)),
+    };
+    let keys = [key(&names[0])?, key(&names[1])?];
+    let changed = || {
+        let text = format!(
+            "{}: another program changes it now",
+            dir.join(FILE).display()
+        );
+        Error::new(Kind::Io, text)
+    };
+    let main = keys[0].ok_or_else(changed)?;
+    let size: i64 = keys.iter().flatten().map(|k| k.2).sum();
+    if u64::try_from(size).is_ok_and(|s| s > max) {
+        let text = format!("{}: {size} bytes are too many for a check", dir.display());
+        return Err(Error::new(Kind::Io, text));
+    }
+    let mut hashes = [None, None];
+    for ((name, suffix), (want, hash)) in names
+        .iter()
+        .zip(["", "-wal"])
+        .zip(keys.iter().zip(&mut hashes))
+    {
+        let Some(want) = want else { continue };
+        let shown = dir.join(CHECK).join(format!("{COPY}{suffix}"));
+        let copy = private_file(to, &format!("{COPY}{suffix}"), &shown, true)?;
+        let mut copy = std::fs::File::from(copy);
+        let write = |b: &[u8]| {
+            copy.write_all(b)
+                .map_err(|e| io(&shown, Errno::from_io_error(&e).unwrap_or(Errno::IO)))
+        };
+        let (got, sha) = read_all(dir_fd, name, dir, write)?;
+        if got != *want {
+            return Err(changed());
+        }
+        *hash = Some(sha);
+    }
+    if [key(&names[0])?, key(&names[1])?] != keys {
+        return Err(changed());
+    }
+    Ok((main, hashes))
+}
+
+/// Reads the regular file `name` of `dir` to its end with plain reads, and gives each part to `each`. Gives the key and
+/// the sha256 of the file. Fewer or more bytes than the size of the file are an error. `std::io::copy` is not usable: the
+/// kernel then copies the file with no read (`copy_file_range`).
+fn read_all(
+    dir: &OwnedFd,
+    name: &str,
+    shown: &Path,
+    mut each: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(FileKey, Vec<u8>), Error> {
+    use std::io::Read;
+    let shown = shown.join(name);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| io(&shown, e))?;
+    let st = rustix::fs::fstat(&fd).map_err(|e| io(&shown, e))?;
+    let key = file_key(&st);
+    let fail = |why: String| Error::new(Kind::Io, format!("{}: {why}", shown.display()));
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(fail("not a file".into()));
+    }
+    let mut file = std::fs::File::from(fd);
+    let (mut sha, mut done, mut buf) = (Sha256::new(), 0i64, vec![0; 1 << 20]);
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(fail(e.to_string())),
+        };
+        done += n as i64;
+        if done > key.2 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        each(&buf[..n])?;
+    }
+    if done != key.2 {
+        return Err(fail(format!("read {done} bytes of {}", key.2)));
+    }
+    Ok((key, sha.finalize().to_vec()))
 }
 
 /// The highest name in the old trash that a rebuild accepts as an item id. A higher name stops the rebuild: there would
@@ -925,29 +1184,47 @@ fn library_lock(lib_fd: &OwnedFd, how: How, library: &Path) -> Result<Option<Own
 /// ids above this cap.
 const TRASH_ID_MAX: i64 = 1 << 52;
 
-/// LIB-048: makes `.vernicia` (`dir_fd`, with the path `dir`) ready for a new database. With `lost`, it moves each old
-/// file that the new database would read, replace or delete into the folder [`REBUILD`]. Without it, the rebuild goes on
-/// with the database that exists. Gives the highest item id that has a folder in the trash.
+/// LIB-048: makes `.vernicia` (`dir_fd`, with the path `dir`) ready for a new database. For a lost or `damaged`
+/// database, it moves each old file that the new database would read, replace or delete into the folder [`REBUILD`].
+/// Else the rebuild goes on with the database that exists, or the library is new. Gives the highest item id that has a folder in the trash.
 ///
-/// Set aside: the side files of SQLite, an empty database file, the temp files (the recovery of the import deletes
-/// them), the backups (a migration replaces one) and a damaged library id with its temp files (`Db::library_id`
-/// replaces them). The trash, a valid library id and each unknown name stay. No file goes, and no name is replaced. The
-/// moves are on the disk before this function ends: SQLite must never find an old `-wal` next to the new database.
-fn prepare_rebuild(dir_fd: &OwnedFd, dir: &Path, lost: bool) -> Result<i64, Error> {
+/// Set aside: a damaged or empty database file and the side files of SQLite ([`move_database`]), the temp files (the
+/// recovery of the import deletes them), the backups (a migration replaces one) and a damaged library id with its temp
+/// files (`Db::library_id` replaces them). The trash, a valid library id and each unknown name stay. No file goes, and
+/// no name is replaced. The moves are on the disk before this function ends: SQLite must never find an old `-wal` next
+/// to the new database.
+fn prepare_rebuild(
+    dir_fd: &OwnedFd,
+    dir: &Path,
+    found: Found,
+    damaged: Option<FileKey>,
+) -> Result<i64, Error> {
     let floor = highest_trash_id(dir_fd, dir)?;
     let shown = dir.join(REBUILD);
-    let aside = private_dir(dir_fd, REBUILD, &shown)?;
+    let to = private_dir(dir_fd, REBUILD, &shown)?;
     failpoint!("rebuild-after-mark");
     // The adopt that follows makes the list again.
-    let _ = rustix::fs::unlinkat(&aside, UNREAD, AtFlags::empty());
-    if !lost {
+    let _ = rustix::fs::unlinkat(&to, UNREAD, AtFlags::empty());
+    let sync = || -> Result<(), Error> {
+        for (fd, path) in [(&to, shown.as_path()), (dir_fd, dir)] {
+            rustix::fs::fsync(fd).map_err(|e| io(path, e))?;
+        }
+        Ok(())
+    };
+    // The mark is on the disk before a file moves, and before a new database. With no file to move, an error is no
+    // reason to refuse the library: some file systems have no fsync for a folder.
+    let synced = sync();
+    if found != Found::Lost && damaged.is_none() {
         return Ok(floor);
     }
-    let mut names: Vec<String> = ["", "-wal", "-shm", "-journal"]
-        .iter()
-        .map(|s| format!("{FILE}{s}"))
-        .collect();
-    names.extend([crate::import::TMP.to_owned(), BACKUP_DIR.to_owned()]);
+    synced?;
+    move_database(dir_fd, dir, &to, damaged, &sync).inspect_err(|_| {
+        // The mark goes only when this call made it, and only when it is empty.
+        if found == Found::Library {
+            let _ = rustix::fs::unlinkat(dir_fd, REBUILD, AtFlags::REMOVEDIR);
+        }
+    })?;
+    let mut names = vec![crate::import::TMP.to_owned(), BACKUP_DIR.to_owned()];
     if read_id(dir_fd).is_none() {
         names.push(ID_FILE.to_owned());
     }
@@ -957,17 +1234,91 @@ fn prepare_rebuild(dir_fd: &OwnedFd, dir: &Path, lost: bool) -> Result<i64, Erro
             0 => name.clone(),
             n => format!("{name}-{n}"),
         });
-        match rename_free(dir_fd, &name, &aside, free) {
+        match rename_free(dir_fd, &name, &to, free) {
             Ok(_) => failpoint!("rebuild-after-move"),
             Err(Errno::NOENT) => {}
             Err(e) => return Err(io(&dir.join(&name), e)),
         }
     }
     failpoint!("rebuild-after-moves");
-    for (fd, path) in [(&aside, shown.as_path()), (dir_fd, dir)] {
-        rustix::fs::fsync(fd).map_err(|e| io(path, e))?;
-    }
+    sync()?;
     Ok(floor)
+}
+
+/// Moves the database file and its side files from `.vernicia` (`dir_fd`, with the path `dir`) into the folder `to`.
+/// They keep names that belong together, so that SQLite can still read an old database with its own `-wal`:
+/// `vernicia.db` and `vernicia.db-wal`, else `vernicia.db-1` and `vernicia.db-1-wal`. No name is replaced.
+///
+/// The database file goes first and is on the disk there (`sync`) before a side file moves. After a stop, the database
+/// is thus lost and never one with no `-wal`, which can look good and be old. The next call then gives the side files
+/// the number of the database file that went before them.
+///
+/// The file that moved must be the file with the key `checked`: another program can put a good copy at the name after
+/// the check. Such a file goes back, and nothing else moves.
+fn move_database(
+    dir_fd: &OwnedFd,
+    dir: &Path,
+    to: &OwnedFd,
+    checked: Option<FileKey>,
+    sync: &dyn Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let there =
+        |fd: &OwnedFd, name: &str| match rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(io(&dir.join(name), e)),
+        };
+    let target = |n: u32, suffix: &str| match n {
+        0 => format!("{FILE}{suffix}"),
+        n => format!("{FILE}-{n}{suffix}"),
+    };
+    let mut here = Vec::new();
+    for s in SUFFIXES {
+        if there(dir_fd, &format!("{FILE}{s}"))? {
+            here.push(s);
+        }
+    }
+    let mut n = 0;
+    // The first number with no file at all. Without a database file here, the number before it when it has space.
+    while SUFFIXES
+        .iter()
+        .map(|s| there(to, &target(n, s)))
+        .collect::<Result<Vec<_>, _>>()?
+        .contains(&true)
+    {
+        n += 1;
+    }
+    if n > 0 && !here.contains(&"") {
+        let taken = here.iter().map(|s| there(to, &target(n - 1, s)));
+        if !taken.collect::<Result<Vec<_>, _>>()?.contains(&true) {
+            n -= 1;
+        }
+    }
+    for s in here {
+        let name = format!("{FILE}{s}");
+        let new = rename_free(dir_fd, &name, to, std::iter::once(target(n, s)))
+            .map_err(|e| io(&dir.join(&name), e))?;
+        if s.is_empty() {
+            let moved = rustix::fs::statat(to, new.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| file_key(&st));
+            if checked.is_some_and(|c| moved != Ok(c)) {
+                rename_free(to, &new, dir_fd, std::iter::once(name.clone()))
+                    .map_err(|e| io(&dir.join(REBUILD).join(&new), e))?;
+                return Err(Error::new(
+                    Kind::Io,
+                    format!(
+                        "{}: another program changed it now",
+                        dir.join(&name).display()
+                    ),
+                ));
+            }
+            failpoint!("rebuild-after-database");
+            sync()?;
+        } else {
+            failpoint!("rebuild-after-move");
+        }
+    }
+    Ok(())
 }
 
 /// Renames `name` in `from` to the first free name of `names` in `to`, and gives that name. It never replaces an entry.
@@ -1124,6 +1475,21 @@ fn integrity_check(conn: &Connection) -> Result<(), Error> {
             ),
         ))
     }
+}
+
+/// LIB-048: `e`, or another error when `e` is [`Kind::Corrupt`] and the bytes of the database of `library` do not
+/// confirm it ([`check_copy`]). It copies the database: call it on a worker thread.
+pub fn confirm_damage(library: &Path, e: Error) -> Error {
+    if e.kind != Kind::Corrupt {
+        return e;
+    }
+    let dir = library.join(DIR);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::open(&dir, flags, Mode::empty())
+        .map_err(|e| io(&dir, e))
+        .and_then(|fd| check_copy(&fd, &dir))
+        .err()
+        .unwrap_or(e)
 }
 
 /// The mark text of the database file `name` in `dir` (`""` with [`AtFlags::EMPTY_PATH`]: the file `dir`): device,
@@ -1310,27 +1676,36 @@ fn expected_schema(migrations: &[&str], version: usize) -> Result<Schema, Error>
 pub const SEQ_MAX: i64 = 1 << 53;
 
 /// Checks that `conn` is an empty database or a vernicia database with exactly the schema of its version.
-/// Returns the version. Writes nothing.
+/// Returns the version. Writes nothing. One read transaction: between two reads, a migration of another connection
+/// would give a wrong error. The application id and the version come first: they need no schema, so a damaged database
+/// of another program or of a newer version is never [`Kind::Corrupt`].
 fn check(conn: &Connection, migrations: &[&str]) -> Result<i64, Error> {
+    let _read = conn.unchecked_transaction().map_err(sql)?;
     let foreign =
         |why: String| Error::new(Kind::Foreign, format!("not a vernicia database: {why}"));
     let version = user_version(conn)?;
     let app: i64 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .map_err(sql)?;
-    let objects: i64 = conn
-        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
-        .map_err(sql)?;
     if version < 0 {
         return Err(foreign(format!("schema version {version}")));
     }
     if version == 0 {
-        return if objects == 0 && app == 0 {
+        let not_empty = || foreign("schema version 0, but the file is not empty".into());
+        if app != 0 {
+            return Err(not_empty());
+        }
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+            // Each database of vernicia with a table has its application id.
+            .map_err(|e| match sql(e) {
+                e if e.kind == Kind::Corrupt => not_empty(),
+                e => e,
+            })?;
+        return if objects == 0 {
             Ok(0)
         } else {
-            Err(foreign(
-                "schema version 0, but the file is not empty".into(),
-            ))
+            Err(not_empty())
         };
     }
     if app != APPLICATION_ID {
@@ -1502,7 +1877,7 @@ fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Resu
     let free = fs.f_bavail.saturating_mul(fs.f_frsize);
     if used.saturating_add(BACKUP_SPARE) > free {
         return Err(Error::new(
-            Kind::Io,
+            Kind::Full,
             format!(
                 "backup to {}: it needs {used} bytes and {BACKUP_SPARE} spare bytes, the file system has {free} free",
                 path.display()
@@ -1513,8 +1888,13 @@ fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Resu
     let made = (|| -> Result<(), Error> {
         let target = proc_link(Path::new("/proc"), &backup_fd, &shown)?.join(&name);
         let target = target.to_str().ok_or_else(|| io(&path, Errno::INVAL))?;
-        conn.execute("VACUUM INTO ?1", [target])
-            .map_err(|e| Error::new(Kind::Io, format!("backup to {}: {e}", path.display())))?;
+        conn.execute("VACUUM INTO ?1", [target]).map_err(|e| {
+            let kind = match e.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DiskFull) => Kind::Full,
+                _ => Kind::Io,
+            };
+            Error::new(kind, format!("backup to {}: {e}", path.display()))
+        })?;
         same_file(&fd, &backup_fd, &name, &path)?;
         Ok(())
     })();
@@ -1844,6 +2224,191 @@ mod tests {
         assert_eq!(e, Some(Kind::Io));
         assert_eq!(made, 0);
         control.expect("the control opens");
+    }
+
+    /// LIB-048: only damage is `Corrupt`. A lock, no permission, an I/O error and a full disk are not.
+    #[test]
+    fn only_damage_is_corrupt() {
+        use rusqlite::ffi;
+        let kind = |code| {
+            let e = ffi::Error::new(code);
+            super::sql(rusqlite::Error::SqliteFailure(e, None)).kind
+        };
+        for code in [
+            ffi::SQLITE_CORRUPT,
+            ffi::SQLITE_CORRUPT_INDEX,
+            ffi::SQLITE_CORRUPT_VTAB,
+            ffi::SQLITE_NOTADB,
+        ] {
+            assert_eq!(kind(code), Kind::Corrupt, "{code}");
+        }
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_LOCKED,
+            ffi::SQLITE_PERM,
+            ffi::SQLITE_AUTH,
+            ffi::SQLITE_READONLY,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_IOERR_READ,
+            ffi::SQLITE_IOERR_SHORT_READ,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_PROTOCOL,
+        ] {
+            assert_eq!(kind(code), Kind::Sqlite, "{code}");
+        }
+        for code in [ffi::SQLITE_FULL, ffi::SQLITE_IOERR_SHMSIZE] {
+            assert_eq!(kind(code), Kind::Full, "{code}");
+        }
+    }
+
+    /// A `.vernicia` in a new folder, with a good database that has rows, and its descriptor.
+    fn good_dir(name: &str) -> (std::path::PathBuf, super::OwnedFd) {
+        let lib = std::env::temp_dir().join(format!("vernicia-{name}-{}", std::process::id()));
+        let dir = lib.join(super::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = rusqlite::Connection::open(dir.join(super::FILE)).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; BEGIN; {} PRAGMA user_version = {}; COMMIT",
+            super::MIGRATIONS.concat(),
+            super::MIGRATIONS.len()
+        ))
+        .unwrap();
+        drop(c);
+        let fd = std::fs::File::open(&dir).unwrap().into();
+        (lib, fd)
+    }
+
+    /// LIB-048: SQLite gives `SQLITE_CORRUPT` for a read that failed. The database is damaged only when a copy of its bytes
+    /// is damaged. A good copy, a copy that failed (a folder at the name of the `-wal` gives an error of `read`) and a file
+    /// that is too large are I/O errors. The copy goes, also the copy of a stopped process. Controls: a damaged file
+    /// stays `Corrupt`, and another error stays as it is.
+    #[test]
+    fn a_failed_read_is_no_damage() {
+        let (lib, fd) = good_dir("failed-read");
+        let dir = lib.join(super::DIR);
+        let kind = |kind| super::confirm_damage(&lib, super::Error::new(kind, "x")).kind;
+        std::fs::create_dir(dir.join("check")).unwrap();
+        std::fs::write(dir.join("check/copy.db"), b"old").unwrap();
+        let good = kind(Kind::Corrupt);
+        std::fs::create_dir(dir.join("vernicia.db-wal")).unwrap();
+        let (wal, other) = (kind(Kind::Corrupt), kind(Kind::Foreign));
+        std::fs::remove_dir(dir.join("vernicia.db-wal")).unwrap();
+        let size = std::fs::metadata(dir.join(super::FILE)).unwrap().len();
+        let to = super::private_dir(&fd, "to", &dir).unwrap();
+        let large = super::copy_database(&fd, &dir, &to, size - 1).map(drop);
+        let fits = super::copy_database(&fd, &dir, &to, size).map(drop);
+        std::fs::write(dir.join(super::FILE), [0xff; 9000]).unwrap();
+        let bad = kind(Kind::Corrupt);
+        let left = dir.join("check").exists();
+        std::fs::remove_dir_all(&lib).unwrap();
+        assert_eq!(
+            (good, wal, other, bad, left),
+            (Kind::Io, Kind::Io, Kind::Foreign, Kind::Corrupt, false)
+        );
+        assert_eq!(large.map_err(|e| e.kind), Err(Kind::Io));
+        assert_eq!(fits.map_err(|e| e.kind), Ok(()));
+    }
+
+    /// Two opens find the same damage: the second one waits for the check of the first one, which then deletes the folder of
+    /// the copy. Both give `Corrupt`. The test is the first open: it holds the locks until the second one waits.
+    #[test]
+    fn two_checks_at_once_give_the_same_verdict() {
+        let (lib, fd) = good_dir("two-checks");
+        let dir = lib.join(super::DIR).canonicalize().unwrap();
+        std::fs::write(dir.join(super::FILE), [0xff; 9000]).unwrap();
+        let check = dir.join(super::CHECK);
+        std::fs::create_dir(&check).unwrap();
+        let to = std::fs::File::open(&check).unwrap().into();
+        let locks = [&fd, &to].map(|d| super::dir_lock(d, super::Duration::ZERO).unwrap());
+        let open = || {
+            let fds = std::fs::read_dir("/proc/self/fd").unwrap();
+            fds.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .filter(|p| [&dir, &check].contains(&p))
+                .count()
+        };
+        let before = open();
+        let second = std::thread::spawn({
+            let lib = lib.clone();
+            move || super::confirm_damage(&lib, super::Error::new(Kind::Corrupt, "x"))
+        });
+        // The second check opens its folder, and the same folder again for the lock.
+        let end = std::time::Instant::now() + super::Duration::from_secs(20);
+        while open() < before + 2 {
+            assert!(std::time::Instant::now() < end, "the second check waits");
+            std::thread::yield_now();
+        }
+        std::fs::remove_dir(&check).unwrap();
+        drop(locks);
+        let e = second.join().unwrap();
+        std::fs::remove_dir_all(&lib).unwrap();
+        assert_eq!(e.kind, Kind::Corrupt, "{e}");
+    }
+
+    /// LIB-048: another program puts a good file at the name after the check, or writes the file again. The rebuild gives
+    /// an error, the file is at its name again, and no mark stays. Control: the file of the check goes aside.
+    #[test]
+    fn a_file_that_changed_after_the_check_goes_back() {
+        let (lib, fd) = good_dir("swap");
+        let dir = lib.join(super::DIR);
+        let file = dir.join(super::FILE);
+        let key = || super::file_key(&rustix::fs::stat(&file).unwrap());
+        let rebuild = |k| super::prepare_rebuild(&fd, &dir, super::Found::Library, Some(k));
+        let old = key();
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(dir.join("new"), &bytes).unwrap();
+        std::fs::rename(dir.join("new"), &file).unwrap();
+        let swapped = rebuild(old).map_err(|e| e.kind);
+        let back = std::fs::read(&file).ok() == Some(bytes);
+        let mark = dir.join(super::REBUILD).exists();
+        let old = key();
+        std::fs::write(&file, b"another content").unwrap();
+        let written = rebuild(old).map_err(|e| e.kind);
+        let control = rebuild(key()).map_err(|e| e.kind);
+        let aside = dir.join(super::REBUILD).join(super::FILE).is_file();
+        std::fs::remove_dir_all(&lib).unwrap();
+        assert_eq!((swapped, back, mark), (Err(Kind::Io), true, false));
+        assert_eq!((written, control, aside), (Err(Kind::Io), Ok(0), true));
+    }
+
+    /// The check reads one state of the database. Another connection commits a migration after the check read the
+    /// version and before it reads the application id: the check still gives the old version. Controls: the migration ran,
+    /// and the next check gives the new version.
+    #[test]
+    fn a_migration_next_to_the_check_gives_no_error() {
+        use super::{MIGRATIONS, check};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = std::env::temp_dir().join(format!("vernicia-check-race-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let open = || rusqlite::Connection::open(dir.join("a.db")).unwrap();
+        let old = MIGRATIONS.len() as i64;
+        let writer = open();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = WAL; BEGIN; {} PRAGMA user_version = {old}; COMMIT",
+                MIGRATIONS.concat()
+            ))
+            .unwrap();
+        let new = "CREATE TABLE x (y);";
+        let migrations: Vec<&str> = MIGRATIONS.iter().copied().chain([new]).collect();
+        let sql = format!("BEGIN; {new} PRAGMA user_version = {}; COMMIT", old + 1);
+        let mut writer = Some(writer);
+        let mut c = open();
+        c.authorizer(Some(move |a: AuthContext<'_>| {
+            if let AuthAction::Pragma { pragma_name, .. } = a.action
+                && pragma_name == "application_id"
+                && let Some(w) = writer.take()
+            {
+                w.execute_batch(&sql).unwrap();
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let during = check(&c, &migrations).map_err(|e| e.to_string());
+        let after = check(&c, &migrations).map_err(|e| e.to_string());
+        drop(c);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((during, after), (Ok(old), Ok(old + 1)));
     }
 
     /// SQLite follows a symlink at the file name, so `open_pinned` refuses a connection to another file. The

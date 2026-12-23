@@ -12,14 +12,18 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use vernicia_proto::{MAX_BATCH, MAX_FRAME};
 
 /// The fd number of the channel in the helper.
 pub const HELPER_FD: RawFd = 3;
+/// A wait for a reply looks at the stop of its caller after each of these times.
+const STOP_POLL: Duration = Duration::from_millis(50);
 /// Maximum number of fds in one request frame: a `DecodeCached` batch has two for each item.
 pub const MAX_FDS: usize = 2 * MAX_BATCH;
 
@@ -35,6 +39,8 @@ pub enum ChannelError {
     ControlTruncated,
     /// No reply came before the deadline.
     Timeout,
+    /// The caller stopped the wait.
+    Stopped,
 }
 
 impl From<io::Error> for ChannelError {
@@ -167,13 +173,17 @@ impl Channel {
         Ok((buf, fds))
     }
 
-    /// Waits until a frame can be read, at most until `deadline`.
-    pub fn wait(&self, deadline: Instant) -> Result<(), ChannelError> {
+    /// Waits until a frame can be read, at most until `deadline`, or until `stop` gives true.
+    pub fn wait(&self, deadline: Instant, stop: &dyn Fn() -> bool) -> Result<(), ChannelError> {
         loop {
+            if stop() {
+                return Err(ChannelError::Stopped);
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(ChannelError::Timeout);
             }
+            let left = left.min(STOP_POLL);
             let timeout = Timespec {
                 tv_sec: left.as_secs().try_into().unwrap_or(i64::MAX),
                 tv_nsec: left.subsec_nanos().into(),
@@ -188,10 +198,14 @@ impl Channel {
         }
     }
 
-    /// Main side: receives one reply frame before `deadline`. A reply that carries any fd is an error, and the
-    /// kernel closes its fds: they never enter the fd table of the main process.
-    pub fn recv_reply(&self, deadline: Instant) -> Result<Vec<u8>, ChannelError> {
-        self.wait(deadline)?;
+    /// Main side: receives one reply frame before `deadline` and before `stop` gives true. A reply that carries any fd
+    /// is an error, and the kernel closes its fds: they never enter the fd table of the main process.
+    pub fn recv_reply(
+        &self,
+        deadline: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, ChannelError> {
+        self.wait(deadline, stop)?;
         // DONTWAIT: a wake-up with no frame gives EAGAIN, not a wait past the deadline.
         let (frame, fds) = self.recv_flags(0, RecvFlags::DONTWAIT)?;
         debug_assert!(fds.is_empty());
@@ -212,6 +226,51 @@ impl AsFd for Channel {
     }
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Starts `cmd` on a thread that lives as long as this process. The parent-death signal of a child belongs to the
+/// thread that started it. Thus the end of a pool thread does not end a helper, and each end of the process does.
+fn spawn_for_good(mut cmd: Command) -> io::Result<Child> {
+    static STARTER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+    run_for_good(&STARTER, move || cmd.spawn())
+}
+
+/// Runs `f` on the thread of `starter`, and starts this thread when there is none or when it ended. A panic of `f` is
+/// an error, and the thread goes on: its end would end each helper that it started.
+///
+/// The wait for the result has no deadline. A start that comes after a deadline would leave a child that nobody reaps,
+/// and a start that hangs would hold each later start too.
+fn run_for_good<T: Send + 'static>(
+    starter: &Mutex<Option<mpsc::Sender<Job>>>,
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let job: Job = Box::new(move || {
+        let _ = tx.send(f());
+    });
+    let mut starter = starter.lock().unwrap_or_else(PoisonError::into_inner);
+    let unsent = match &*starter {
+        Some(jobs) => jobs.send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = unsent {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("helper-start".into())
+            .spawn(move || {
+                for job in queue {
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
+            })?;
+        // The new thread owns `queue`, so the send does not fail.
+        let _ = jobs.send(job);
+        *starter = Some(jobs);
+    }
+    drop(starter);
+    rx.recv()
+        .unwrap_or_else(|_| Err(io::Error::other("the start of the helper panicked")))
+}
+
 /// A helper process with its channel. A failed send, a reply error and a missed deadline kill the process and
 /// reap it (AD-5). Drop does the same.
 #[derive(Debug)]
@@ -226,6 +285,8 @@ impl Helper {
     ///   fd above 2 that a library opened with no close-on-exec flag;
     /// - the environment has only the variables of `env`;
     /// - stdout is /dev/null, and stderr is a pipe (`take_stderr`) for the capped log reader.
+    ///
+    /// The helper gets SIGKILL when the process of the caller ends ([`spawn_for_good`], `sandbox::apply`).
     ///
     /// No code runs between the fork and the exec (`pre_exec`): then the standard library uses `posix_spawn`, which
     /// does not copy the page tables. A `fork` of a window process with much memory takes some 10 ms, and it stops the
@@ -249,7 +310,7 @@ impl Helper {
             .stdin(end)
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let child = cmd.spawn()?;
+        let child = spawn_for_good(cmd)?;
         Ok(Helper { child, channel })
     }
 
@@ -267,10 +328,15 @@ impl Helper {
         self.channel.send(frame, fds).inspect_err(|_| self.kill())
     }
 
-    /// Waits at most `timeout` for one reply frame. The caller gives the frame to `check_reply`.
-    pub fn reply(&mut self, timeout: Duration) -> Result<Vec<u8>, ChannelError> {
+    /// Waits at most `timeout` for one reply frame. The wait also ends when `stop` gives true. The caller gives the
+    /// frame to `check_reply`.
+    pub fn reply(
+        &mut self,
+        timeout: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, ChannelError> {
         self.channel
-            .recv_reply(Instant::now() + timeout)
+            .recv_reply(Instant::now() + timeout, stop)
             .inspect_err(|_| self.kill())
     }
 
@@ -290,5 +356,24 @@ impl Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start that panics gives an error, and the thread lives on for the next start. When the thread is gone, the
+    /// next start makes a new one.
+    #[test]
+    fn a_panic_of_a_start_does_not_stop_the_next_start() {
+        let (gone, _) = mpsc::channel();
+        let starter = Mutex::new(Some(gone));
+        let id = || run_for_good(&starter, || Ok(std::thread::current().id()));
+        let first = id().expect("a new thread for the one that ended");
+        assert_ne!(first, std::thread::current().id());
+        let e = run_for_good::<()>(&starter, || panic!("a panic of the test")).unwrap_err();
+        assert!(e.to_string().contains("panicked"), "{e}");
+        assert_eq!(id().unwrap(), first);
     }
 }
