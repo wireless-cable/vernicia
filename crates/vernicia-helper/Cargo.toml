@@ -32,7 +32,7 @@ image.workspace = true
 
 [features]
 # The test behaviour of IT-ARC-010 and IT-ARC-011: no sandbox for a control, and an action on `Probe`.
-it = []
+it = ["vernicia-platform/it"]
 
 [dev-dependencies]
 # `HelperLog` for the stderr test. A dev-dependency only: the helper does not use core.

@@ -149,10 +149,11 @@ sh tools/test-ui.sh
 tool that is missing. `packaging/test_stage.sh` uses `desktop-file-validate` and `appstreamcli` when the system
 has them.
 
-The milestone gate also needs these commands. They use the network:
+The milestone gate also needs these commands. The first and the last one use the network:
 
 ```sh
 cargo deny check --warn unmaintained advisories
+cargo test --release -p vernicia-core --lib keys_and_passwords_are_overwritten_in_memory
 sh tools/build-distro.sh --fresh all
 ```
 

@@ -283,6 +283,24 @@ pub(super) fn rel_path_taken(c: &Connection, rel: &[u8]) -> Result<bool, Error> 
         .map_err(sql)
 }
 
+/// True when a file row, or a sidecar row with a file, has the library path `rel`.
+pub(crate) fn has_owner(c: &Connection, rel: &Path) -> Result<bool, Error> {
+    let b = rel.as_os_str().as_bytes();
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM file WHERE rel_path = ?1) \
+         OR EXISTS (SELECT 1 FROM sidecar WHERE rel_path = ?1 AND file_id IS NOT NULL)",
+        [b],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
+/// True when a file row or a sidecar row has the library path `rel`.
+pub(crate) fn has_row(c: &Connection, rel: &Path) -> Result<bool, Error> {
+    let b = rel.as_os_str().as_bytes();
+    Ok(rel_path_taken(c, b)? || sidecar_taken(c, b)?)
+}
+
 /// IMP-050: the file row at the library path `rel`, when its item is not in the trash: `Some(true)` when it has the
 /// bytes `sha`. `None` with no such row and for a row with no item. One version decides: a crafted file can have many.
 pub(super) fn recorded_at(
@@ -425,7 +443,7 @@ const NEAR_TAG: &str = "+i.camera_id = ?1 AND i.camera_burst = ?2 LIMIT ?3";
 /// frame in capture order is the cover. A set never gets more than
 /// [`super::group::BURST_MAX`] frames, also in the trash. Gives the cover and the count of the frames out of the trash
 /// of each set that got a frame.
-pub(super) fn bursts(c: &mut Connection, mut seeds: Vec<i64>) -> Result<Vec<(i64, usize)>, Error> {
+pub(crate) fn bursts(c: &mut Connection, mut seeds: Vec<i64>) -> Result<Vec<(i64, usize)>, Error> {
     use super::group::{BURST_MAX, Shot};
     seeds.sort_unstable();
     seeds.dedup();

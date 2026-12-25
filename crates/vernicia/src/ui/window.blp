@@ -11,8 +11,8 @@ Adw.ApplicationWindow window {
   child: Box {
     orientation: vertical;
 
-    Adw.HeaderBar {
-      title-widget: Adw.ViewSwitcher {
+    Adw.HeaderBar header {
+      title-widget: Adw.ViewSwitcher switcher {
         stack: stack;
         policy: wide;
       };
@@ -73,6 +73,17 @@ Adw.ApplicationWindow window {
           }
         }
       };
+    }
+
+    // It shows only over the locked view.
+    Label locked_warning {
+      visible: false;
+      wrap: true;
+      xalign: 0;
+
+      styles [
+        "error-line",
+      ]
     }
 
     Adw.ViewStack stack {
@@ -138,6 +149,28 @@ menu main_menu {
     item {
       label: _("Move to Trash");
       action: "win.trash";
+    }
+  }
+
+  section {
+    item {
+      label: _("Preferences");
+      action: "win.preferences";
+    }
+  }
+
+  // The locked pictures (VLT-020). The build without the feature `locked-pictures` has no such actions.
+  section {
+    item {
+      label: _("Lock the Selected Pictures…");
+      action: "win.lock-pictures";
+      hidden-when: "action-missing";
+    }
+
+    item {
+      label: _("Open Locked Pictures…");
+      action: "win.open-locked-pictures";
+      hidden-when: "action-missing";
     }
   }
 }

@@ -12,10 +12,13 @@
 //! - An argument `--it-failpoint=<name>`. Use it for a helper: the helper starts with a cleared environment. The
 //!   parent adds [`arg`] to the helper command line.
 //!
+//! `<name>#<n>` stops at the time number `n` that the process comes to the failpoint. `<name>` alone is `<name>#1`.
+//!
 //! The process reads both once, at the first failpoint. Before the abort, it becomes not dumpable, so the abort
 //! writes no core dump.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The environment variable that names the active failpoints.
 pub const ENV: &str = "VERNICIA_FAILPOINTS";
@@ -39,7 +42,10 @@ pub fn arg(name: &str) -> String {
 
 #[doc(hidden)]
 pub fn hit(name: &str) {
-    if active().iter().any(|n| n == name) {
+    let hits = |(n, at, times): &(String, u32, AtomicU32)| {
+        n == name && times.fetch_add(1, Ordering::Relaxed) + 1 == *at
+    };
+    if active().iter().any(hits) {
         eprintln!("failpoint {name}: abort");
         let _ =
             rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
@@ -47,8 +53,11 @@ pub fn hit(name: &str) {
     }
 }
 
-fn active() -> &'static [String] {
-    static ACTIVE: OnceLock<Vec<String>> = OnceLock::new();
+/// The names, the time number of each, and how often the process came to it.
+type Active = Vec<(String, u32, AtomicU32)>;
+
+fn active() -> &'static Active {
+    static ACTIVE: OnceLock<Active> = OnceLock::new();
     ACTIVE.get_or_init(|| {
         let env = std::env::var(ENV).unwrap_or_default();
         let args = std::env::args_os().filter_map(|a| {
@@ -60,6 +69,14 @@ fn active() -> &'static [String] {
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .chain(args)
+            .map(|n| match n.split_once('#') {
+                Some((n, at)) => (
+                    n.to_owned(),
+                    at.parse().expect("a number"),
+                    AtomicU32::new(0),
+                ),
+                None => (n, 1, AtomicU32::new(0)),
+            })
             .collect()
     })
 }

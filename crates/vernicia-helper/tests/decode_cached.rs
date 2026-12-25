@@ -105,6 +105,17 @@ fn the_cover_gives_a_smaller_image() {
     assert_eq!(size(401, 302, 100).0, (133, 100));
     assert_eq!(size(512, 20, 100).0, (512, 20));
     assert_eq!(size(40, 30, 0).0, (1, 1));
+    // The sum of the largest square of pixels has room.
+    let (one, px) = size(EDGE, EDGE, 0);
+    assert_eq!(one, (1, 1));
+    for c in 0..3 {
+        let mean = QUADRANT_COLOURS
+            .iter()
+            .map(|q| u32::from(q[c]))
+            .sum::<u32>()
+            / 4;
+        assert!(u32::from(px[c]).abs_diff(mean) < 16, "{px:?}, {mean}");
+    }
 }
 
 /// A cached JPEG must have a thumbnail size: one pixel more than the edge is refused before the decode.

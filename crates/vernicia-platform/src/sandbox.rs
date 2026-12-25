@@ -152,6 +152,26 @@ pub fn not_dumpable() -> io::Result<()> {
     Ok(())
 }
 
+/// PR_SET_DUMPABLE. 0: as [`not_dumpable`]. 1 is the normal state, in which the portal can read `/proc/<pid>/root`.
+pub fn set_dumpable(on: bool) -> io::Result<()> {
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    if !on {
+        return not_dumpable();
+    }
+    set_dumpable_behavior(DumpableBehavior::Dumpable)?;
+    Ok(())
+}
+
+/// RLIMIT_CORE 0: the kernel writes no core file of this process and of the processes that it starts.
+pub fn no_core_file() -> io::Result<()> {
+    let zero = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    setrlimit(Resource::Core, zero)?;
+    Ok(())
+}
+
 /// PR_SET_NO_NEW_PRIVS: no exec gains privileges. Landlock and seccomp need it.
 pub fn no_new_privs() -> io::Result<()> {
     set_no_new_privs(true)?;

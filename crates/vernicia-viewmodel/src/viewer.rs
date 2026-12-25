@@ -222,6 +222,10 @@ pub struct Viewer {
     /// The number of `image`: 0 for no image, else a number that no other image of the process had.
     image_gen: u64,
     zoom: Zoom,
+    /// The reason of a full image that did not come, while the thumbnail shows.
+    message: Option<String>,
+    /// The viewer of the locked view: no line goes to the log (VLT-023).
+    pub(crate) private: bool,
 }
 
 /// The last number of [`Viewer::image_generation`] in the process. One counter for each viewer, so that the image of
@@ -289,6 +293,7 @@ impl Viewer {
         self.request += 1;
         self.stage = Some(Stage::Loading);
         self.details = None;
+        self.message = None;
         self.set_image(None);
         self.zoom = Zoom::default();
         Some(self.request)
@@ -305,6 +310,7 @@ impl Viewer {
         self.request += 1;
         self.stage = None;
         self.details = None;
+        self.message = None;
         self.set_image(None);
         self.zoom = Zoom::default();
     }
@@ -327,11 +333,15 @@ impl Viewer {
         if request != self.request || self.pos.is_none() || self.stage == Some(Stage::Full) {
             return false;
         }
+        if let (Err(why), true, true) = (&result, full, self.private) {
+            self.message = Some(why.clone());
+        }
         match (result, full) {
             (Ok(t), _) => {
                 self.set_image(Some(t));
                 self.stage = Some(if full { Stage::Full } else { Stage::Preview });
             }
+            (Err(_), _) if self.image.is_some() && self.private => {}
             (Err(why), _) if self.image.is_some() => {
                 vernicia_core::log::log(
                     vernicia_core::log::Level::Warn,
@@ -342,6 +352,11 @@ impl Viewer {
             (Err(why), _) => self.stage = Some(Stage::Failed(why)),
         }
         true
+    }
+
+    /// VLT-024: why the locked view shows only the thumbnail.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
     }
 
     /// The accessible label of the picture: the kind, the file name and what shows.
@@ -572,6 +587,37 @@ mod tests {
         v.close();
         assert!(!v.is_open());
         assert_eq!(v.step(1, 3), None);
+    }
+
+    /// VLT-024: the locked view shows the reason in place of the full image, in each order of the results. Control: the
+    /// normal viewer keeps only the thumbnail.
+    #[test]
+    fn a_full_image_that_fails_has_a_message_in_the_locked_view() {
+        let t = || Thumb::new(1, 1, vec![0; 4]);
+        for thumb_first in [true, false] {
+            let mut v = Viewer {
+                private: true,
+                ..Viewer::default()
+            };
+            let r = v.open(0, 2).unwrap();
+            if thumb_first {
+                v.image_done(r, false, Ok(t()));
+            }
+            v.image_done(r, true, Err("too large".into()));
+            if !thumb_first {
+                v.image_done(r, false, Ok(t()));
+            }
+            assert_eq!(v.message(), Some("too large"));
+            assert!(v.image().is_some());
+            v.step(1, 2);
+            assert_eq!(v.message(), None);
+        }
+        // Control: the library has no message.
+        let mut v = Viewer::default();
+        let r = v.open(0, 1).unwrap();
+        v.image_done(r, false, Ok(t()));
+        v.image_done(r, true, Err("too large".into()));
+        assert_eq!(v.message(), None);
     }
 
     /// VIEW-021 and VIEW-023: the thumbnail shows first, the full image replaces it. A thumbnail after the full

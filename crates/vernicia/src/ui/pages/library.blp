@@ -52,6 +52,15 @@ Stack page {
     };
   }
 
+  // The locked view closes (VLT-021): no picture is on the screen while its work ends.
+  StackPage {
+    name: "closing";
+
+    child: Adw.StatusPage {
+      title: _("Closing the Locked Pictures…");
+    };
+  }
+
   // A lost database (LIB-048). The glue sets the title, the description and the labels from the offer. Its actions are
   // in a group of this page only (`vm::library::LOST_GROUP`).
   StackPage {
@@ -102,24 +111,47 @@ Stack page {
     };
   }
 
+  // The locked view of a lock with no picture.
+  StackPage {
+    name: "empty-lock";
+
+    child: Adw.StatusPage {
+      title: _("No Pictures in This Lock");
+      description: _("Go back to the library, select pictures and choose Lock the Selected Pictures.");
+    };
+  }
+
   StackPage {
     name: "grid";
 
     child: Box {
       orientation: vertical;
 
-      ScrolledWindow {
+      ScrolledWindow grid_scroll {
         vexpand: true;
         hscrollbar-policy: never;
 
-        child: GridView grid_view {
-          // GTK makes about 32 rows of this many cells at once. The glue sets the columns that fit (`fit_columns`).
-          max-columns: 1;
-          enable-rubberband: true;
+        // The date ruler, the grid view and equal borders (src/area.rs).
+        child: $VerniciaGridArea grid_area {
+          grid: GridView grid_view {
+            // GTK makes about 32 rows of this many cells at once. The glue sets the columns that fit (`fit_columns`).
+            max-columns: 1;
+            enable-rubberband: true;
+            // Tab goes in and out of the grid in one step. The arrow keys go from cell to cell.
+            tab-behavior: item;
 
-          accessibility {
-            label: _("Photos and videos by date, newest first");
-          }
+            styles [
+              "library-grid",
+            ]
+
+            accessibility {
+              label: _("Photos and videos by date, newest first");
+            }
+          };
+
+          styles [
+            "view",
+          ]
         };
       }
 
@@ -149,6 +181,18 @@ Stack page {
           action-name: "win.viewer-close";
         }
 
+        // Only in the locked view: why the full picture does not show (VLT-024).
+        Label viewer_message {
+          visible: false;
+          wrap: true;
+          xalign: 0;
+          accessible-role: status;
+
+          styles [
+            "status-line",
+          ]
+        }
+
         // The zoom (VIEW-020) makes the picture larger than the view: the scrolled window pans it. At the fit, the
         // picture fills the view.
         ScrolledWindow viewer_scroll {
@@ -163,7 +207,7 @@ Stack page {
         }
       }
 
-      ScrolledWindow {
+      ScrolledWindow viewer_panel_scroll {
         width-request: 280;
         hscrollbar-policy: never;
 

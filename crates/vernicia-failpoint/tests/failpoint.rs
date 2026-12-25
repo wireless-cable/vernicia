@@ -12,18 +12,29 @@ const SIGABRT: i32 = 6;
 /// The child prints this after the failpoint.
 const PASSED: &str = "child: after the failpoint";
 
+/// The child comes to the failpoint two times.
+const TWICE: &str = "twice";
+
 type TestResult = Result<(), String>;
 type Test = (&'static str, fn() -> TestResult);
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") {
-        failpoint!("vernicia-failpoint-probe");
+        let times = if std::env::args().any(|a| a == TWICE) {
+            2
+        } else {
+            1
+        };
+        for _ in 0..times {
+            failpoint!("vernicia-failpoint-probe");
+        }
         println!("{PASSED}");
         return;
     }
     let tests: &[Test] = &[
         ("fires_by_env", fires_by_env),
         ("fires_by_arg", fires_by_arg),
+        ("fires_at_its_time", fires_at_its_time),
         ("other_name_passes", other_name_passes),
         ("name_in_binary_only_with_it", name_in_binary_only_with_it),
     ];
@@ -87,7 +98,14 @@ fn fires_by_arg() -> TestResult {
     expect_fire(&child(None, &[arg(&probe_name())]))
 }
 
-/// The control of the two tests above: the same child passes when no name or another name is active.
+/// `<name>#2` passes the first time and fires the second time.
+fn fires_at_its_time() -> TestResult {
+    let second = format!("{}#2", probe_name());
+    expect_pass(&child(Some(&second), &[]))?;
+    expect_fire(&child(Some(&second), &[TWICE.into()]))
+}
+
+/// The control of the tests above: the same child passes when no name or another name is active.
 fn other_name_passes() -> TestResult {
     expect_pass(&child(None, &[]))?;
     expect_pass(&child(Some("other"), &[arg("other")]))

@@ -20,11 +20,12 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use vernicia_core::db::Db;
-use vernicia_core::grid::FileRef;
+use vernicia_core::grid::{Entry, FileRef};
 use vernicia_core::item::Moved;
 use vernicia_core::log::{HelperLog, Level, log};
 use vernicia_core::pool::{Class, Pool, system_cpus, worker_count};
 use vernicia_core::thumbs::{self, GenError, Generator, THUMB_EDGE, Thumb, Thumbs};
+use vernicia_core::vault::moves::{self, Note};
 use vernicia_platform::helper::{Batch, HelperProc, LogFactory, ProcError};
 use vernicia_proto::{HelperError, Role, Size};
 use vernicia_viewmodel::ErrorMessage;
@@ -146,11 +147,20 @@ pub struct Library {
     open: Option<Open>,
     /// The message of the recoveries of the trash (LIB-012) and of an old import (IMP-011) at the start, for the window.
     pub recovery: Option<ErrorMessage>,
+    /// The result of the recovery of the locks and unlocks of pictures at the start (VLT-003), for the window.
+    pub moves: Option<Result<Vec<Note>, moves::Failure>>,
+}
+
+/// What a lock, an unlock for good and the clean of the backups need. Its owner drops it before `close::library` ends.
+#[derive(Clone)]
+pub(crate) struct Files {
+    pub(crate) thumbs: Arc<Thumbs>,
+    pub(crate) db: Arc<Db>,
 }
 
 /// The parts of a library whose drop waits for running jobs. The fields drop in this order.
 struct Open {
-    thumbs: Thumbs,
+    thumbs: Arc<Thumbs>,
     /// The app keeps its own reference, so the drop of `Thumbs` does not drop the pool and wait for its jobs.
     pool: Arc<Pool<Slot>>,
     db: Arc<Db>,
@@ -201,12 +211,20 @@ impl Library {
         std::fs::create_dir_all(cache)
             .map_err(|e| format!("cannot make the cache folder {}: {e}", cache.display()))?;
         let thumbs = Thumbs::open(cache, cap, Arc::clone(&pool)).map_err(|e| e.to_string())?;
+        thumbs.set_place(thumbs::Place::new(db.library(), &id));
+        // VLT-003: before the first command that can lock, and before the read of the grid order.
+        let moves = Some(moves::recover(&db, &thumbs, stop));
         let library = Self {
             lane: Arc::default(),
             viewer: Arc::default(),
             root: Arc::new(root),
             namespace,
-            open: Some(Open { thumbs, pool, db }),
+            open: Some(Open {
+                thumbs: Arc::new(thumbs),
+                pool,
+                db,
+            }),
+            moves,
             recovery,
         };
         // An error below drops `library`: the drop stops the helper threads that started.
@@ -258,6 +276,13 @@ impl Library {
         self.open.as_ref().expect("only the drop takes it")
     }
 
+    pub(crate) fn files(&self) -> Files {
+        Files {
+            thumbs: Arc::clone(&self.open().thumbs),
+            db: Arc::clone(&self.open().db),
+        }
+    }
+
     /// The database and the pool helpers for an import.
     pub fn import_target(&self) -> Target {
         Target {
@@ -283,57 +308,72 @@ impl Drop for Library {
     }
 }
 
+/// [`Source::rows`] of the database `db`. Without `logs`, an error gives no line.
+pub(crate) fn load_rows(db: &Arc<Db>, logs: bool, model: &GridModel, page: usize, ids: Vec<i64>) {
+    let db = Arc::clone(db);
+    let weak = model.downgrade();
+    glib::spawn_future_local(async move {
+        let rows = gio::spawn_blocking(move || {
+            db.reader()
+                .and_then(|r| vernicia_core::grid::rows(&r, &ids))
+        })
+        .await;
+        let rows = match rows {
+            Ok(Ok(rows)) => Some(rows),
+            Ok(Err(e)) => {
+                if logs {
+                    log(Level::Error, "grid", &format!("cell data: {e}"));
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(m) = weak.upgrade() {
+            m.page_loaded(page, rows);
+        }
+    });
+}
+
+/// [`Source::details`] as [`load_rows`].
+pub(crate) fn load_details(db: &Arc<Db>, logs: bool, model: &GridModel, request: u64, id: i64) {
+    let db = Arc::clone(db);
+    let weak = model.downgrade();
+    glib::spawn_future_local(async move {
+        let d = gio::spawn_blocking(move || {
+            db.reader()
+                .and_then(|r| vernicia_core::item::details(&r, id))
+        })
+        .await;
+        let d = match d {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => {
+                if logs {
+                    log(Level::Error, "viewer", &format!("details: {e}"));
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(m) = weak.upgrade() {
+            m.details_done(request, d);
+        }
+    });
+}
+
 impl Source for Library {
     fn rows(&self, model: &GridModel, page: usize, ids: Vec<i64>) {
-        let db = Arc::clone(&self.open().db);
-        let weak = model.downgrade();
-        glib::spawn_future_local(async move {
-            let rows = gio::spawn_blocking(move || {
-                db.reader()
-                    .and_then(|r| vernicia_core::grid::rows(&r, &ids))
-            })
-            .await;
-            let rows = match rows {
-                Ok(Ok(rows)) => Some(rows),
-                Ok(Err(e)) => {
-                    log(Level::Error, "grid", &format!("cell data: {e}"));
-                    None
-                }
-                Err(_) => None,
-            };
-            if let Some(m) = weak.upgrade() {
-                m.page_loaded(page, rows);
-            }
-        });
+        load_rows(&self.open().db, true, model, page, ids);
     }
 
     fn details(&self, model: &GridModel, request: u64, id: i64) {
-        let db = Arc::clone(&self.open().db);
-        let weak = model.downgrade();
-        glib::spawn_future_local(async move {
-            let d = gio::spawn_blocking(move || {
-                db.reader()
-                    .and_then(|r| vernicia_core::item::details(&r, id))
-            })
-            .await;
-            let d = match d {
-                Ok(Ok(d)) => d,
-                Ok(Err(e)) => {
-                    log(Level::Error, "viewer", &format!("details: {e}"));
-                    None
-                }
-                Err(_) => None,
-            };
-            if let Some(m) = weak.upgrade() {
-                m.details_done(request, d);
-            }
-        });
+        load_details(&self.open().db, true, model, request, id);
     }
 
     fn trash(&self, model: &GridModel, ids: Vec<i64>, restore: bool) {
         let db = Arc::clone(&self.open().db);
         let weak = model.downgrade();
         glib::spawn_future_local(async move {
+            let again = Arc::clone(&db);
             let r = gio::spawn_blocking(move || {
                 let moved = match restore {
                     true => vernicia_core::item::restore(&db, &ids),
@@ -348,9 +388,18 @@ impl Source for Library {
             .await;
             let (moved, entries) =
                 r.unwrap_or_else(|_| (Err("the worker thread stopped".into()), None));
-            if let Some(m) = weak.upgrade() {
-                m.trash_done(restore, moved, entries);
+            let stale = weak
+                .upgrade()
+                .is_some_and(|m| m.trash_done(restore, moved, entries));
+            if !stale {
+                return;
             }
+            let read = move || {
+                again
+                    .reader()
+                    .and_then(|r| vernicia_core::grid::entries(&r))
+            };
+            read_again(weak, move || read().ok()).await;
         });
     }
 
@@ -391,11 +440,72 @@ impl Source for Library {
     }
 }
 
+/// Reads the grid order until no other order came during the read, and gives it to `model`. An error of a read ends it: the
+/// grid keeps its order.
+async fn read_again(
+    model: glib::WeakRef<GridModel>,
+    read: impl Fn() -> Option<Vec<Entry>> + Clone + Send + 'static,
+) {
+    while let Some(before) = model.upgrade().map(|m| m.orders()) {
+        let entries = gio::spawn_blocking(read.clone()).await;
+        let (Some(m), Ok(Some(e))) = (model.upgrade(), entries) else {
+            return;
+        };
+        if m.orders() == before {
+            m.reload(e);
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io;
     use vernicia_proto::ErrKind;
+
+    /// A lock ends while the grid order is read after a late undo: the read has the locked item, so it runs again.
+    #[test]
+    fn an_order_that_is_old_is_read_again() {
+        struct None_;
+        impl Source for None_ {
+            fn rows(&self, _: &GridModel, _: usize, _: Vec<i64>) {}
+            fn thumb(&self, _: &FileRef, _: u32, _: ThumbReply) -> Box<dyn FnOnce()> {
+                Box::new(|| {})
+            }
+        }
+        let entries = |n: i64| -> Vec<Entry> {
+            let entry = |id| Entry { id, capture_ts: 0 };
+            (0..n).map(entry).collect()
+        };
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let model = GridModel::new(entries(3), std::rc::Rc::new(None_));
+            let (start, started) = std::sync::mpsc::channel();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Arc::new(Mutex::new(wait));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let r = reads.clone();
+            let read = move || {
+                // The first read is older than the lock, and it ends after it.
+                if r.fetch_add(1, Ordering::Relaxed) == 0 {
+                    start.send(()).unwrap();
+                    wait.lock().unwrap().recv().unwrap();
+                    return Some(entries(3));
+                }
+                Some(entries(2))
+            };
+            let done = ctx.spawn_local(read_again(model.downgrade(), read));
+            while started.try_recv().is_err() {
+                ctx.iteration(false);
+            }
+            model.reload(entries(2));
+            go.send(()).unwrap();
+            ctx.block_on(done).unwrap();
+            assert_eq!((model.n_items(), reads.load(Ordering::Relaxed)), (2, 2));
+        })
+        .unwrap();
+    }
 
     /// The mapping onto the generator errors: an `Err` reply, `Reply` and `Usage` are `File`; `Spawn` and
     /// `Stopped` are `Unavailable`, so a stop at the end of the program leaves no failed mark; each other error is `Crash`.

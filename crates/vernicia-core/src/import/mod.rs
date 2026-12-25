@@ -56,10 +56,13 @@ use crate::pool::{Class, Pool};
 pub use dedupe::{CAMERA_BURST_MAX, PHASH_DISTANCE};
 use dedupe::{Frame, Phashes};
 pub(crate) use fsx::{
-    TMP, db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file, split,
+    TMP, ctime_ns, db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file,
+    split,
 };
 use group::{EXPORTED, Unit, group, side_name};
+pub(crate) use group::{is_side_name, loose_sidecars, numbered_group};
 pub use journal::{Recovery, recover, shown};
+pub(crate) use journal::{bursts as group_bursts, has_owner, has_row};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -879,12 +882,23 @@ impl Run {
         ) {
             Err(rustix::io::Errno::WOULDBLOCK) => {
                 return Err(
-                    "another vernicia window or process finishes an old import of this library now. Try again".into(),
+                    "another vernicia window or process works with this library now. Try again"
+                        .into(),
                 );
             }
             // A file system with no flock: the import runs without the lock.
             lock => lock.ok(),
         };
+        // A lock of pictures that waits for its recovery. An import could add a version to its item.
+        let waits: bool = self
+            .db
+            .reader()
+            .map_err(|e| e.to_string())?
+            .query_row("SELECT EXISTS (SELECT 1 FROM vault_op)", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if waits {
+            return Err("vernicia did not end its last work on a picture. Open the library again, and then import".into());
+        }
         // Adopt in place makes no copy.
         let tmp = (self.req.mode != Mode::Adopt).then_some(tmp);
         self.phashes = self

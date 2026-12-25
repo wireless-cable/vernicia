@@ -285,6 +285,16 @@ pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
     });
 }
 
+/// The scroll position of the library. The one of the grid view is another one in a view with sections.
+fn position(grid: &gtk::GridView) -> Option<gtk::Adjustment> {
+    let scrolled = grid.ancestor(gtk::ScrolledWindow::static_type());
+    Some(
+        scrolled
+            .and_downcast::<gtk::ScrolledWindow>()?
+            .vadjustment(),
+    )
+}
+
 /// Moves the grid to the position of this frame.
 fn scroll(state: &RefCell<State>, grid: &gtk::GridView, clock: &gdk::FrameClock) {
     let now = clock.frame_time();
@@ -293,7 +303,7 @@ fn scroll(state: &RefCell<State>, grid: &gtk::GridView, clock: &gdk::FrameClock)
         let dt = (now - s.last_tick) as f64 / 1e6;
         s.last_tick = now;
         let Some((i, _)) = s.phase else { return };
-        let (Some(&(speed, _)), Some(adj)) = (s.phases.get(i), grid.vadjustment()) else {
+        let (Some(&(speed, _)), Some(adj)) = (s.phases.get(i), position(grid)) else {
             return;
         };
         let to = (adj.value() + speed * dt).min(adj.upper() - adj.page_size());
@@ -344,9 +354,7 @@ fn painted(s: &mut State, grid: &gtk::GridView, clock: &gdk::FrameClock) -> bool
             s.phase = Some((0, now));
         }
         Some((i, since)) => {
-            let at_end = grid
-                .vadjustment()
-                .is_none_or(|a| a.value() >= a.upper() - a.page_size());
+            let at_end = position(grid).is_none_or(|a| a.value() >= a.upper() - a.page_size());
             let done = match s.phases.get(i) {
                 Some(&(_, 0.0)) => at_end,
                 Some(&(_, seconds)) => (now - since) as f64 / 1e6 >= seconds,
@@ -362,7 +370,7 @@ fn painted(s: &mut State, grid: &gtk::GridView, clock: &gdk::FrameClock) -> bool
         s.flush(clock, true);
         s.memory(s.phases.len().saturating_sub(1));
         s.line(format_args!("refresh {}", clock.refresh_info(now).0));
-        if let Some(a) = grid.vadjustment() {
+        if let Some(a) = position(grid) {
             s.line(format_args!(
                 "end {:.0} {:.0}",
                 a.value(),

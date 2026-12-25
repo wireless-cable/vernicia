@@ -8,6 +8,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::ops::AddAssign;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
@@ -629,32 +630,43 @@ fn decode_cached(
 fn reduce(rgb: &image::RgbImage, k: usize, out: &mut [u8]) {
     // The compiler makes fast code only for a factor that it knows.
     match k {
-        1 => reduce_by(rgb, 1, out),
-        2 => reduce_by(rgb, 2, out),
-        3 => reduce_by(rgb, 3, out),
-        k => reduce_by(rgb, k, out),
+        1 => reduce_by::<u16>(rgb, 1, out),
+        2 => reduce_by::<u16>(rgb, 2, out),
+        3 => reduce_by::<u16>(rgb, 3, out),
+        k => reduce_by::<u32>(rgb, k, out),
     }
 }
 
+/// The columns of `k` rows add up first, in a loop over plain bytes that the compiler makes with SIMD code.
+/// `T` holds the sum of `k` bytes.
 #[inline(always)]
-fn reduce_by(rgb: &image::RgbImage, k: usize, out: &mut [u8]) {
-    let w = rgb.width() as usize;
-    let round = (k * k / 2) as u32;
-    for (y, line) in out.chunks_exact_mut(w / k * 4).enumerate() {
-        let rows = &rgb.as_raw()[y * k * w * 3..][..k * w * 3];
-        for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut sum = [round; 3];
-            for row in rows.chunks_exact(w * 3) {
-                for p in row[x * k * 3..][..k * 3].as_chunks::<3>().0 {
-                    for (s, &c) in sum.iter_mut().zip(p) {
-                        *s += u32::from(c);
-                    }
+fn reduce_by<T>(rgb: &image::RgbImage, k: usize, out: &mut [u8])
+where
+    T: Copy + From<u8> + Into<u32> + AddAssign,
+{
+    let row = rgb.width() as usize * 3;
+    let mut tall = vec![T::from(0); row];
+    let lines = out.chunks_exact_mut(row / 3 / k * 4);
+    for (line, rows) in lines.zip(rgb.as_raw().chunks_exact(k * row)) {
+        let (first, more) = rows.split_at(row);
+        for (s, &c) in tall.iter_mut().zip(first) {
+            *s = T::from(c);
+        }
+        for r in more.chunks_exact(row) {
+            for (s, &c) in tall.iter_mut().zip(r) {
+                *s += T::from(c);
+            }
+        }
+        let cells = tall.chunks_exact(k * 3);
+        for (px, cell) in line.as_chunks_mut::<4>().0.iter_mut().zip(cells) {
+            let mut sum = [(k * k / 2) as u32; 3];
+            for p in cell.as_chunks::<3>().0 {
+                for (s, &c) in sum.iter_mut().zip(p) {
+                    *s += c.into();
                 }
             }
-            for (o, s) in px.iter_mut().zip(sum) {
-                *o = (s / (k * k) as u32) as u8;
-            }
-            px[3] = 255;
+            let [r, g, b] = sum.map(|s| (s / (k * k) as u32) as u8);
+            *px = [r, g, b, 255];
         }
     }
 }
@@ -726,6 +738,54 @@ mod tests {
         assert_eq!(motion::MAX_STILL_US, vernicia_proto::MAX_STILL_US);
         assert_eq!(motion::MIN_LEN, vernicia_proto::MIN_MOTION_LEN);
         assert_eq!(motion::MAX_SCAN, MAX_EXIF_SCAN);
+    }
+
+    /// The mean of each square, calculated pixel by pixel. A half rounds up.
+    fn plain_mean(rgb: &image::RgbImage, k: usize) -> Vec<u8> {
+        let (w, h, k2) = (rgb.width() as usize, rgb.height() as usize, (k * k) as u64);
+        let mut out = Vec::new();
+        for (y, x) in (0..h / k).flat_map(|y| (0..w / k).map(move |x| (y, x))) {
+            for c in 0..3 {
+                let mut sum = k2 / 2;
+                for row in y * k..(y + 1) * k {
+                    for col in x * k..(x + 1) * k {
+                        sum += u64::from(rgb.as_raw()[(row * w + col) * 3 + c]);
+                    }
+                }
+                out.push((sum / k2) as u8);
+            }
+            out.push(255);
+        }
+        out
+    }
+
+    /// The fast reduction gives the plain mean for each small size and factor, with no overflow for the largest image.
+    #[test]
+    fn the_reduction_is_the_mean_of_each_square() {
+        let check = |rgb: &image::RgbImage, k: usize| {
+            let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+            let mut out = vec![0; (w / k) * (h / k) * 4];
+            reduce(rgb, k, &mut out);
+            assert!(out == plain_mean(rgb, k), "{w} x {h}, factor {k}");
+        };
+        let mut seed = 1u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .take(48 * 48 * 3)
+        .collect();
+        for (w, h) in (1..=48u32).flat_map(|w| (1..=48u32).map(move |h| (w, h))) {
+            let raw = noise[..(w * h * 3) as usize].to_vec();
+            let rgb = image::RgbImage::from_raw(w, h, raw).unwrap();
+            for k in 1..=w.min(h) as usize {
+                check(&rgb, k);
+            }
+        }
+        let white = image::RgbImage::from_pixel(512, 512, image::Rgb([255; 3]));
+        for k in [1, 2, 3, 4, 512] {
+            check(&white, k);
+        }
     }
 
     /// The decoder of a TIFF subtracts the bytes of the image from its limit. The rest takes a strip with all the

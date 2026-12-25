@@ -1,0 +1,597 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The dialog of the locked pictures (VLT-001, VLT-010, VLT-011, VLT-014, VLT-041). The glue shows the child of `stack`
+// that `vm::vault::Page::child` names. The actions `vault.*` are in the action group of the dialog only
+// (`vm::vault::GROUP`). Each page has the button that changes nothing first and its main button last.
+Adw.Window dialog {
+  modal: true;
+  hide-on-close: true;
+  default-width: 640;
+  // One height for all pages, so that the buttons stay under the pointer. The limits scroll.
+  default-height: 480;
+
+  ShortcutController {
+    Shortcut {
+      trigger: "Escape";
+      action: "action(vault.back)";
+    }
+  }
+
+  content: Box {
+    orientation: vertical;
+
+    Adw.HeaderBar {}
+
+    Stack stack {
+      vexpand: true;
+      vhomogeneous: false;
+      hhomogeneous: false;
+
+      StackPage {
+        name: "password";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label password_text {
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          PasswordEntry password {
+            show-peek-icon: true;
+            activates-default: true;
+
+            accessibility {
+              label: _("Password");
+            }
+          }
+
+          Label password_error {
+            visible: false;
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+            accessible-role: alert;
+
+            styles [
+              "error",
+            ]
+          }
+
+          Box {
+            vexpand: true;
+            valign: end;
+            spacing: 6;
+
+            Button {
+              label: _("Cancel");
+              action-name: "vault.cancel";
+            }
+
+            Button new_lock {
+              label: _("New Lock…");
+              action-name: "vault.new";
+              hexpand: true;
+              halign: end;
+            }
+
+            // The glue sets the label.
+            Button password_next {
+              action-name: "vault.next";
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      StackPage {
+        name: "new";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          // The glue sets the text.
+          Label new_text {
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          PasswordEntry new_password {
+            show-peek-icon: true;
+            activates-default: true;
+            placeholder-text: _("New password");
+
+            accessibility {
+              label: _("New password");
+            }
+          }
+
+          PasswordEntry new_again {
+            show-peek-icon: true;
+            activates-default: true;
+            placeholder-text: _("The same password again");
+
+            accessibility {
+              label: _("The same password again");
+            }
+          }
+
+          Label new_error {
+            visible: false;
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+            accessible-role: alert;
+
+            styles [
+              "error",
+            ]
+          }
+
+          Box {
+            vexpand: true;
+            valign: end;
+            spacing: 6;
+
+            Button {
+              label: _("Cancel");
+              action-name: "vault.cancel";
+            }
+
+            Button new_next {
+              label: _("Next");
+              action-name: "vault.next";
+              hexpand: true;
+              halign: end;
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      StackPage {
+        name: "limits";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label {
+            label: _("What a Lock Does Not Protect");
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+            accessible-role: heading;
+
+            styles [
+              "title-3",
+            ]
+          }
+
+          // The scrollbar always shows: it is the sign that more text follows.
+          ScrolledWindow {
+            vexpand: true;
+            overlay-scrolling: false;
+
+            // The glue adds a row for each heading and each fact. The keyboard scrolls to the row with the focus.
+            child: ListBox limits {
+              selection-mode: none;
+
+              styles [
+                "vault-limits",
+              ]
+            };
+          }
+
+          Box {
+            spacing: 6;
+
+            Button {
+              label: _("Back");
+              action-name: "vault.back";
+            }
+
+            Button {
+              label: _("I Understand");
+              action-name: "vault.next";
+              hexpand: true;
+              halign: end;
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      StackPage {
+        name: "recovery";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label {
+            label: _("The recovery key opens this lock when you forget the password. Keep it in a safe place outside this computer. Each person who has the key can open the pictures. vernicia keeps no copy of it.");
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          CheckButton recovery_on {
+            label: _("Save a recovery key (recommended)");
+            active: true;
+          }
+
+          Box {
+            orientation: vertical;
+            spacing: 12;
+            visible: bind recovery_on.active;
+
+            styles [
+              "vault-choice",
+            ]
+
+            Label {
+              label: _("Save this key now. vernicia shows it only this one time.");
+              wrap: true;
+              max-width-chars: 60;
+              xalign: 0;
+
+              styles [
+                "heading",
+              ]
+            }
+
+            Label recovery_key {
+              selectable: true;
+              wrap: true;
+              max-width-chars: 60;
+              wrap-mode: char;
+              xalign: 0;
+
+              styles [
+                "monospace",
+              ]
+
+            }
+
+            Box {
+              spacing: 12;
+
+              Button recovery_save {
+                label: _("Save to a File…");
+                action-name: "vault.save-key";
+                valign: center;
+              }
+
+              Image recovery_icon {
+                visible: false;
+                accessible-role: presentation;
+              }
+
+              Label recovery_saved {
+                visible: false;
+                wrap: true;
+                max-width-chars: 40;
+                hexpand: true;
+                xalign: 0;
+                accessible-role: status;
+              }
+            }
+
+            CheckButton recovery_wrote {
+              label: _("I wrote the key down");
+            }
+          }
+
+          CheckButton recovery_off {
+            label: _("Go on without a recovery key");
+            group: recovery_on;
+          }
+
+          Box {
+            spacing: 12;
+            visible: bind recovery_off.active;
+
+            styles [
+              "vault-choice",
+            ]
+
+            Image {
+              icon-name: "dialog-warning-symbolic";
+              accessible-role: presentation;
+
+              styles [
+                "warning",
+              ]
+            }
+
+            Label {
+              label: _("Without the recovery key, a forgotten password loses the pictures of this lock for good. Nobody can open them then, also not vernicia.");
+              wrap: true;
+              max-width-chars: 60;
+              hexpand: true;
+              xalign: 0;
+
+              styles [
+                "warning",
+              ]
+            }
+          }
+
+          Box {
+            vexpand: true;
+            valign: end;
+            spacing: 6;
+
+            Button {
+              label: _("Back");
+              action-name: "vault.back";
+            }
+
+            Button recovery_next {
+              label: _("Lock the Pictures");
+              action-name: "vault.next";
+              hexpand: true;
+              halign: end;
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      // The progress has no total: a total would show how many files the other locks have.
+      StackPage {
+        name: "working";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label working_text {
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          ProgressBar working_bar {
+            accessibility {
+              labelled-by: working_text;
+            }
+          }
+
+          Button working_cancel {
+            label: _("Cancel");
+            action-name: "vault.cancel";
+            vexpand: true;
+            valign: end;
+            halign: start;
+          }
+        };
+      }
+
+      StackPage {
+        name: "report";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          ScrolledWindow {
+            vexpand: true;
+
+            child: Label report_text {
+              wrap: true;
+              max-width-chars: 60;
+              wrap-mode: word_char;
+              xalign: 0;
+              valign: start;
+              accessible-role: status;
+            };
+          }
+
+          Button report_next {
+            label: _("Close");
+            halign: end;
+            action-name: "vault.cancel";
+          }
+        };
+      }
+
+      StackPage {
+        name: "confirm";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          Label confirm_text {
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          Box {
+            vexpand: true;
+            valign: end;
+            spacing: 6;
+
+            Button confirm_cancel {
+              label: _("Cancel");
+              action-name: "vault.cancel";
+            }
+
+            Button confirm_next {
+              label: _("Unlock for Good");
+              action-name: "vault.next";
+              hexpand: true;
+              halign: end;
+
+              styles [
+                "suggested-action",
+              ]
+            }
+          }
+        };
+      }
+
+      StackPage {
+        name: "both";
+
+        child: Box {
+          orientation: vertical;
+          spacing: 12;
+
+          styles [
+            "import-box",
+          ]
+
+          ScrolledWindow {
+            vexpand: true;
+
+            child: Label both_text {
+              wrap: true;
+              max-width-chars: 60;
+              wrap-mode: word_char;
+              xalign: 0;
+              valign: start;
+            };
+          }
+
+          Label {
+            label: _("The next start tries again. Until then, the files of the picture stay as they are, and no other picture can move.");
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          Button both_later {
+            label: _("Try Again at the Next Start");
+            action-name: "vault.cancel";
+            halign: start;
+          }
+
+          Label {
+            label: _("vernicia forgets this work and deletes no last copy of a picture. The picture can then be in the library and in a lock.");
+            wrap: true;
+            max-width-chars: 60;
+            xalign: 0;
+          }
+
+          Button {
+            label: _("Keep Both");
+            action-name: "vault.next";
+            halign: start;
+          }
+        };
+      }
+    }
+  };
+}
+
+// VLT-021: the top of the window while the locked view shows, in place of the page switcher.
+Box locked_top {
+  spacing: 12;
+
+  Label {
+    label: _("Locked Pictures");
+    ellipsize: end;
+
+    styles [
+      "title",
+    ]
+  }
+
+  Button {
+    action-name: "win.close-locked-pictures";
+    tooltip-text: _("Close the locked pictures and show the library (Ctrl+L)");
+
+    styles [
+      "locked-view-button",
+    ]
+
+    child: Box {
+      spacing: 6;
+
+      Image {
+        icon-name: "system-lock-screen-symbolic";
+        accessible-role: presentation;
+      }
+
+      Label {
+        label: _("Lock Again");
+      }
+    };
+
+    accessibility {
+      label: _("Lock Again");
+    }
+  }
+}
+
+// The main menu of the locked view. The other commands do not work in it.
+menu locked_menu {
+  section {
+    item {
+      label: _("Unlock for Good…");
+      action: "win.unlock-for-good";
+    }
+
+    item {
+      label: _("Change Password…");
+      action: "win.change-lock-password";
+    }
+  }
+
+  section {
+    item {
+      label: _("Lock Again");
+      action: "win.close-locked-pictures";
+    }
+  }
+}

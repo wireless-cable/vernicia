@@ -52,6 +52,12 @@ impl Drop for Work {
     }
 }
 
+/// The count of the work that the program waits for.
+#[cfg(all(test, feature = "uitest"))]
+pub(crate) fn work() -> usize {
+    WORK.get()
+}
+
 /// True from the end of a window until its library closed, at most for [`LIMIT`].
 pub(crate) fn running() -> bool {
     WORK.get() > 0 && WAIT.get().is_some()
@@ -123,6 +129,12 @@ fn hangs(work: usize, closes: usize, window: bool) -> bool {
 /// True after the main loop of the program ended: no new window opens.
 pub(crate) fn ends() -> bool {
     ENDS.get()
+}
+
+/// Ends the program: each window closes, no new one opens, and the libraries close as after a normal end.
+pub(crate) fn end(app: &adw::Application) {
+    ENDS.set(true);
+    quit(app);
 }
 
 /// The handler of `shutdown`. The end of the desktop session calls `g_application_quit`, which stops the main loop with

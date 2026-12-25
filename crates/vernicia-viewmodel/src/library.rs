@@ -339,27 +339,47 @@ pub fn open<T>(
     })
 }
 
-/// Saves `settings` on a worker thread. `path` is `settings::path()`.
-pub fn save_settings(path: Option<PathBuf>, settings: &Settings) -> Result<(), ErrorMessage> {
+/// Saves `settings` on a worker thread. `path` is `settings::path()`. `lost`: the load of the old file gave no value, so
+/// this file stays under another name, and the message for the owner names it.
+pub fn save_settings(
+    path: Option<PathBuf>,
+    settings: &Settings,
+    lost: bool,
+) -> Result<Option<ErrorMessage>, ErrorMessage> {
     let path = path.ok_or_else(|| {
         save_error(&settings::Error::new(
             settings::Kind::Io,
             "XDG_CONFIG_HOME and HOME are not set",
         ))
     })?;
-    settings::save(&path, settings).map_err(|e| save_error(&e))
+    if !lost {
+        let saved = settings::save(&path, settings).map_err(|e| save_error(&e));
+        return saved.map(|()| None);
+    }
+    let old = settings::save_beside(&path, settings).map_err(|e| match e.kind {
+        settings::Kind::Keep => keep_error(&path, &e),
+        _ => save_error(&e),
+    })?;
+    Ok(old.map(|old| ErrorMessage {
+        what: format!(
+            "vernicia could not use the old settings file and made a new one. The old file is now {}.",
+            shown_path(&old)
+        ),
+        action: "Set your other settings again, or copy them from the old file.".into(),
+    }))
 }
 
 /// The message of a save on a worker thread: the error of [`save_settings`], or [`internal_error`] when the
-/// worker thread stopped with a panic. `None` when the save succeeded.
-pub fn save_message<P>(joined: Result<Result<(), ErrorMessage>, P>) -> Option<ErrorMessage> {
+/// worker thread stopped with a panic. A save that succeeded can have a message too.
+pub fn save_message<P>(
+    joined: Result<Result<Option<ErrorMessage>, ErrorMessage>, P>,
+) -> Option<ErrorMessage> {
     match joined {
-        Ok(r) => r.err(),
+        Ok(r) => r.unwrap_or_else(Some),
         Err(_) => Some(ErrorMessage {
             what: "The save of the settings stopped with an internal error.".into(),
-            action:
-                "Choose the library folder again. When the error comes again, start vernicia again."
-                    .into(),
+            action: "Change the setting again. When the error comes again, start vernicia again."
+                .into(),
         }),
     }
 }
@@ -599,11 +619,27 @@ pub fn internal_error() -> ErrorMessage {
     }
 }
 
+/// The message when the settings file at `path` gave no value and cannot get a second name. The settings do not save
+/// before the user does something about this file.
+fn keep_error(path: &Path, e: &settings::Error) -> ErrorMessage {
+    let path = shown_path(path);
+    ErrorMessage {
+        what: format!(
+            "vernicia cannot use the settings file {path}, and it did not save the settings: {}.",
+            crate::clean(&e.text)
+        ),
+        action: format!(
+            "Move the file {path} to another folder. Then change the setting again. Or close vernicia, repair the file \
+             and start vernicia again."
+        ),
+    }
+}
+
 /// The message when the settings file does not get the new library folder.
 pub fn save_error(e: &vernicia_core::settings::Error) -> ErrorMessage {
     ErrorMessage {
-        what: format!("vernicia could not save the library folder in the settings: {e}."),
-        action: "Check that your user can write the settings folder. At the next start, choose the folder again."
+        what: format!("vernicia could not save the settings: {e}."),
+        action: "Check that your user can write the settings folder. Then change the setting or choose the library folder again."
             .into(),
     }
 }
@@ -788,14 +824,23 @@ mod tests {
     /// save gives none.
     #[test]
     fn save_errors_reach_the_owner() {
-        let e = save_settings(None, &Settings::default()).unwrap_err();
+        let e = save_settings(None, &Settings::default(), false).unwrap_err();
         assert!(
             e.what.contains("not set") && e.action.ends_with('.'),
             "{e:?}"
         );
+        // A folder gets no second name, as a file on a file system with no hard links.
+        let dir = std::env::temp_dir();
+        let e = save_settings(Some(dir.clone()), &Settings::default(), true).unwrap_err();
+        let dir = dir.display().to_string();
+        assert!(
+            e.action.contains(&format!("Move the file {dir} to")) && e.what.contains(&dir),
+            "{e:?}"
+        );
         assert!(save_message::<()>(Err(())).is_some());
-        assert_eq!(save_message::<()>(Ok(Err(e.clone()))), Some(e));
-        assert_eq!(save_message::<()>(Ok(Ok(()))), None);
+        assert_eq!(save_message::<()>(Ok(Err(e.clone()))), Some(e.clone()));
+        assert_eq!(save_message::<()>(Ok(Ok(Some(e.clone())))), Some(e));
+        assert_eq!(save_message::<()>(Ok(Ok(None))), None);
     }
 
     /// Each message with a path shows a control character, a bidirectional character and a byte that is not UTF-8 as an

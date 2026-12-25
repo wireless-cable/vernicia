@@ -38,6 +38,20 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.2" date="2026-12-25">
+      <description>
+        <p>Fixes for Delete and Undo, and a new look of the photo grid.</p>
+        <ul>
+          <li>A second Delete no longer moves another photo to the trash. In 0.1.1, this can occur far down in a large library.</li>
+          <li>Undo brings back all photos of the last Delete.</li>
+          <li>The grid scrolls smoothly with the wheel and with a finger. A date ruler at the left side is also a scrollbar.</li>
+          <li>Three views: separated by date, separated by month, and continuous. The ruler has four styles.</li>
+          <li>Short transitions when you open, close and change a photo. You can change or stop them in the settings.</li>
+          <li>The Tab key goes in and out of the grid in one step. The arrow keys go from photo to photo.</li>
+          <li>The library database gets a new version, and vernicia makes a backup first. Version 0.1.1 cannot open the library after that.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-23">
       <description>
         <p>Smoother scrolling, and a safer library database.</p>

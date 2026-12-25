@@ -5,8 +5,11 @@
 
 pub mod grid;
 pub mod import;
+pub mod layout;
 pub mod library;
+pub mod ruler;
 pub mod source;
+pub mod vault;
 pub mod viewer;
 
 use std::collections::VecDeque;
@@ -25,6 +28,8 @@ pub const SHOW_PAGE: &str = "show-page";
 pub const CANCEL: &str = "cancel";
 /// The window action that removes the error message on screen.
 pub const DISMISS_ERROR: &str = "dismiss-error";
+/// The window action that shows the settings dialog.
+pub const PREFERENCES: &str = "preferences";
 /// The application action that closes the application.
 pub const QUIT: &str = "quit";
 
@@ -37,6 +42,8 @@ pub fn shortcuts() -> Vec<(String, String)> {
         .collect();
     all.push((format!("app.{QUIT}"), "<Control>q".into()));
     all.push((format!("win.{}", grid::TRASH), "Delete".into()));
+    all.push((format!("win.{PREFERENCES}"), "<Control>comma".into()));
+    all.push(vault::shortcut());
     all
 }
 
@@ -103,6 +110,13 @@ impl Operation {
 pub struct ErrorMessage {
     pub what: String,
     pub action: String,
+}
+
+impl ErrorMessage {
+    /// True when this message is what [`MainWindow::push_error`] made of `e`.
+    pub fn is(&self, e: &Self) -> bool {
+        self.what == clean(&e.what) && self.action == clean(&e.action)
+    }
 }
 
 /// The lowest Landlock ABI of the helpers, as `vernicia_proto::MIN_LANDLOCK_ABI`. A test of the `vernicia` crate
@@ -226,6 +240,18 @@ impl MainWindow {
         });
     }
 
+    /// Shows `e` before the older messages, and only one time.
+    pub fn push_first(&mut self, e: &ErrorMessage) {
+        self.errors.retain(|s| !s.is(e));
+        self.push_error(e.clone());
+        self.errors.rotate_right(1);
+    }
+
+    /// `e` shows or waits: the user did not dismiss it.
+    pub fn has_error(&self, e: &ErrorMessage) -> bool {
+        self.errors.iter().any(|s| s.is(e))
+    }
+
     pub fn error(&self) -> Option<&ErrorMessage> {
         self.errors.front()
     }
@@ -316,6 +342,24 @@ mod tests {
         assert!(w.operation().is_none());
         // The worker keeps its flag after finish.
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    /// VLT-031: an older message does not hide the one about the backups, and the older one comes back.
+    #[test]
+    fn a_first_message_shows_before_the_older_ones() {
+        let e = |what: &str| ErrorMessage {
+            what: what.into(),
+            action: String::new(),
+        };
+        let mut w = MainWindow::default();
+        w.push_error(e("old"));
+        w.push_error(e("older"));
+        for _ in 0..2 {
+            w.push_first(&e("backup"));
+        }
+        assert!(w.error().unwrap().is(&e("backup")) && w.has_error(&e("old")));
+        w.dismiss_error();
+        assert!(w.error().unwrap().is(&e("old")) && !w.has_error(&e("backup")));
     }
 
     #[test]

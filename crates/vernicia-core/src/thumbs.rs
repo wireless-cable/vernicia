@@ -11,7 +11,7 @@
 //! job for each key, also when more requests for the key come before the job ends.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ use rusqlite::{
 };
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
+use vernicia_failpoint::failpoint;
 use vernicia_proto::{PHASH_VERSION, jpeg_buf_len};
 
 use crate::db::dir_lock;
@@ -49,9 +50,14 @@ const FILE: &str = "thumbs.db";
 const SIDE: [&str; 3] = ["thumbs.db-wal", "thumbs.db-shm", "thumbs.db-journal"];
 /// `PRAGMA application_id` of a thumbnail cache: "VTHM".
 const APP_ID: i32 = 0x5654_484D;
-const USER_VERSION: i32 = 3;
+/// The version of a new cache. From version 4, each write has `secure_delete`: no part of a deleted thumbnail stays in
+/// `thumbs.db` after the close of the cache. Before the close, the `-wal` can still have the old pages.
+const USER_VERSION: i32 = 4;
+/// The version with the same schema and without `secure_delete` before. The open accepts it: a cache is large.
+const OLD_VERSION: i32 = 3;
 /// `failed.permanent` is 1 after an `Err` reply or a JPEG that fails the length check, and 0 after a crash or a hang.
-/// `meta` has one row (`id` 1): the sum of the JPEG lengths, so that the open needs no scan of `thumb`.
+/// `meta` has the sum of the JPEG lengths in the row with the `id` 1, so that the open needs no scan of `thumb`. The
+/// other rows are the sign of [`Place`].
 const SCHEMA: &str = "
 CREATE TABLE thumb(
     id INTEGER PRIMARY KEY,
@@ -126,6 +132,78 @@ pub fn namespace(path: &Path, id: &[u8; 16]) -> [u8; 32] {
     h.update(id);
     h.update(path.as_os_str().as_bytes());
     h.finalize().into()
+}
+
+/// The place of a library: the values of [`namespace`]. The key of a thumbnail has them, so the thumbnails of the time
+/// before a move of the library folder, or of an older library id, have other keys, and nobody can find them by a
+/// sha256. Thus the first thumbnail that a connection stores also writes a sign into `meta`: the id with the path, and
+/// the path with the id. A value that changes, and a new sign in a cache that has thumbnails, become [`MANY`]. A
+/// sign with the right values means that the cache has no thumbnail of this library under another key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// The rows of `meta`: the id of the row and its value.
+    rows: [(i64, i64); 2],
+}
+
+/// The sign of a library whose thumbnails can have more than one [`Place`].
+const MANY: i64 = -1;
+/// The row of `meta` for a thumbnail that came before the place was known. Its value is [`MANY`].
+const NO_PLACE: i64 = 2;
+
+impl Place {
+    pub fn new(path: &Path, id: &[u8; 16]) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt;
+        // 62 bits, above the fixed rows.
+        let number = |kind: &[u8], b: &[u8]| {
+            let h = Sha256::new().chain_update(kind).chain_update(b).finalize();
+            let n = u64::from_be_bytes(*h.first_chunk().expect("32 bytes"));
+            (n >> 2) as i64 + NO_PLACE + 1
+        };
+        let id = number(b"vernicia-library\0", id);
+        let path = number(b"vernicia-path\0", path.as_os_str().as_bytes());
+        Self {
+            rows: [(id, path), (path, id)],
+        }
+    }
+
+    /// True when the cache can have thumbnails of this library with other keys.
+    fn is_mixed(&self, c: &Connection) -> rusqlite::Result<bool> {
+        let empty = !has_thumbs(c)?;
+        let sign = |row: i64| {
+            c.query_row("SELECT total FROM meta WHERE id = ?1", [row], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()
+        };
+        if empty {
+            return Ok(false);
+        }
+        for (row, value) in self.rows {
+            if sign(row)? != Some(value) {
+                return Ok(true);
+            }
+        }
+        Ok(sign(NO_PLACE)?.is_some())
+    }
+}
+
+fn has_thumbs(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row("SELECT EXISTS (SELECT 1 FROM thumb)", [], |r| r.get(0))
+}
+
+/// Writes the sign before the first thumbnail of a connection, in the same transaction.
+fn write_sign(tx: &Connection, place: Option<Place>) -> rusqlite::Result<()> {
+    let rows = place.map_or(vec![(NO_PLACE, MANY)], |p| p.rows.to_vec());
+    let new = !has_thumbs(tx)?;
+    for (row, value) in rows {
+        tx.execute(
+            "INSERT INTO meta(id, total) VALUES (?1, ?2) \
+             ON CONFLICT (id) DO UPDATE SET total = ?4 WHERE total IS NOT ?3",
+            params![row, if new { value } else { MANY }, value, MANY],
+        )?;
+    }
+    Ok(())
 }
 
 /// The cache key of the file with `sha256` in the library of `namespace` ([`namespace`]).
@@ -244,6 +322,9 @@ enum Msg {
     },
     Cancel(u64),
     Forget([u8; 32]),
+    SetPlace(Place),
+    Renew(Place, mpsc::SyncSender<Result<(), Error>>),
+    Purge(Vec<[u8; 32]>, mpsc::SyncSender<Result<(), Error>>),
     Done {
         sha256: [u8; 32],
         result: Result<Thumb, Error>,
@@ -298,6 +379,7 @@ impl Thumbs {
             pool,
             tx: tx.clone(),
             flights: HashMap::new(),
+            purged: HashSet::new(),
         };
         let thread = std::thread::Builder::new()
             .name("thumbs".into())
@@ -350,6 +432,41 @@ impl Thumbs {
     pub fn forget_failed(&self, sha256: [u8; 32]) {
         let _ = self.tx.send(Msg::Forget(sha256));
     }
+
+    /// The place of the open library. Call it before the first request.
+    pub fn set_place(&self, place: Place) {
+        let _ = self.tx.send(Msg::SetPlace(place));
+    }
+
+    /// Before each lock of pictures: deletes a cache that was written without `secure_delete`, because its free pages
+    /// can have parts of old thumbnails, and a cache that can have thumbnails of the library with other keys
+    /// ([`Place`]). Then it makes an empty one. Another cache stays. An error means that the old cache can still be
+    /// there. With no cache file, there is nothing to delete, also when the cache is off. Blocks until the cache thread
+    /// did it.
+    pub fn renew_old(&self, place: Place) -> Result<(), Error> {
+        self.ask(|tx| Msg::Renew(place, tx))
+    }
+
+    /// VLT-002: deletes the thumbnails and the failed marks of `keys`, and makes the `-wal` empty with
+    /// `synchronous=FULL`: the cache normally runs with `OFF`. With no cache file, there is nothing to delete. After an
+    /// error, a thumbnail can still be there. Blocks until the cache thread did it.
+    pub fn purge(&self, keys: Vec<[u8; 32]>) -> Result<(), Error> {
+        self.ask(|tx| Msg::Purge(keys, tx))
+    }
+
+    fn ask(
+        &self,
+        msg: impl FnOnce(mpsc::SyncSender<Result<(), Error>>) -> Msg,
+    ) -> Result<(), Error> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = self.tx.send(msg(tx));
+        rx.recv().unwrap_or_else(|_| {
+            Err(Error::new(
+                Kind::Closed,
+                "the thumbnail cache thread is gone",
+            ))
+        })
+    }
 }
 
 impl Drop for Thumbs {
@@ -388,6 +505,8 @@ struct Worker<H> {
     pool: Arc<Pool<H>>,
     tx: mpsc::Sender<Msg>,
     flights: HashMap<[u8; 32], Flight<H>>,
+    /// The keys that a purge deleted while their job ran. The result of this job does not go into the cache.
+    purged: HashSet<[u8; 32]>,
 }
 
 /// Queues the pool job of one key. It sends `Msg::Done` when it ends.
@@ -451,6 +570,16 @@ impl<H: Generator + Send + 'static> Worker<H> {
                     if let Err(e) = self.store.forget(&sha256) {
                         log(Level::Warn, "thumbs", &format!("forget a failed mark: {e}"));
                     }
+                }
+                Msg::SetPlace(place) => self.store.set_place(place),
+                Msg::Renew(place, reply) => {
+                    self.store.set_place(place);
+                    let _ = reply.send(self.store.renew_old(place));
+                }
+                Msg::Purge(keys, reply) => {
+                    let running = keys.iter().filter(|k| self.flights.contains_key(*k));
+                    self.purged.extend(running);
+                    let _ = reply.send(self.store.purge(&keys));
                 }
                 Msg::Done { sha256, result } => self.done(sha256, result),
                 Msg::Stop => break,
@@ -521,6 +650,7 @@ impl<H: Generator + Send + 'static> Worker<H> {
         if flight.waiters.is_empty() {
             if flight.job.cancel() {
                 self.flights.remove(&key);
+                self.purged.remove(&key);
             }
         } else {
             // A raise ends with its request: the job goes back to the highest class of the other waiters.
@@ -529,7 +659,9 @@ impl<H: Generator + Send + 'static> Worker<H> {
     }
 
     fn done(&mut self, sha256: [u8; 32], result: Result<Thumb, Error>) {
+        let purged = self.purged.remove(&sha256);
         match &result {
+            _ if purged => {}
             Ok(thumb) => {
                 if let Err(e) = self.store.put(&sha256, thumb) {
                     log(Level::Warn, "thumbs", &format!("cache write: {e}"));
@@ -714,6 +846,9 @@ struct Store {
     /// After a failed open, the next open waits for its retry time. Until then, each read is a miss and each write
     /// stores nothing.
     reopen: Backoff,
+    place: Option<Place>,
+    /// This connection wrote the sign of `place`.
+    signed: bool,
 }
 
 impl Store {
@@ -742,6 +877,8 @@ impl Store {
             interrupts: 0,
             upkeep: Backoff::new(RETRY_FIRST),
             reopen: Backoff::new(RETRY_FIRST),
+            place: None,
+            signed: false,
         };
         if let Err(e) = store.connect() {
             log(
@@ -841,6 +978,7 @@ impl Store {
         self.trim = true;
         self.counted = false;
         self.interrupts = 0;
+        self.signed = false;
         self.upkeep.ok();
         Ok(())
     }
@@ -934,10 +1072,14 @@ impl Store {
             return Ok(());
         }
         let used = self.tick()?;
+        let (place, signed) = (self.place, self.signed);
         let (old, id) = self.with_rebuild(|c, version| {
             // A deferred transaction reads first. When another instance writes before the INSERT, SQLite refuses the
             // INSERT at once, with no busy wait.
             let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+            if !signed {
+                write_sign(&tx, place)?;
+            }
             let old: Option<(i64, i64)> = tx
                 .query_row(
                     "SELECT id, ifnull(octet_length(jpeg), 0) FROM thumb WHERE sha256 = ?1 AND gen = ?2",
@@ -953,6 +1095,7 @@ impl Store {
             tx.commit()?;
             Ok((old, id))
         })?;
+        self.signed = true;
         self.adjust(
             old.map(|(id, len)| (id, len.max(0) as u64)),
             Some((id, thumb.jpeg.len() as u64)),
@@ -1226,8 +1369,99 @@ impl Store {
             if ours {
                 remove_files(&s.dir, &s.root)?;
             }
+            failpoint!("thumbs-after-delete");
             s.connect_locked()
         })
+    }
+
+    fn set_place(&mut self, place: Place) {
+        self.signed &= self.place == Some(place);
+        self.place = Some(place);
+    }
+
+    /// True when no cache file is there.
+    fn no_file(&self) -> bool {
+        std::iter::once(FILE).chain(SIDE).all(|name| {
+            rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).err()
+                == Some(Errno::NOENT)
+        })
+    }
+
+    /// [`Thumbs::purge`].
+    fn purge(&mut self, keys: &[[u8; 32]]) -> Result<(), Error> {
+        // No wait for the retry time of the open.
+        if self.conn.is_none() {
+            let _ = self.connect();
+        }
+        if self.conn.is_none() && self.no_file() {
+            return Ok(());
+        }
+        for key in keys {
+            let gone = self.with_rebuild(|c, _| {
+                let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+                let mut s = tx.prepare(
+                    "DELETE FROM thumb WHERE sha256 = ?1 RETURNING id, ifnull(octet_length(jpeg), 0)",
+                )?;
+                let gone = s
+                    .query_map([&key[..]], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(s);
+                tx.execute("DELETE FROM failed WHERE sha256 = ?1", [&key[..]])?;
+                tx.commit()?;
+                Ok(gone)
+            })?;
+            for (id, len) in gone {
+                self.adjust(Some((id, len.max(0) as u64)), None);
+            }
+        }
+        self.save_total().map_err(sql)?;
+        let empty = self.with_rebuild(|c, _| {
+            c.pragma_update(None, "synchronous", "FULL")?;
+            let busy = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+            c.pragma_update(None, "synchronous", "OFF")?;
+            busy
+        })? == 0;
+        if !empty {
+            return Err(Error::new(
+                Kind::Io,
+                "another vernicia window or process reads the thumbnail cache now",
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Thumbs::renew_old`]. The version comes from the file: another instance can have made the cache again.
+    fn renew_old(&mut self, place: Place) -> Result<(), Error> {
+        for again in [true, false] {
+            // No wait for the retry time of the open.
+            if self.conn.is_none() {
+                let _ = self.connect();
+            }
+            if self.conn.is_none() {
+                break;
+            }
+            let state = self.call(|c, _| {
+                let version = c.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?;
+                Ok((version, place.is_mixed(c)?))
+            });
+            if again && matches!(state, Ok((OLD_VERSION, _) | (_, true))) {
+                self.rebuild()?;
+            } else {
+                return match state.map_err(sql)? {
+                    (USER_VERSION, false) => Ok(()),
+                    _ => Err(Error::new(
+                        Kind::Io,
+                        "the old thumbnail cache is still there",
+                    )),
+                };
+            }
+        }
+        if self.no_file() {
+            return Ok(());
+        }
+        Err(Error::new(Kind::Io, "the thumbnail cache is not open"))
     }
 }
 
@@ -1502,6 +1736,8 @@ fn open_db(dir: &OwnedFd, root: &Path) -> Result<(Connection, (u64, u64)), Load>
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
         conn.pragma_update(None, "trusted_schema", false)?;
         conn.pragma_update(None, "cell_size_check", true)?;
+        // A deleted thumbnail must not stay in the free pages (VLT-002).
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.progress_handler(
             1000,
             Some(|| DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() > t))),
@@ -1524,7 +1760,7 @@ fn schema_rows(conn: &Connection) -> rusqlite::Result<SchemaRows> {
 }
 
 /// An empty file gets the schema. Else the application id, the version and each row of `sqlite_schema` must be
-/// equal to a cache of this version.
+/// equal to a cache of this version. A cache of [`OLD_VERSION`] keeps its version.
 fn check_schema(conn: &Connection) -> Result<(), Load> {
     let app: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1538,7 +1774,7 @@ fn check_schema(conn: &Connection) -> Result<(), Load> {
     }
     let want = Connection::open_in_memory()
         .and_then(|m| m.execute_batch(SCHEMA).and_then(|()| schema_rows(&m)))?;
-    if app != APP_ID || version != USER_VERSION || rows != want {
+    if app != APP_ID || ![OLD_VERSION, USER_VERSION].contains(&version) || rows != want {
         return Err(Load::Rebuild(format!(
             "not a thumbnail cache of version {USER_VERSION} (application id {app:#x}, version {version})"
         )));

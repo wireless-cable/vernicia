@@ -18,6 +18,12 @@ use std::ops::Deref;
 mod validate;
 pub use validate::{Checked, Error, check_reply, id_ok, is_format_char, text_ok};
 
+/// VLT-023: a place for the bytes of a locked picture. The locked view decrypts only into such a place. A type with this
+/// mark has no name on a disk, and it gives its bytes only to a helper that works for nothing else than the locked view.
+/// `outbuf::InputBuf` of `vernicia-platform` is the only one in the program. A `Vec` or a `File` cannot have the mark
+/// outside this crate.
+pub trait PrivateSink: std::io::Write {}
+
 /// Protocol version. The helper sends it in `Hello`. The main process sends no work on a mismatch.
 pub const PROTO_VERSION: u16 = 5;
 /// Maximum size of one encoded frame in bytes.

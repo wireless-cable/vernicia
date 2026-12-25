@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +21,8 @@ const O_NONBLOCK: i32 = OFlags::NONBLOCK.bits() as i32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Io,
+    /// [`save_beside`] cannot give the old file a second name.
+    Keep,
     Encode,
 }
 
@@ -42,6 +44,50 @@ pub enum ModelConsent {
     Accepted,
 }
 
+/// The look of the date ruler (VIEW-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulerStyle {
+    Ruler,
+    Calendar,
+    Timeline,
+    MonthBands,
+}
+
+/// The rows of the grid (VIEW-008): all full, or a new row for each month or for each date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridView {
+    Continuous,
+    ByMonth,
+    ByDate,
+}
+
+/// The transition to the next or the previous picture (VIEW-025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transition {
+    Slide,
+    Fade,
+}
+
+/// The names of the values in the settings file, in the order of the settings dialog.
+pub const RULER_STYLES: [(&str, RulerStyle); 4] = [
+    ("ruler", RulerStyle::Ruler),
+    ("calendar", RulerStyle::Calendar),
+    ("timeline", RulerStyle::Timeline),
+    ("month_bands", RulerStyle::MonthBands),
+];
+pub const GRID_VIEWS: [(&str, GridView); 3] = [
+    ("continuous", GridView::Continuous),
+    ("by_month", GridView::ByMonth),
+    ("by_date", GridView::ByDate),
+];
+pub const TRANSITIONS: [(&str, Transition); 2] =
+    [("slide", Transition::Slide), ("fade", Transition::Fade)];
+/// The times of a transition in milliseconds, in the order of the settings dialog. 0 is no transition.
+pub const TRANSITION_MS: [u32; 4] = [120, 180, 250, 0];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Settings {
     /// `None` until the owner chooses the library folder at the first start.
@@ -61,6 +107,11 @@ pub struct Settings {
     /// `None` uses the language of the session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    pub ruler_style: RulerStyle,
+    pub grid_view: GridView,
+    pub transition: Transition,
+    /// One of [`TRANSITION_MS`].
+    pub transition_ms: u32,
 }
 
 pub const DEFAULT_TILE_SERVER: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
@@ -87,6 +138,10 @@ impl Default for Settings {
             use_more_memory: false,
             cache_limit_mib: 50 * 1024,
             language: None,
+            ruler_style: RulerStyle::MonthBands,
+            grid_view: GridView::ByDate,
+            transition: Transition::Slide,
+            transition_ms: 180,
         }
     }
 }
@@ -152,6 +207,20 @@ pub struct Loaded {
     pub settings: Settings,
     /// At most `MESSAGES_MAX` messages, then one `Message::More`.
     pub messages: Vec<Message>,
+}
+
+impl Loaded {
+    /// A file is there, but none of its values came. A save then needs [`save_beside`].
+    pub fn lost(&self) -> bool {
+        use Message as M;
+        let lost = |m: &M| {
+            matches!(
+                m,
+                M::NotToml | M::TooLarge | M::NotAFile | M::Unreadable { .. }
+            )
+        };
+        self.messages.iter().any(lost)
+    }
 }
 
 /// `$XDG_CONFIG_HOME/vernicia/settings.toml`, else `$HOME/.config/vernicia/settings.toml`. Empty and
@@ -235,6 +304,14 @@ pub fn parse(text: &str) -> Loaded {
                 s.language = Some(v.to_owned());
                 Ok(())
             }),
+            "ruler_style" => choice(value, &RULER_STYLES, &mut s.ruler_style),
+            "grid_view" => choice(value, &GRID_VIEWS, &mut s.grid_view),
+            "transition" => choice(value, &TRANSITIONS, &mut s.transition),
+            "transition_ms" => value.as_integer().ok_or(Reason::WrongType).and_then(|v| {
+                let known = TRANSITION_MS.into_iter().find(|&ms| i64::from(ms) == v);
+                s.transition_ms = known.ok_or(Reason::NotAllowed)?;
+                Ok(())
+            }),
             _ => {
                 messages.push(Message::UnknownKey {
                     key: escape(key.as_bytes(), KEY_MAX),
@@ -262,6 +339,14 @@ pub fn parse(text: &str) -> Loaded {
 
 fn boolean(value: &toml::Value, store: &mut bool) -> Result<(), Reason> {
     *store = value.as_bool().ok_or(Reason::WrongType)?;
+    Ok(())
+}
+
+/// Stores the value that `names` gives for the text `value`.
+fn choice<T: Copy>(value: &toml::Value, names: &[(&str, T)], store: &mut T) -> Result<(), Reason> {
+    let name = value.as_str().ok_or(Reason::WrongType)?;
+    let known = names.iter().find(|(n, _)| *n == name);
+    *store = known.ok_or(Reason::NotAllowed)?.1;
     Ok(())
 }
 
@@ -408,6 +493,46 @@ pub fn load(path: &Path) -> Loaded {
 /// Makes each temp name of this process unique, so that two saves never share a temp file.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// [`save`] after a load that lost the file ([`Loaded::lost`]): the old file first gets one more name, `<name>.old-<n>`,
+/// and never the name of another file. With no such name, nothing changes and the save fails. Returns the name, or
+/// `None` when no old file is there.
+pub fn save_beside(path: &Path, settings: &Settings) -> Result<Option<PathBuf>, Error> {
+    let mut old = None;
+    for n in 1.. {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".old-{n}"));
+        let name = PathBuf::from(name);
+        // A link also keeps a file that this user cannot read. The save puts a new file at `path`, so the old one stays
+        // as it is.
+        match fs::hard_link(path, &name) {
+            Ok(()) => old = Some(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let what = format!("cannot keep the old file as {}: {e}", name.display());
+                return Err(Error::new(Kind::Keep, what));
+            }
+        }
+        break;
+    }
+    match save(path, settings) {
+        Ok(()) => Ok(old),
+        Err(e) => {
+            // A save can fail after its rename, and then the second name is the only one of the old file.
+            if let Some(old) = old.filter(|old| same_file(path, old)) {
+                let _ = fs::remove_file(old);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// True when the two names are of one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+    matches!((id(a), id(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Writes the file atomically: a temp file in the same folder, fsync, rename, fsync of the folder.
 /// A missing folder gets mode 0700. The file gets mode 0600.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), Error> {
@@ -545,6 +670,13 @@ language = "zh_TW"
             "cache_limit_mib = 1.5",
             "language = \"../../etc\"",
             "language = \"\"",
+            "ruler_style = \"D\"",
+            "ruler_style = 4",
+            "grid_view = \"\"",
+            "transition = \"off\"",
+            "transition_ms = 181",
+            "transition_ms = -1",
+            "transition_ms = \"180\"",
         ];
         for case in cases {
             let l = parse(case);
@@ -712,6 +844,30 @@ language = "zh_TW"
             tile_url("http://h.example/{z}/{x}/{y}"),
             Err(UrlError::HttpNotLoopback)
         );
+    }
+
+    /// SET-007: each choice of the look comes back from the text of the file, and the defaults are the ones of VIEW-004,
+    /// VIEW-008 and VIEW-025.
+    #[test]
+    fn each_choice_of_the_look_reads_back() {
+        let d = Settings::default();
+        assert_eq!(d.ruler_style, RulerStyle::MonthBands);
+        assert_eq!(d.grid_view, GridView::ByDate);
+        assert_eq!((d.transition, d.transition_ms), (Transition::Slide, 180));
+        for i in 0..4 {
+            let s = Settings {
+                ruler_style: RULER_STYLES[i].1,
+                grid_view: GRID_VIEWS[i % 3].1,
+                transition: TRANSITIONS[i % 2].1,
+                transition_ms: TRANSITION_MS[i],
+                ..Settings::default()
+            };
+            let text = toml::to_string(&s).unwrap();
+            assert!(text.contains(&format!("ruler_style = \"{}\"", RULER_STYLES[i].0)));
+            assert!(text.contains(&format!("grid_view = \"{}\"", GRID_VIEWS[i % 3].0)));
+            let l = parse(&text);
+            assert_eq!((l.settings, l.messages), (s, vec![]));
+        }
     }
 
     #[test]

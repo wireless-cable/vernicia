@@ -17,11 +17,14 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -65,6 +68,10 @@ pub enum Kind {
     Busy,
     /// The file system has no space, or the user has no quota left.
     Full,
+    /// The computer has not enough free memory for the work. Nothing was written.
+    Memory,
+    /// The caller cancelled the work. The database is complete.
+    Cancelled,
 }
 
 pub type Error = crate::error::Error<Kind>;
@@ -99,7 +106,7 @@ impl From<crate::pinned::Error> for Error {
     }
 }
 
-fn io(path: &Path, e: Errno) -> Error {
+pub(crate) fn io(path: &Path, e: Errno) -> Error {
     crate::pinned::io(path, e).into()
 }
 
@@ -234,6 +241,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("db/0002_v2.sql"),
     include_str!("db/0003_v3.sql"),
     include_str!("db/0004_v4.sql"),
+    include_str!("db/0005_v5.sql"),
+    include_str!("db/0006_v6.sql"),
 ];
 
 /// The schema version of this program.
@@ -287,6 +296,61 @@ pub struct Db {
     rebuild: AtomicBool,
     /// [`Db::old_temps`].
     old_temps: Vec<PathBuf>,
+    /// The database is in memory only ([`Db::memory`]).
+    memory: Option<Memory>,
+}
+
+/// A database in the memory of this process. Each connection opens it by its random name.
+struct Memory {
+    uri: String,
+    /// It holds the database. `None` after the close.
+    anchor: Mutex<Option<Connection>>,
+    /// Ends each query.
+    stop: Arc<AtomicBool>,
+    /// Each reader has a clone.
+    readers: Arc<()>,
+}
+
+impl Memory {
+    /// The settings that keep each byte in memory and that let a stop end each query.
+    fn connect(&self, flags: OpenFlags) -> Result<Connection, Error> {
+        let flags = flags | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(&self.uri, flags).map_err(sql)?;
+        configure(&conn)?;
+        // The VFS `memdb` also keeps temp files in memory. This is a second protection.
+        conn.pragma_update(None, "temp_store", "memory")
+            .map_err(sql)?;
+        let stop = Arc::clone(&self.stop);
+        conn.progress_handler(1000, Some(move || stop.load(Ordering::Relaxed)))
+            .map_err(sql)?;
+        Ok(conn)
+    }
+
+    fn reader(&self) -> Result<Reader, Error> {
+        // The close takes the anchor first, so it sees each reader.
+        let anchor = self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
+        if anchor.is_none() || self.stop.load(Ordering::Relaxed) {
+            return Err(Error::new(
+                Kind::Cancelled,
+                "the database in memory is closed",
+            ));
+        }
+        let conn = self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.pragma_update(None, "query_only", true).map_err(sql)?;
+        Ok(Reader(conn, Some(Arc::clone(&self.readers))))
+    }
+}
+
+/// Waits until nobody else has a clone of `a`. `false` after `wait`.
+pub(crate) fn alone<T>(a: &Arc<T>, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    while Arc::strong_count(a) > 1 {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// The longest canonical library path. SQLite allows 512 bytes for a full file name and 8 more bytes for a suffix
@@ -481,6 +545,18 @@ impl Db {
             // `Rebuild` or `Finish` of a library that another process made again: it is a normal library now.
             let _ = rustix::fs::flock(l, FlockOperation::NonBlockingLockShared);
         }
+        // After a stop of an earlier process, or while a reader held the `-wal`, deleted rows can still be in the `-wal`
+        // and in the old pages of the file (VLT-002). No wait: another open library keeps its `-wal`.
+        let wal = format!("{FILE}-wal");
+        if rustix::fs::statat(&dir_fd, wal, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| s.st_size > 0)
+        {
+            conn.busy_timeout(Duration::ZERO).map_err(sql)?;
+            let emptied = empty_wal(&conn);
+            conn.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
+            if let Err(e) = emptied {
+                log(Level::Warn, "db", &format!("the -wal stays: {e}"));
+            }
+        }
         let long_paths = long_paths(&conn)?;
         let writer = Writer::start(conn, version)?;
         let mut db = Self {
@@ -495,11 +571,81 @@ impl Db {
             lock,
             rebuild: AtomicBool::new(rebuild || finish),
             old_temps: Vec::new(),
+            memory: None,
         };
         if finish {
             db.old_temps = db.end_rebuild()?;
         }
         Ok(db)
+    }
+
+    /// VLT-021, VLT-023: a database with the schema of [`latest`] that is only in the memory of this process, for the
+    /// locked view. `fill` writes its rows. After that, it is read only: a job for [`Db::writer`] never runs, and its
+    /// receiver gets an error. It has no library folder: [`Db::library_fd`] gives a descriptor of `/dev/null`, so each
+    /// open below it fails. True in `stop` ends each query with an error.
+    pub(crate) fn memory<E: From<Error>>(
+        stop: &Arc<AtomicBool>,
+        fill: impl FnOnce(&mut Connection) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        assert_not_ui();
+        let nowhere = Path::new("/dev/null");
+        let open = || {
+            rustix::fs::open(nowhere, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|e| io(nowhere, e))
+        };
+        let mut name = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut name))
+            .map_err(|e| Error::new(Kind::Io, format!("/dev/urandom: {e}")))?;
+        let name: String = name.iter().map(|b| format!("{b:02x}")).collect();
+        let memory = Memory {
+            uri: format!("file:/{name}?vfs=memdb"),
+            anchor: Mutex::new(None),
+            stop: Arc::clone(stop),
+            readers: Arc::new(()),
+        };
+        let mut conn =
+            memory.connect(OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
+        for m in MIGRATIONS {
+            conn.execute_batch(m).map_err(sql)?;
+        }
+        conn.pragma_update(None, "user_version", latest())
+            .map_err(sql)?;
+        fill(&mut conn)?;
+        conn.pragma_update(None, "query_only", true).map_err(sql)?;
+        *memory.anchor.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
+        Ok(Self {
+            writer: Writer {
+                jobs: None,
+                thread: None,
+            },
+            path: nowhere.to_owned(),
+            dir_fd: open()?,
+            id: (0, 0),
+            lib_fd: open()?,
+            library: nowhere.to_owned(),
+            state_home: nowhere.to_owned(),
+            // The trash, the import and the lock refuse the database.
+            long_paths: true,
+            lock: None,
+            rebuild: AtomicBool::new(false),
+            old_temps: Vec::new(),
+            memory: Some(memory),
+        })
+    }
+
+    /// Closes a database in memory: no new reader starts, each query ends, and SQLite frees the memory with the last
+    /// connection. `false`: a reader is still there after `wait`.
+    pub(crate) fn close_memory(&self, wait: Duration) -> bool {
+        let Some(m) = &self.memory else { return true };
+        m.stop.store(true, Ordering::Relaxed);
+        drop(
+            m.anchor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        alone(&m.readers, wait)
     }
 
     /// After the write connection closed: writes the [`stamp`] of the closed database file to the mark. Writes
@@ -513,6 +659,41 @@ impl Db {
             Some(s) => write_mark(&self.state_home, &self.library, &s),
             None => Ok(()),
         }
+    }
+
+    /// VLT-002: the work on the database before each lock of pictures. When its sign ([`TEXT_DROPPED`]) is in the
+    /// database, it only makes the `-wal` empty. A rebuilt database and an old backup have no sign. After it, the
+    /// files of the database have no part of a text that vernicia deleted or replaced before: the free pages, and the
+    /// old words in the segments of the index, go. From then on, `secure_delete` and the option `secure-delete` of the
+    /// index do this at each write.
+    ///
+    /// The FTS `rebuild` and the `VACUUM` are one transaction each, so a cancel, an error or a kill leaves a complete
+    /// database. `cancel` gives [`Kind::Cancelled`]. `false`: a reader holds the `-wal`, so the old pages are still
+    /// there. The next call and the next open try again. A normal checkpoint does not help: only a TRUNCATE
+    /// checkpoint makes the `-wal` empty.
+    pub fn drop_old_text(&self, cancel: &Arc<AtomicBool>) -> Result<bool, Error> {
+        assert_not_ui();
+        let dir = self
+            .dir_fd
+            .try_clone()
+            .map_err(|e| Error::new(Kind::Io, format!("the folder of the database: {e}")))?;
+        let cancel = Arc::clone(cancel);
+        self.writer
+            .call(move |c| {
+                let free = crate::vault::slots::free_now().unwrap_or(0);
+                drop_old_text(c, &dir, free, &cancel)
+            })
+            .recv()
+            .map_err(|_| Error::new(Kind::Writer, "the writer job of the database panicked"))?
+    }
+
+    /// Makes the `-wal` empty, so that it has no old page of a deleted row. `false`: another connection reads from it.
+    pub fn empty_wal(&self) -> Result<bool, Error> {
+        assert_not_ui();
+        self.writer
+            .call(|c| empty_wal(c))
+            .recv()
+            .map_err(|_| Error::new(Kind::Writer, "the writer job of the database panicked"))?
     }
 
     pub fn path(&self) -> &Path {
@@ -681,13 +862,8 @@ impl Db {
     pub(crate) fn end_rebuild(&self) -> Result<Vec<PathBuf>, Error> {
         let dir = self.library.join(DIR);
         // A copy of the database file alone then has each photo. A reader can keep the `-wal`: that is no error.
-        let checkpoint = self.writer.call(|c| {
-            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                r.get::<_, i64>(0)
-            })
-        });
-        match checkpoint.recv() {
-            Ok(Ok(0)) => {}
+        match self.writer.call(|c| empty_wal(c)).recv() {
+            Ok(Ok(true)) => {}
             r => log(
                 Level::Warn,
                 "db",
@@ -735,10 +911,13 @@ impl Db {
     /// file that the open checked.
     pub fn reader(&self) -> Result<Reader, Error> {
         assert_not_ui();
+        if let Some(m) = &self.memory {
+            return m.reader();
+        }
         let conn = open_checked(&self.dir_fd, &self.path, self.id)?;
         configure(&conn)?;
         conn.pragma_update(None, "query_only", true).map_err(sql)?;
-        Ok(Reader(conn))
+        Ok(Reader(conn, None))
     }
 }
 
@@ -747,6 +926,9 @@ impl Drop for Db {
     /// that the next open needs no check. When another connection committed to the database during the session,
     /// the mark stays as it is, and the next open runs the check.
     fn drop(&mut self) {
+        if self.memory.is_some() {
+            return;
+        }
         if !self.writer.close() {
             log(
                 Level::Warn,
@@ -766,7 +948,10 @@ impl Drop for Db {
 }
 
 /// A read connection. Each use checks that the thread is not the UI thread.
-pub struct Reader(Connection);
+pub struct Reader(
+    Connection,
+    #[expect(dead_code, reason = "the close counts it")] Option<Arc<()>>,
+);
 
 impl Deref for Reader {
     type Target = Connection;
@@ -1015,7 +1200,7 @@ const SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// The most bytes of a database and its `-wal` that [`check_copy`] copies. The library with 500,000 photos needs less
 /// than a tenth of it.
-const CHECK_MAX: u64 = 16 << 30;
+pub(crate) const CHECK_MAX: u64 = 16 << 30;
 
 /// LIB-048: the key of the database file of `.vernicia` (`dir_fd`, with the path `dir`) when a copy of it is damaged,
 /// else an error. SQLite gives `SQLITE_CORRUPT` also for a read that failed (`EIO`, a short read), so its verdict on the
@@ -1076,7 +1261,7 @@ fn clear_check(to: &OwnedFd) {
 /// Deletes the folder [`CHECK`] that a killed process left. A good database makes no copy, so [`check_copy`] does not
 /// delete it. With no such folder, this is one failed open. A check that runs holds the lock, and its folder stays. It
 /// also stays on a file system with no flock.
-fn remove_old_check(dir_fd: &OwnedFd, dir: &Path) {
+pub(crate) fn remove_old_check(dir_fd: &OwnedFd, dir: &Path) {
     if let Ok(Some(to)) = existing_dir(dir_fd, CHECK, &dir.join(CHECK))
         && let Ok(_lock) = dir_lock(dir_fd, Duration::ZERO)
     {
@@ -1429,7 +1614,7 @@ fn warn_if_shared(lib_fd: impl AsFd, library: &Path) {
 }
 /// The settings of each connection, before its first read. `journal_mode` and `synchronous` are set by
 /// [`Db::open`].
-fn configure(conn: &Connection) -> Result<(), Error> {
+pub(crate) fn configure(conn: &Connection) -> Result<(), Error> {
     conn.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(sql)?;
@@ -1440,7 +1625,139 @@ fn configure(conn: &Connection) -> Result<(), Error> {
     // The delete of a row by INSERT OR REPLACE fires the delete triggers: the history guard and the file cleanup.
     conn.pragma_update(None, "recursive_triggers", true)
         .map_err(sql)?;
+    // The text of a deleted row must not stay in the free pages (VLT-002).
+    conn.pragma_update(None, "secure_delete", true)
+        .map_err(sql)?;
     conn.pragma_update(None, "foreign_keys", true).map_err(sql)
+}
+
+/// Moves the pages of the `-wal` into the database file and makes the `-wal` empty. `false`: another connection reads
+/// from it or writes to it past the busy timeout.
+fn empty_wal(conn: &Connection) -> Result<bool, Error> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|busy| busy == 0)
+    .map_err(sql)
+}
+
+/// The value of the option `secure-delete` of the index after the end of [`Db::drop_old_text`]. For SQLite, each value
+/// above 0 is on. The value 1 is there while the work runs.
+const TEXT_DROPPED: i64 = 2;
+
+/// [`Db::drop_old_text`] on the write connection. `dir` is the folder of the database, and `memory` is the free memory.
+fn drop_old_text(
+    conn: &mut Connection,
+    dir: &OwnedFd,
+    memory: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<bool, Error> {
+    let sign: Option<i64> = conn
+        .query_row(
+            "SELECT v FROM item_fts_config WHERE k = 'secure-delete' AND typeof(v) = 'integer'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if sign == Some(TEXT_DROPPED) {
+        return empty_wal(conn);
+    }
+    // The new index and the new database go through the `-wal` into the file.
+    let used = used_bytes(conn)?;
+    let need = used.saturating_mul(2).saturating_add(BACKUP_SPARE);
+    let fs = rustix::fs::fstatvfs(dir).map_err(|e| io(Path::new(DIR), e))?;
+    let free = fs.f_bavail.saturating_mul(fs.f_frsize);
+    if need > free {
+        return Err(Error::new(
+            Kind::Full,
+            format!("the work on the database needs {need} bytes, the file system has {free} free"),
+        ));
+    }
+    // Measured: 1.1 times the pages in use.
+    let need = used.saturating_add(used / 4).saturating_add(BACKUP_SPARE);
+    if need > memory {
+        return Err(Error::new(
+            Kind::Memory,
+            format!(
+                "The work on the database needs {} MB of free memory, and {} MB are free. Close other programs and \
+                 try again.",
+                need >> 20,
+                memory >> 20
+            ),
+        ));
+    }
+    // The VACUUM writes a full copy of the database to a temp file. In the memory, the names of all pictures go to no
+    // other file system.
+    conn.pragma_update(None, "temp_store", "memory")
+        .map_err(sql)?;
+    let done = with_cancel(
+        conn,
+        // One transaction: no other process can write the index between the option and the rebuild, or after them
+        // without the option.
+        "BEGIN IMMEDIATE; \
+         INSERT INTO item_fts (item_fts, rank) VALUES ('secure-delete', 1); \
+         INSERT INTO item_fts (item_fts) VALUES ('rebuild'); \
+         COMMIT",
+        cancel,
+        || failpoint!("old-text-in-index"),
+    )
+    .and_then(|()| {
+        failpoint!("old-text-after-index");
+        with_cancel(conn, "VACUUM", cancel, || failpoint!("old-text-in-vacuum"))?;
+        failpoint!("old-text-after-vacuum");
+        // Last: the sign is never there without the work.
+        conn.execute(
+            "INSERT INTO item_fts (item_fts, rank) VALUES ('secure-delete', ?1)",
+            [TEXT_DROPPED],
+        )
+        .map(drop)
+        .map_err(sql)
+    });
+    failpoint!("old-text-after-sign");
+    let reset = conn
+        .pragma_update(None, "temp_store", "default")
+        .map_err(sql);
+    // Also after an error: the `-wal` can be as large as the database.
+    let empty = empty_wal(conn);
+    failpoint!("old-text-after-checkpoint");
+    done.and(reset).and(empty)
+}
+
+/// Runs one transaction. `cancel` stops it, and the database stays as before. `at_work` runs again and again during
+/// the statement.
+fn with_cancel(
+    conn: &mut Connection,
+    text: &str,
+    cancel: &Arc<AtomicBool>,
+    at_work: impl Fn() + Send + 'static,
+) -> Result<(), Error> {
+    let stop = Arc::clone(cancel);
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            at_work();
+            stop.load(Ordering::Relaxed)
+        }),
+    )
+    .map_err(sql)?;
+    let done = conn
+        .execute_batch(text)
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::OperationInterrupted) => {
+                Error::new(Kind::Cancelled, "the work on the database was cancelled")
+            }
+            Some(rusqlite::ErrorCode::DatabaseBusy) => Error::new(
+                Kind::Busy,
+                "another vernicia window or process works with the library now. Try again.",
+            ),
+            _ => sql(e),
+        });
+    let reset = conn.progress_handler(0, None::<fn() -> bool>).map_err(sql);
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK").map_err(sql)?;
+    }
+    reset.and(done)
 }
 
 /// `PRAGMA data_version` of `conn`. It changes when another connection commits to the database, never for a
@@ -1457,7 +1774,7 @@ pub fn user_version(conn: &Connection) -> Result<i64, Error> {
 
 /// Refuses a database that fails `PRAGMA integrity_check`. Unlike `quick_check`, it also compares each index with
 /// its table.
-fn integrity_check(conn: &Connection) -> Result<(), Error> {
+pub(crate) fn integrity_check(conn: &Connection) -> Result<(), Error> {
     let mut s = conn.prepare("PRAGMA integrity_check").map_err(sql)?;
     let rows: Vec<String> = s
         .query_map([], |r| r.get(0))
@@ -1679,7 +1996,7 @@ pub const SEQ_MAX: i64 = 1 << 53;
 /// Returns the version. Writes nothing. One read transaction: between two reads, a migration of another connection
 /// would give a wrong error. The application id and the version come first: they need no schema, so a damaged database
 /// of another program or of a newer version is never [`Kind::Corrupt`].
-fn check(conn: &Connection, migrations: &[&str]) -> Result<i64, Error> {
+pub(crate) fn check(conn: &Connection, migrations: &[&str]) -> Result<i64, Error> {
     let _read = conn.unchecked_transaction().map_err(sql)?;
     let foreign =
         |why: String| Error::new(Kind::Foreign, format!("not a vernicia database: {why}"));
@@ -1826,9 +2143,28 @@ fn migrate_in(
 }
 
 /// Free space that a backup leaves on its file system, on top of its own size.
-const BACKUP_SPARE: u64 = 64 << 20;
+pub(crate) const BACKUP_SPARE: u64 = 64 << 20;
 /// The page size of a database that [`backup`] accepts: the SQLite default.
-const BACKUP_PAGE_SIZE: u64 = 4096;
+pub(crate) const BACKUP_PAGE_SIZE: u64 = 4096;
+
+pub(crate) fn pragma_count(conn: &Connection, name: &str) -> Result<u64, Error> {
+    conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+        .map(|v| v.max(0) as u64)
+        .map_err(sql)
+}
+
+/// The bytes of the pages in use of the main database.
+fn used_bytes(conn: &Connection) -> Result<u64, Error> {
+    pragma_count(conn, "page_count")?
+        .checked_sub(pragma_count(conn, "freelist_count")?)
+        .ok_or_else(|| {
+            Error::new(
+                Kind::Corrupt,
+                "the database is damaged: more free pages than pages",
+            )
+        })
+        .and_then(|n| Ok(n.saturating_mul(pragma_count(conn, "page_size")?)))
+}
 
 /// Copies the main database of `conn` to `<dir>/backup/vernicia-v<version>.db` with `VACUUM INTO`, which writes the
 /// pages in use only: a database with many free pages gives a small backup. Removes an old file of that name and its
@@ -1836,14 +2172,9 @@ const BACKUP_PAGE_SIZE: u64 = 4096;
 /// less free space than the pages in use and [`BACKUP_SPARE`]. Makes a new file with mode 0600, and SQLite writes it
 /// through the `backup` folder descriptor. A failed backup leaves no file.
 fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Result<PathBuf, Error> {
-    let pages = |p: &str| -> Result<u64, Error> {
-        conn.pragma_query_value(None, p, |r| r.get::<_, i64>(0))
-            .map(|v| v.max(0) as u64)
-            .map_err(sql)
-    };
     // B7: with large pages, a page of zeros can be a hole of the file system, so a small file of another program
     // gives a large backup. vernicia uses the SQLite default of 4096 bytes.
-    let page_size = pages("page_size")?;
+    let page_size = pragma_count(conn, "page_size")?;
     if page_size != BACKUP_PAGE_SIZE {
         return Err(Error::new(
             Kind::Foreign,
@@ -1864,15 +2195,7 @@ fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Resu
         Ok(())
     };
     clear()?;
-    let used = pages("page_count")?
-        .checked_sub(pages("freelist_count")?)
-        .ok_or_else(|| {
-            Error::new(
-                Kind::Corrupt,
-                "the database is damaged: more free pages than pages",
-            )
-        })?
-        .saturating_mul(page_size);
+    let used = used_bytes(conn)?;
     let fs = rustix::fs::fstatvfs(&backup_fd).map_err(|e| io(&shown, e))?;
     let free = fs.f_bavail.saturating_mul(fs.f_frsize);
     if used.saturating_add(BACKUP_SPARE) > free {
@@ -2041,7 +2364,7 @@ const OWNER_TAGS: &str = "SELECT coalesce(group_concat(name, char(10)), '') FROM
      JOIN tag t ON t.id = it.tag_id WHERE it.item_id = ?1 AND it.source = 'owner' ORDER BY t.name)";
 
 /// Sets one owned metadata value of an item. One transaction writes the history row, the new value, the FTS row
-/// and the sidecar outbox row. Returns the history id, or `None` when the value does not change.
+/// of a text and the sidecar outbox row. Returns the history id, or `None` when the value does not change.
 pub fn apply_edit(
     conn: &mut Connection,
     item_id: i64,
@@ -2074,6 +2397,17 @@ pub fn apply_edit(
     if !exists {
         return Err(Error::new(Kind::NoItem, format!("no item {item_id}")));
     }
+    // A lock of pictures copied the values of the item: this edit would be lost.
+    let moves: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM vault_op WHERE item_id = ?1)",
+            [item_id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if moves {
+        return Err(Error::new(Kind::Busy, "This picture is in use. Try again."));
+    }
     let old: rusqlite::types::Value = tx
         .query_row(&old_sql, [item_id], |r| r.get(0))
         .map_err(sql)?;
@@ -2105,7 +2439,10 @@ pub fn apply_edit(
             })?;
         }
     }
-    refresh_fts(&tx, item_id)?;
+    // The index has no rating and no mark.
+    if matches!(edit, Edit::Title(_) | Edit::Description(_) | Edit::Tags(_)) {
+        refresh_fts(&tx, item_id)?;
+    }
     tx.execute(
         "INSERT INTO sidecar_outbox (item_id, queued_ts) VALUES (?1, ?2) \
          ON CONFLICT (item_id) DO UPDATE SET queued_ts = excluded.queued_ts",
@@ -2138,7 +2475,9 @@ fn set_owner_tags(tx: &Transaction, item_id: i64, tags: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Writes the FTS row of an item again from the tables.
+/// Writes the FTS row of an item again from the tables. Each writer of a value that the index has must call it in the
+/// same transaction: the name, title, description, tags, event, camera, people and caption. No other code fixes the
+/// row later: an edit of a rating or a mark does not write it.
 pub fn refresh_fts(tx: &Connection, item_id: i64) -> Result<(), Error> {
     tx.execute("DELETE FROM item_fts WHERE rowid = ?1", [item_id])
         .map_err(sql)?;
@@ -2200,6 +2539,30 @@ fn drop_statistics(conn: &Connection, other: &Connection) -> Result<bool, Error>
 mod tests {
     use super::{Db, Kind, SQLITE_MIN, check_sqlite, drop_statistics, open_pinned, refusal};
     use std::path::Path;
+
+    /// The `VACUUM` needs memory for a full copy. With less, the work stops before its first write. The control: with
+    /// enough memory, the same call does the work.
+    #[test]
+    fn little_memory_stops_the_work_before_a_write() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        for m in super::MIGRATIONS {
+            c.execute_batch(m).unwrap();
+        }
+        let dir = std::fs::File::open("/").unwrap().into();
+        let cancel = std::sync::Arc::default();
+        let sign = |c: &rusqlite::Connection| -> i64 {
+            c.query_row(
+                "SELECT count(*) FROM item_fts_config WHERE k = 'secure-delete'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let e = super::drop_old_text(&mut c, &dir, super::BACKUP_SPARE, &cancel).unwrap_err();
+        assert_eq!((e.kind, sign(&c)), (Kind::Memory, 0), "{}", e.text);
+        super::drop_old_text(&mut c, &dir, 2 * super::BACKUP_SPARE, &cancel).unwrap();
+        assert_eq!(sign(&c), 1);
+    }
 
     /// Without `/proc`, the open stops before it makes a folder or a file. The control: the same library opens with
     /// `/proc`.

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension};
 use vernicia_core::pool::{Class, Pool};
 use vernicia_core::thumbs::{
-    self, Error, GenError, Generator, Kind, Source, Thumb, Thumbs, max_jpeg,
+    self, Error, GenError, Generator, Kind, Place, Source, Thumb, Thumbs, max_jpeg,
 };
 
 /// A guard against a hang. No test waits for this time when the cache works.
@@ -97,6 +97,11 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// The place of a library at the path `path`, with one id for all.
+fn place(path: &str) -> Place {
+    Place::new(Path::new(path), &[7; 16])
+}
+
 struct Setup {
     fake: Arc<Fake>,
     pool: Arc<Pool<FakeHelper>>,
@@ -115,7 +120,9 @@ fn setup(name: &str, threads: usize) -> Setup {
 
 impl Setup {
     fn open(&self, root: &Path, cap: u64) -> Thumbs {
-        Thumbs::open(root, cap, self.pool.clone()).expect("open cache")
+        let t = Thumbs::open(root, cap, self.pool.clone()).expect("open cache");
+        t.set_place(place("a"));
+        t
     }
 
     /// A file with `content`, and its key. The key is not a real sha256: the cache takes it as given.
@@ -1662,5 +1669,264 @@ fn a_wal_of_an_unknown_version_makes_the_cache_again() {
         get(&t, &s, b"a").unwrap();
         get(&t, &s, b"a").unwrap();
         assert_eq!(s.calls() - before, calls, "version {version}");
+    }
+}
+
+/// VLT-010: a cache of version 3, which had no `secure_delete` before, opens and keeps its thumbnails. The first
+/// picture lock makes it again empty with version 4. A cache of version 4 stays.
+#[test]
+fn an_old_cache_opens_and_the_first_lock_renews_it() {
+    let s = setup("renew", 1);
+    let root = dir("renew-cache");
+    let file = root.join("thumbs.db");
+    let version = |set: Option<i32>| -> i32 {
+        let c = rusqlite::Connection::open(&file).unwrap();
+        if let Some(v) = set {
+            c.pragma_update(None, "user_version", v).unwrap();
+        }
+        c.pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    let old = b"the bytes of an old thumbnail";
+    get(&s.open(&root, thumbs::DEFAULT_CAP), &s, old).unwrap();
+    assert_eq!(version(None), 4);
+    // Control: another version than 3 makes the cache again.
+    version(Some(2));
+    get(&s.open(&root, thumbs::DEFAULT_CAP), &s, old).unwrap();
+    assert_eq!((s.calls(), version(None)), (2, 4));
+
+    version(Some(3));
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    get(&t, &s, old).unwrap();
+    assert_eq!((s.calls(), version(None)), (2, 3), "the old cache stays");
+    t.renew_old(place("a")).unwrap();
+    assert_eq!(version(None), 4);
+    get(&t, &s, old).unwrap();
+    assert_eq!(s.calls(), 3, "the new cache was empty");
+    t.renew_old(place("a")).unwrap();
+    get(&t, &s, old).unwrap();
+    assert_eq!(s.calls(), 3, "a new cache stays");
+
+    // A second instance has the old file open while the first one renews it.
+    drop(t);
+    version(Some(3));
+    let (a, b) = (
+        s.open(&root, thumbs::DEFAULT_CAP),
+        s.open(&root, thumbs::DEFAULT_CAP),
+    );
+    a.renew_old(place("a")).unwrap();
+    get(&a, &s, old).unwrap();
+    assert_eq!(s.calls(), 4);
+    b.renew_old(place("a")).unwrap();
+    get(&b, &s, old).unwrap();
+    assert_eq!((s.calls(), version(None)), (4, 4), "it opens the new cache");
+}
+
+/// VLT-010: a cache that is off. With no cache file, there is no old thumbnail, so the call gives no error. With an old
+/// file that cannot be changed, it gives an error, and the file stays. Control: after the folder is writable again, the
+/// call works at once.
+#[test]
+fn a_cache_that_is_off_stops_the_first_lock_only_with_a_file() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root writes into a read-only folder");
+        return;
+    }
+    let s = setup("renew-off", 1);
+    let root = dir("renew-off-cache");
+    let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    // A folder at the name of a side file: no code deletes it, and the cache stays off.
+    std::fs::create_dir(root.join("thumbs.db-journal")).unwrap();
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    t.renew_old(place("a")).unwrap_err();
+    std::fs::remove_dir(root.join("thumbs.db-journal")).unwrap();
+    t.renew_old(place("a")).unwrap();
+    drop(t);
+
+    let file = root.join("thumbs.db");
+    let version = || -> i32 {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap()
+    };
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .pragma_update(None, "user_version", 3)
+        .unwrap();
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    get(&t, &s, b"old").unwrap();
+    mode(0o500);
+    let e = t.renew_old(place("a"));
+    mode(0o700);
+    e.unwrap_err();
+    assert_eq!(version(), 3);
+    t.renew_old(place("a")).unwrap();
+    assert_eq!(version(), 4);
+    drop(t);
+
+    // No file, and no way to make one.
+    for f in std::fs::read_dir(&root).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    drop(t);
+    for f in std::fs::read_dir(&root).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    std::fs::create_dir(&file).unwrap();
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    t.renew_old(place("a")).unwrap_err();
+    std::fs::remove_dir(&file).unwrap();
+    mode(0o500);
+    let e = t.renew_old(place("a"));
+    let empty = std::fs::read_dir(&root).unwrap().count() == 0;
+    mode(0o700);
+    e.unwrap();
+    assert!(empty, "control: the cache was off");
+}
+
+/// VLT-002: a deleted thumbnail leaves no bytes in the files of the cache. Here the byte cap deletes it. Control: the
+/// thumbnail was in the files before.
+#[test]
+fn a_deleted_thumbnail_leaves_no_bytes() {
+    let s = setup("no-bytes", 1);
+    let root = dir("no-bytes-cache");
+    let of = |n: u32| -> Vec<u8> {
+        (0..60u32)
+            .map(|k| b'A' + ((k * 7 + n * 13) % 58) as u8)
+            .collect()
+    };
+    let has = |n: u32| {
+        ["", "-wal", "-shm"].iter().any(|x| {
+            std::fs::read(root.join(format!("thumbs.db{x}")))
+                .is_ok_and(|b| b.windows(60).any(|w| w == of(n)))
+        })
+    };
+    let t = s.open(&root, 120);
+    get(&t, &s, &of(1)).unwrap();
+    drop(t);
+    assert!(has(1));
+    let t = s.open(&root, 120);
+    for n in 2..5 {
+        get(&t, &s, &of(n)).unwrap();
+    }
+    drop(t);
+    assert!(!has(1));
+    assert!(has(4));
+}
+
+/// VLT-002: the keys of a thumbnail have the path and the id of its library. A cache that can have thumbnails of this
+/// library with other keys is made again before a lock, and each other cache stays.
+#[test]
+fn a_moved_library_gets_a_new_cache_before_a_lock() {
+    let s = setup("place", 1);
+    let at = |path: &str, id: u8| Place::new(Path::new(path), &[id; 16]);
+    let rows = |root: &Path| -> i64 {
+        rusqlite::Connection::open(root.join("thumbs.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM thumb", [], |r| r.get(0))
+            .unwrap()
+    };
+    // The places of the opens in their order, each with one thumbnail, the place of the lock, and if the cache stays.
+    let (p, q) = (Some(at("/p", 1)), Some(at("/q", 1)));
+    let cases = [
+        ("one", vec![p, p, p], p, true),
+        ("moved", vec![p, q], q, false),
+        ("back", vec![p, q, p], p, false),
+        (
+            "new-id",
+            vec![p, Some(at("/p", 2))],
+            Some(at("/p", 2)),
+            false,
+        ),
+        ("old-id", vec![p, Some(at("/p", 2)), p], p, false),
+        ("no-place", vec![None, p], p, false),
+        ("later-no-place", vec![p, None], p, false),
+        ("first-of-two", vec![p, Some(at("/r", 3))], p, true),
+        ("second-of-two", vec![Some(at("/r", 3)), p], p, false),
+    ];
+    for (name, opens, lock, stays) in cases {
+        let root = dir(&format!("place-{name}"));
+        let n = opens.len() as i64;
+        for (i, place) in opens.into_iter().enumerate() {
+            let t = Thumbs::open(&root, thumbs::DEFAULT_CAP, s.pool.clone()).unwrap();
+            if let Some(place) = place {
+                t.set_place(place);
+            }
+            get(&t, &s, format!("{name} {i}").as_bytes()).unwrap();
+        }
+        assert_eq!(rows(&root), n, "{name}");
+        let t = Thumbs::open(&root, thumbs::DEFAULT_CAP, s.pool.clone()).unwrap();
+        t.renew_old(lock.unwrap()).unwrap();
+        assert_eq!(rows(&root), if stays { n } else { 0 }, "{name}");
+        // The new cache has the sign, so the next lock keeps it.
+        get(&t, &s, b"later").unwrap();
+        t.renew_old(lock.unwrap()).unwrap();
+        assert_eq!(rows(&root), if stays { n + 1 } else { 1 }, "{name}");
+    }
+}
+
+/// VLT-002: a purge deletes the thumbnail and the failed mark of a key, and no file has a byte of it while the cache is
+/// open. The other keys stay. Without a cache file, it does nothing.
+#[test]
+fn a_purge_leaves_no_bytes_while_the_cache_is_open() {
+    let s = setup("purge", 1);
+    let root = dir("purge-cache");
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    let (goes, stays) = (b"a thumbnail that goes", b"a thumbnail that stays");
+    get(&t, &s, goes).unwrap();
+    get(&t, &s, stays).unwrap();
+    s.fake.script.lock().unwrap().errors = 1;
+    get(&t, &s, b"a broken file").unwrap_err();
+    let has = |b: &[u8]| {
+        std::fs::read_dir(&root).unwrap().any(|f| {
+            let raw = std::fs::read(f.unwrap().path()).unwrap();
+            raw.windows(b.len()).any(|w| w == b)
+        })
+    };
+    assert!(has(goes) && has(stays), "control");
+    t.purge(vec![s.file(goes).1, s.file(b"a broken file").1])
+        .unwrap();
+    assert!(!has(goes) && has(stays));
+    let calls = s.calls();
+    get(&t, &s, stays).unwrap();
+    assert_eq!(s.calls(), calls);
+    get(&t, &s, b"a broken file").unwrap();
+    assert_eq!(s.calls(), calls + 1, "the failed mark is gone");
+    drop(t);
+    for f in std::fs::read_dir(&root).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    std::fs::create_dir(root.join("thumbs.db-journal")).unwrap();
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    t.purge(vec![[1; 32]]).unwrap_err();
+    std::fs::remove_dir(root.join("thumbs.db-journal")).unwrap();
+    t.purge(vec![[1; 32]]).unwrap();
+}
+
+/// VLT-002: a job that runs during the purge does not put its thumbnail back. Its caller gets it. Control: the next
+/// request goes into the cache.
+#[test]
+fn a_running_job_does_not_fill_a_purged_key() {
+    let s = setup("purge-running", 1);
+    let root = dir("purge-running-cache");
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    let (go, gate) = mpsc::channel();
+    s.fake.script.lock().unwrap().gate = Some(Arc::new(Mutex::new(gate)));
+    let (source, key) = s.file(b"a locked photo");
+    let (tx, rx) = mpsc::channel();
+    let _h = t.request(key, source, Class::VisibleThumbnail, move |r| {
+        tx.send(r.map(|t| t.jpeg.clone())).unwrap();
+    });
+    while s.calls() == 0 {
+        std::thread::yield_now();
+    }
+    t.purge(vec![key]).unwrap();
+    go.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(LIMIT).unwrap().unwrap(), b"a locked photo");
+    s.fake.script.lock().unwrap().gate = None;
+    for calls in [2, 2] {
+        get(&t, &s, b"a locked photo").unwrap();
+        assert_eq!(s.calls(), calls);
     }
 }

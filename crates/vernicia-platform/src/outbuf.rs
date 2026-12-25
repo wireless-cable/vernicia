@@ -3,13 +3,15 @@
 //! the main process seals the memfd (`OutBuf::seal`), and only then makes a `SealedLen`.
 
 use rustix::fs::{
-    MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fstat, ftruncate, memfd_create,
+    FallocateFlags, MemfdFlags, Mode, OFlags, SealFlags, fallocate, fcntl_add_seals,
+    fcntl_get_seals, fstat, ftruncate, memfd_create,
 };
 use rustix::io::{Errno, pread};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use vernicia_proto::SealedLen;
 
@@ -51,6 +53,12 @@ impl OutBuf {
         ftruncate(&fd, len)?;
         fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)?;
         Ok(OutBuf { fd, len })
+    }
+
+    /// Gives the first `len` bytes their memory now. Else the kernel does it at the first write of each page, in the
+    /// time of the helper. An error changes only the speed.
+    pub fn reserve(&self, len: u64) {
+        let _ = fallocate(&self.fd, FallocateFlags::empty(), 0, len.min(self.len));
     }
 
     /// Adds all of `SEALS` and checks them. Fails closed: on an error the buffer is closed, and its content is
@@ -115,6 +123,111 @@ impl Sealed {
 impl AsFd for Sealed {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
+    }
+}
+
+/// The content of an input file in memory, before the seal. It has no name on a disk. Only this process has it, so no
+/// other process sees a part of it.
+#[derive(Debug)]
+pub struct InputBuf {
+    file: File,
+    len: u64,
+    rest: u64,
+}
+
+impl InputBuf {
+    /// For a file of exactly `len` bytes. The memory comes with each write.
+    pub fn new(len: u64) -> io::Result<InputBuf> {
+        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        let fd = match memfd_create("vernicia-in", flags | MemfdFlags::NOEXEC_SEAL) {
+            Err(Errno::INVAL) => memfd_create("vernicia-in", flags)?,
+            fd => fd?,
+        };
+        Ok(InputBuf {
+            file: fd.into(),
+            len,
+            rest: len,
+        })
+    }
+
+    /// Adds all of `SEALS`, checks them and the length, and opens the file again for reads only: `HelperProc::request`
+    /// accepts only such an input. On an error the memory is free again.
+    pub fn seal(self) -> Result<SealedInput, SealError> {
+        let io = |e: Errno| SealError::Io(e.into());
+        fcntl_add_seals(&self.file, SEALS).map_err(io)?;
+        let seals = fcntl_get_seals(&self.file).map_err(io)?;
+        if !seals.contains(SEALS) {
+            return Err(SealError::Seals(seals));
+        }
+        let size = fstat(&self.file).map_err(io)?.st_size as u64;
+        if size != self.len {
+            return Err(SealError::Size(size));
+        }
+        let link = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        rustix::fs::open(
+            link.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(SealedInput)
+        .map_err(io)
+    }
+}
+
+impl vernicia_proto::PrivateSink for InputBuf {}
+
+impl Write for InputBuf {
+    /// A write above the length is an error.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.rest {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let n = self.file.write(buf)?;
+        self.rest -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A sealed input file in memory, open for reads only: no process can change its content or its size.
+#[derive(Debug)]
+pub struct SealedInput(OwnedFd);
+
+impl SealedInput {
+    /// Only for this crate: `helper::PrivateHelper` is the only way of a locked picture to a helper.
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    /// VLT-023: what a helper gets has the bytes, is open for reads only, has no path, and nobody can change it.
+    #[test]
+    fn a_sealed_input_has_no_path_and_no_way_to_change() {
+        let mut b = InputBuf::new(4).unwrap();
+        b.write_all(b"abcd").unwrap();
+        let s = b.seal().unwrap();
+        let link = format!("/proc/self/fd/{}", s.as_fd().as_raw_fd());
+        let name = std::fs::read_link(&link).unwrap();
+        assert!(name.to_string_lossy().starts_with("/memfd:vernicia-in"));
+        let flags = rustix::fs::fcntl_getfl(s.as_fd()).unwrap();
+        assert_eq!(flags & OFlags::ACCMODE, OFlags::RDONLY);
+        let f = File::from(s.as_fd().try_clone_to_owned().unwrap());
+        let mut now = [0; 5];
+        assert_eq!(f.read_at(&mut now, 0).unwrap(), 4);
+        assert_eq!(&now, b"abcd\0");
+        assert!(f.write_at(b"x", 0).is_err());
+        // A process can open its own descriptor again. The seals stop it.
+        let again = File::options().write(true).open(&link).unwrap();
+        assert!(again.write_at(b"x", 0).is_err());
+        assert!(again.set_len(1).is_err() && again.set_len(1 << 20).is_err());
     }
 }
 

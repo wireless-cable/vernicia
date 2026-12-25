@@ -1,15 +1,17 @@
 //! The grid of the library page (VIEW-001, VIEW-002, VIEW-003, VIEW-010, VIEW-011).
 //!
-//! [`Grid`] is the logic in plain Rust: the order of the items, the date of each cell, the pages of cell data around
+//! [`Grid`] is the logic in plain Rust: the order of the items, the dates of the ruler, the pages of cell data around
 //! the view, and the thumbnails that the cells in view and the prefetch rows need. [`GridModel`] is the
 //! `gio::ListModel` of the grid view. It runs the plan of [`Grid`] through a [`Source`], which the glue implements with
 //! the database and the helpers. [`GridItem`] is one cell. The glue copies its values into the widgets of the cell
 //! template.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gio::glib;
 use gio::prelude::*;
@@ -18,6 +20,8 @@ use vernicia_core::grid::{Entry, FileRef, Row};
 use vernicia_core::item::{Details, Moved};
 use vernicia_core::thumbs;
 
+use crate::layout::{Layout, Start, starts};
+use crate::ruler::{Axis, Kind, Mark, Ruler};
 use crate::viewer::{Action, Viewer};
 use crate::{ErrorMessage, clean};
 
@@ -26,6 +30,11 @@ pub const PAGE: usize = 128;
 /// The thumbnails load this many rows of cells behind the cells in view. Ahead, in the direction of the last scroll,
 /// they load one more view, and at least this many rows (section 3.4).
 pub const PREFETCH_ROWS: usize = 3;
+/// The time of a grid helper for two batches: the one in work and the next one, with a reserve. In a scroll, the answer
+/// to a request at the front of the queue comes this much later, and the view moved on.
+const ANSWER: Duration = Duration::from_millis(80);
+/// A scroll ends when no new position comes for this time.
+const REST: Duration = Duration::from_millis(100);
 /// The limit for the memory of all decoded thumbnails of the grid, in view and out of view (section 3.4). A cell shows
 /// only pixels of this store.
 pub const THUMB_BYTES: usize = 192 << 20;
@@ -171,12 +180,21 @@ pub struct View {
     /// The width of the grid view and the smallest width of a cell.
     pub width: i32,
     pub cell: i32,
-    /// The vertical scroll position, the height of the view and the height of all rows.
+    /// The vertical scroll position, the height of the view, and the height of all rows or of the view when that is more.
     pub value: f64,
     pub page: f64,
     pub upper: f64,
     /// The scale factor of the display.
     pub scale: i32,
+    /// The time of the frame, from any fixed start.
+    pub time: Duration,
+}
+
+impl View {
+    /// The height of a row: a cell is as high as it is wide. `upper` does not give it, see there.
+    fn row(&self) -> f64 {
+        f64::from(self.cell)
+    }
 }
 
 /// A decoded thumbnail of the store.
@@ -238,6 +256,20 @@ struct Near {
     /// The positions of the cells in view. Empty before the first layout.
     view: Range<usize>,
     up: bool,
+    /// The count of cells that the view passes in the time [`ANSWER`], in full rows: 0 at rest and in a slow scroll.
+    reach: usize,
+}
+
+/// A running thumbnail request of an item.
+#[derive(Debug, Clone, Copy)]
+struct Request {
+    pos: u32,
+    /// A result with another number belongs to an older request and does not count.
+    number: u64,
+    cover: u32,
+    /// The stop went out, but the cell is still in view or comes into view. A helper that already has the image still
+    /// gives it.
+    late: bool,
 }
 
 impl Near {
@@ -246,9 +278,95 @@ impl Near {
         let (pos, v) = (pos as usize, &self.view);
         let (before, after) = (v.start.saturating_sub(pos), (pos + 1).saturating_sub(v.end));
         let behind = if self.up { after } else { before };
-        before + after + if behind > 0 { v.len() } else { 0 }
+        before
+            + after
+            + if behind > 0 {
+                v.len() + 2 * self.reach
+            } else {
+                0
+            }
+    }
+
+    /// True for a cell in view and for one that the scroll brings into view before a request of now has its answer.
+    fn shows(&self, pos: usize) -> bool {
+        let v = &self.view;
+        if self.up {
+            (v.start.saturating_sub(self.reach)..v.end).contains(&pos)
+        } else {
+            (v.start..v.end + self.reach).contains(&pos)
+        }
     }
 }
+
+/// A place where a new grid order has other items: the positions `old` of the old order became `new` of the new one.
+#[derive(Debug, Clone, PartialEq)]
+struct Change {
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+/// The changes from `old` to `new`, in one pass over the two orders. Both have the order of
+/// [`vernicia_core::grid::entries`]. For other lists, the changes are right but not the smallest.
+fn changes(old: &[Entry], new: &[Entry]) -> Vec<Change> {
+    let key = |e: &Entry| (Reverse(e.capture_ts), e.id);
+    let (mut i, mut j) = (0, 0);
+    let mut out: Vec<Change> = Vec::new();
+    loop {
+        let (a, b) = (i, j);
+        match (old.get(i), new.get(j)) {
+            (None, None) => return out,
+            (Some(x), Some(y)) if x == y => {
+                (i, j) = (i + 1, j + 1);
+                continue;
+            }
+            (Some(x), Some(y)) if key(x).cmp(&key(y)) == Ordering::Greater => j += 1,
+            (Some(_), _) => i += 1,
+            (None, Some(_)) => j += 1,
+        }
+        match out.last_mut() {
+            Some(c) if (c.old.end, c.new.end) == (a, b) => (c.old.end, c.new.end) = (i, j),
+            _ => out.push(Change {
+                old: a..i,
+                new: b..j,
+            }),
+        }
+    }
+}
+
+/// The new position of the item at the old position `pos`, `None` when a change removed it.
+fn moved(changes: &[Change], pos: usize) -> Option<usize> {
+    match changes[..changes.partition_point(|c| c.old.start <= pos)].last() {
+        Some(c) if pos < c.old.end => None,
+        Some(c) => Some(pos - c.old.end + c.new.end),
+        None => Some(pos),
+    }
+}
+
+/// Two changes with at most this many items from the first to the last one always join.
+const JOIN: usize = 64;
+
+/// Joins changes to have few signals. `hold` has the old positions of the cells, in their order. When a change has a cell
+/// in it, GTK asks for each new item of the change. So changes join when no cell is in them or between them, or when
+/// they are so near that one more signal takes longer.
+fn joined(changes: &[Change], hold: &[usize]) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    for c in changes {
+        match out.last_mut() {
+            Some(last)
+                if (c.old.end - last.old.start).max(c.new.end - last.new.start) <= JOIN
+                    || hold.partition_point(|&p| p < last.old.start)
+                        == hold.partition_point(|&p| p < c.old.end) =>
+            {
+                (last.old.end, last.new.end) = (c.old.end, c.new.end);
+            }
+            _ => out.push(c.clone()),
+        }
+    }
+    out
+}
+
+/// The position of a cell object whose item is no longer in the grid order.
+const GONE: u32 = u32::MAX;
 
 /// The logic of the grid. Positions are indexes into the grid order.
 #[derive(Debug, Default)]
@@ -257,13 +375,22 @@ pub struct Grid {
     pages: HashMap<usize, HashMap<i64, Row>>,
     loading: HashSet<usize>,
     near: Near,
+    /// The last view with a size.
+    at: View,
+    /// The distance of [`Grid::way`] at that view.
+    way: f64,
     columns: usize,
+    /// The dates of `entries`.
+    starts: Rc<[Start]>,
+    /// The view (VIEW-008): [`Layout::split`].
+    split: Option<Kind>,
+    /// The places of the items in the last view.
+    layout: Layout,
     /// The pixels of the display that one side of a picture can have. A thumbnail with fewer pixels shows until a
     /// better one comes.
     cover: u32,
-    /// Running thumbnail requests: item, position, the number of the request and its cover. A result of an older
-    /// request of the same item does not count.
-    inflight: HashMap<i64, (u32, u64, u32)>,
+    /// The running thumbnail requests by item.
+    inflight: HashMap<i64, Request>,
     next_request: u64,
     thumbs: Store,
     failed: HashMap<i64, String>,
@@ -273,6 +400,7 @@ impl Grid {
     /// `entries` in the grid order of [`vernicia_core::grid::entries`].
     pub fn new(entries: Vec<Entry>) -> Self {
         Self {
+            starts: starts(&entries).into(),
             entries,
             columns: 1,
             ..Self::default()
@@ -287,12 +415,42 @@ impl Grid {
         self.entries.get(pos as usize).map(|e| e.id)
     }
 
-    /// VIEW-001: the date of the first cell of each day. The other cells of the day have none.
-    pub fn caption(&self, pos: u32) -> Option<String> {
-        let p = pos as usize;
-        let day = self.entries.get(p)?.day();
-        let first = p == 0 || self.entries[p - 1].day() != day;
-        first.then(|| day_text(day))
+    /// VIEW-004: the date ruler for the last view. `None` before the first layout.
+    pub fn ruler(&self) -> Option<Ruler> {
+        // GtkGridView draws its rows at full pixels.
+        let value = self.at.value.trunc();
+        if self.at.page <= 0.0 {
+            return None;
+        }
+        Ruler::new(&self.entries, &self.layout, value, self.at.page)
+    }
+
+    /// The places of the items in rows of `columns` cells of `row` pixels.
+    fn layout(&self, columns: usize, row: f64) -> Layout {
+        let l = &self.layout;
+        if (l.columns, l.row, l.split) == (columns, row, self.split) {
+            return l.clone();
+        }
+        Layout::new(
+            self.len(),
+            Rc::clone(&self.starts),
+            columns,
+            row,
+            self.split,
+        )
+    }
+
+    /// VIEW-007: the axis of the pressed ruler and its marks. `y` is the place of the press, and `ends` are the ends of the
+    /// axis. `None` when there is nothing to scroll.
+    pub fn axis(&self, y: f64, ends: (f64, f64)) -> Option<(Axis, Vec<Mark>)> {
+        let v = &self.at;
+        let end = v.upper - v.page;
+        if self.len() == 0 || v.page <= 0.0 || end <= 0.0 {
+            return None;
+        }
+        let axis = Axis::new(y, ends, v.value, end, v.row(), v.page);
+        let marks = axis.marks(&self.entries, &self.layout);
+        Some((axis, marks))
     }
 
     /// The cell data, when its page is loaded.
@@ -338,46 +496,91 @@ impl Grid {
 
     /// Takes the cells in view from the scroll position, and the size of the thumbnails from the width of a column:
     /// a picture is not higher than its column is wide. All rows have the same height. Returns `true` when one of them
-    /// changed. A view with no size (no layout yet) changes nothing.
+    /// changed. A view with no size (no layout yet) or with a value that is not finite changes nothing.
     pub fn set_view(&mut self, v: &View) -> bool {
         let Some(columns) = columns(v.width, v.cell) else {
             return false;
         };
-        if v.page <= 0.0 || v.upper <= 0.0 {
+        let finite = [v.value, v.page, v.upper].iter().all(|x| x.is_finite());
+        if !finite || v.page <= 0.0 || v.upper <= 0.0 {
             return false;
         }
-        let rows = self.len().div_ceil(columns);
-        let row = v.upper / rows.max(1) as f64;
-        let first = (v.value / row).floor().max(0.0) as usize * columns;
-        let end = ((v.value + v.page) / row).ceil().max(0.0) as usize * columns;
-        let view = first.min(self.len())..end.min(self.len());
+        self.way = self.way(v);
+        self.at = *v;
+        let row = v.row();
+        self.layout = self.layout(columns, row);
+        let view = self.cells(v);
         let cover = (v.width as u32).div_ceil(columns as u32) * v.scale.max(1) as u32;
-        // In steps: a resize does not ask again for each pixel.
+        // In steps: a resize does not ask again for each pixel. A cell can have up to 1/16 more pixels than its
+        // thumbnail. Then a stored thumbnail of 512 x 384 pixels gives a third of its size to a cell of 136 pixels, and
+        // not the half: the half has more than 2 times as many pixels to decode into memory and to give to the GPU.
+        let cover = (cover * 15).div_ceil(16);
         let cover = cover.next_multiple_of(32).min(thumbs::THUMB_EDGE);
         if view.start != self.near.view.start {
             self.near.up = view.start < self.near.view.start;
         }
-        let changed = view != self.near.view || columns != self.columns || cover != self.cover;
+        let reach = (self.way / row) as usize * columns;
+        let changed = view != self.near.view
+            || columns != self.columns
+            || cover != self.cover
+            || reach != self.near.reach;
+        self.near.reach = reach;
         self.cover = cover;
         self.near.view = view;
         self.columns = columns;
         changed
     }
 
-    /// The positions of the cells in view and of the prefetch rows around them. Empty when no cell is in view.
+    /// The positions of the cells in view.
+    fn cells(&self, v: &View) -> Range<usize> {
+        self.layout.between(v.value, v.value + v.page)
+    }
+
+    /// The distance that a scroll goes in the time [`ANSWER`], at the mean speed of about the last [`REST`]. A jump by a
+    /// full view or more is not a scroll. At most one view, so that the rows after it have room in the store.
+    fn way(&self, v: &View) -> f64 {
+        let way = (v.value - self.at.value).abs();
+        match v.time.checked_sub(self.at.time) {
+            // A second view in the same frame.
+            Some(Duration::ZERO) if way < v.page => self.way,
+            Some(t) if way < v.page && t < REST => {
+                let now = (way * ANSWER.as_secs_f64() / t.as_secs_f64()).min(v.page);
+                self.way + (now - self.way) * t.as_secs_f64() / REST.as_secs_f64()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The scroll ended with no slow part, so no new view comes. Returns `true` when the plan changes.
+    pub fn rest(&mut self) -> bool {
+        self.way = 0.0;
+        std::mem::take(&mut self.near.reach) > 0
+    }
+
+    /// The positions of the cells in view and of the prefetch rows around them. In a fast scroll, only the cells that
+    /// come into view after the time [`ANSWER`]: an answer for a nearer one comes too late. With more requests than the
+    /// helpers can do, the helpers then work only for cells that the scroll shows for their full way. Empty when no
+    /// cell is in view.
     fn window(&self) -> Range<usize> {
         let view = &self.near.view;
         if view.is_empty() {
             return 0..0;
         }
+        let Near { up, reach, .. } = self.near;
+        let page = view.len();
         let behind = self.columns * PREFETCH_ROWS;
-        let ahead = behind.max(view.len());
-        let (before, after) = if self.near.up {
-            (ahead, behind)
+        let ahead = behind.max(page);
+        let (near, far) = if reach > 0 {
+            (page + reach, page + reach + ahead)
         } else {
-            (behind, ahead)
+            (0, page + ahead)
         };
-        view.start.saturating_sub(before)..(view.end + after).min(self.len())
+        let behind = if reach > 0 { 0 } else { behind };
+        if up {
+            view.end.saturating_sub(far)..(view.end + behind).saturating_sub(near)
+        } else {
+            (view.start + near).saturating_sub(behind)..view.start + far
+        }
     }
 
     /// The pages to load, the thumbnails to request and the requests to stop. It marks each page and each request
@@ -387,7 +590,8 @@ impl Grid {
             cover: self.cover,
             ..Plan::default()
         };
-        let window = self.window();
+        let all = self.window();
+        let window = all.start.min(self.len())..all.end.min(self.len());
         if !window.is_empty() {
             // One more page on each side: a thumbnail request needs the cell data.
             let last = (window.end - 1 + PAGE).min(self.len() - 1);
@@ -401,42 +605,65 @@ impl Grid {
                 }
             }
         }
-        let gone: Vec<i64> = self
-            .inflight
-            .iter()
-            .filter(|&(_, &(pos, _, cover))| {
-                !window.contains(&(pos as usize)) || cover < self.cover
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in gone {
-            self.inflight.remove(&id);
-            plan.cancels.push(id);
-        }
+        let near = &self.near;
+        // The far edge goes back a little when the speed or the count of rows in view changes. A request that it leaves
+        // behind goes on.
+        let keep = if near.up {
+            all.start.saturating_sub(near.view.len())..all.end
+        } else {
+            all.start..all.end + near.view.len()
+        };
+        self.inflight.retain(|&id, r| {
+            let pos = r.pos as usize;
+            if keep.contains(&pos) && r.cover >= self.cover {
+                return true;
+            }
+            if !std::mem::replace(&mut r.late, true) {
+                plan.cancels.push(id);
+            }
+            // A late answer still fills a cell in view. The request goes when its cell leaves the view.
+            near.reach > 0 && near.shows(pos)
+        });
         // The cells in view first, then the rows ahead, then the rows behind.
         let mut wanted: Vec<u32> = window.clone().map(|p| p as u32).collect();
         wanted.sort_by_key(|&p| self.near.rank(p));
         // No request for a thumbnail that has no room next to the nearer ones: it would push one of them out.
-        let (mut used, mean) = (0, self.thumbs.mean());
+        // The cells between the view and the window of a fast scroll also have room there.
+        let mean = self.thumbs.mean();
+        let gap = if near.up {
+            near.view.end.saturating_sub(window.end)
+        } else {
+            window.start.saturating_sub(near.view.start)
+        };
+        let mut used = gap * mean;
         for pos in wanted {
             let Some(row) = self.row(pos) else { continue };
             let (id, Some(file)) = (row.id, row.file.clone()) else {
                 continue;
             };
-            let stored = self.thumbs.map.get(&id);
+            let stored = self.thumbs.map.get_mut(&id).map(|s| {
+                // An item that came back has no position yet.
+                s.pos = pos;
+                &*s
+            });
             used += stored.map_or(mean, |s| s.thumb.pixels.len());
             if used > THUMB_BYTES {
                 break;
             }
-            if self.inflight.contains_key(&id)
+            if self.inflight.get(&id).is_some_and(|r| !r.late)
                 || self.failed.contains_key(&id)
                 || stored.is_some_and(|s| s.cover >= self.cover)
             {
                 continue;
             }
             self.next_request += 1;
-            self.inflight
-                .insert(id, (pos, self.next_request, self.cover));
+            let request = Request {
+                pos,
+                number: self.next_request,
+                cover: self.cover,
+                late: false,
+            };
+            self.inflight.insert(id, request);
             plan.requests.push((id, pos, file, self.next_request));
         }
         plan
@@ -469,19 +696,21 @@ impl Grid {
 
     /// The thumbnail of request `request` of `id` arrived, or failed with a reason for the owner. Returns the
     /// positions of the cells that change: the cell of the request first, then the cells whose thumbnails went for the
-    /// memory limit. A request that was stopped before, or that a newer request of the item replaced, changes nothing
-    /// and gives `None`: its error can be the stop.
+    /// memory limit. A request that a newer one of the item replaced changes nothing and gives `None`. The same applies to
+    /// a stopped request, but not when its cell still shows and its thumbnail came: its error can be the stop.
     pub fn thumb_done(
         &mut self,
         id: i64,
         request: u64,
         result: Result<Thumb, String>,
     ) -> Option<Vec<u32>> {
-        let &(pos, r, cover) = self.inflight.get(&id)?;
-        if r != request {
+        let r = self.inflight.get(&id).filter(|r| r.number == request)?;
+        let Request { pos, cover, .. } = *r;
+        let stopped = r.late && result.is_err();
+        self.inflight.remove(&id);
+        if stopped {
             return None;
         }
-        self.inflight.remove(&id);
         let mut changed = vec![pos];
         match result {
             Ok(thumb) => {
@@ -497,9 +726,7 @@ impl Grid {
 
     /// True while request `request` of `id` runs: no result and no stop came for it.
     pub fn running(&self, id: i64, request: u64) -> bool {
-        self.inflight
-            .get(&id)
-            .is_some_and(|&(_, r, _)| r == request)
+        self.inflight.get(&id).is_some_and(|r| r.number == request)
     }
 
     /// The range of positions of a page.
@@ -508,16 +735,68 @@ impl Grid {
     }
 
     /// A new grid order, after a trash or an import. The pages go, because each position can have another
-    /// item now. The decoded thumbnails and the failed marks stay: their key is the item. Returns the
-    /// items of the running thumbnail requests, which the caller stops.
-    pub fn reload(&mut self, entries: Vec<Entry>) -> Vec<i64> {
+    /// item now. The decoded thumbnails and the failed marks stay: their key is the item. `changes`
+    /// is [`changes`] from the old order. Returns the items of the running thumbnail requests, which the caller stops.
+    fn reload(&mut self, entries: Vec<Entry>, changes: &[Change]) -> Vec<i64> {
+        self.starts = starts(&entries).into();
         self.entries = entries;
         self.pages.clear();
         self.loading.clear();
-        // The cells of the view stay in view until the next layout gives another view.
-        let v = &self.near.view;
-        self.near.view = v.start.min(self.len())..v.end.min(self.len());
+        // The thumbnail of an item that went is the first that the store drops. An undo can use it until then.
+        for s in self.thumbs.map.values_mut() {
+            let new = moved(changes, s.pos as usize).filter(|_| s.pos != GONE);
+            s.pos = new.map_or(GONE, |p| p as u32);
+        }
+        self.follow(changes);
         self.inflight.drain().map(|(id, _)| id).collect()
+    }
+
+    /// Moves the view so that the first full row in view stays at its place. The first of its items that is still there
+    /// counts, or else the next item after the row. A view at the top stays at the top, so that it shows new photos.
+    fn follow(&mut self, changes: &[Change]) {
+        let len = self.len();
+        let new = Layout::new(
+            len,
+            Rc::clone(&self.starts),
+            self.columns,
+            self.layout.row,
+            self.layout.split,
+        );
+        let old = std::mem::replace(&mut self.layout, new);
+        if self.at.page <= 0.0 || len == 0 {
+            self.near.view = 0..0;
+            // The next items start at the top.
+            self.at.value = 0.0;
+            return;
+        }
+        self.keep(&old, |first| {
+            // After the end of a change, the next item is still there.
+            let change = changes.iter().find(|c| c.old.contains(&first));
+            let pos = change.map_or(first, |c| c.old.end);
+            moved(changes, pos).map_or(len - 1, |p| p.min(len - 1))
+        });
+        self.near.view = self.cells(&self.at);
+    }
+
+    /// The first full row of the view in the layout `old` keeps its place in the layout of now. `now` gives the new
+    /// position of its first item.
+    fn keep(&mut self, old: &Layout, now: impl Fn(usize) -> usize) {
+        self.at.upper = self.layout.height().max(self.at.page);
+        if self.at.value > 0.0 {
+            let first = old.first_full(self.at.value);
+            let below = old.place(first).0 - self.at.value;
+            self.at.value = self.layout.keep(now(first), below, self.at.page);
+        }
+    }
+
+    /// Shows the view with this [`Layout::split`]. The first full row in view stays at its place.
+    fn set_split(&mut self, split: Option<Kind>) {
+        self.split = split;
+        let new = self.layout(self.layout.columns, self.layout.row);
+        let old = std::mem::replace(&mut self.layout, new);
+        if self.at.page > 0.0 && !old.is_empty() {
+            self.keep(&old, |first| first);
+        }
     }
 }
 
@@ -592,6 +871,33 @@ impl ThumbReply {
     }
 }
 
+/// The part of the glue in a reload. It takes the selection away, calls the second function and selects the same
+/// items again, or none when the flag is `false`. The first function gives the new position of an old one, `None` for
+/// an item that went.
+pub type KeepSelection = Box<dyn Fn(&dyn Fn(u32) -> Option<u32>, bool, &mut dyn FnMut())>;
+
+/// The state of the list between two signals of one reload: the new order up to `done.new.end`, then the old order from
+/// `done.old.end`.
+struct Step {
+    changes: Vec<Change>,
+    old_len: usize,
+    done: Change,
+}
+
+impl Step {
+    fn len(&self) -> usize {
+        self.done.new.end + self.old_len - self.done.old.end
+    }
+
+    /// The position in the new order of the item that is now at `pos`. `None` for an item that a later signal removes.
+    fn new_pos(&self, pos: usize) -> Option<usize> {
+        match pos.checked_sub(self.done.new.end) {
+            Some(after) => moved(&self.changes, after + self.done.old.end),
+            None => Some(pos),
+        }
+    }
+}
+
 mod model_imp {
     use super::*;
 
@@ -605,8 +911,16 @@ mod model_imp {
         /// The text of the last toast. Each new toast notifies, also with the same text.
         #[property(get)]
         pub toast: RefCell<String>,
-        /// The items of the last trash: the Undo button of the toast restores them.
+        /// The items of the last trash that moved some: the Undo button of its toast restores them.
         pub undo: RefCell<Vec<i64>>,
+        /// The last toast is the one of `undo`.
+        pub toast_undo: Cell<bool>,
+        /// A trash or a restore runs. Its end always comes ([`super::GridModel::trash_done`]), or the model goes.
+        pub moving: Cell<bool>,
+        /// The count of the new orders ([`super::GridModel::reload`]).
+        pub orders: Cell<u32>,
+        /// `orders` at the start of the trash or the restore that runs. `None`: no one runs.
+        pub started: Cell<Option<u32>>,
         pub viewer: RefCell<Viewer>,
         pub viewer_stops: RefCell<Vec<Box<dyn FnOnce()>>>,
         pub grid: RefCell<Grid>,
@@ -614,6 +928,11 @@ mod model_imp {
         pub source: RefCell<Option<Rc<dyn Source>>>,
         pub stops: RefCell<HashMap<i64, Box<dyn FnOnce()>>>,
         pub planned: Cell<bool>,
+        pub keep_selection: RefCell<Option<super::KeepSelection>>,
+        /// Only while [`GridModel::reload`](super::GridModel::reload) tells the grid view the changes.
+        pub(super) step: RefCell<Option<Step>>,
+        /// The timer that ends a fast scroll ([`Grid::rest`]).
+        pub rest: RefCell<Option<glib::JoinHandle<()>>>,
     }
 
     #[glib::object_subclass]
@@ -631,7 +950,9 @@ mod model_imp {
             super::GridItem::static_type()
         }
         fn n_items(&self) -> u32 {
-            self.grid.borrow().len() as u32
+            let step = self.step.borrow();
+            step.as_ref()
+                .map_or_else(|| self.grid.borrow().len(), Step::len) as u32
         }
         fn item(&self, pos: u32) -> Option<glib::Object> {
             self.obj().item_at(pos).map(Cast::upcast)
@@ -654,18 +975,28 @@ impl GridModel {
 
     /// The cell at `pos`. A live cell object is shared, so a later result reaches the cell on screen.
     pub fn item_at(&self, pos: u32) -> Option<GridItem> {
-        if pos as usize >= self.imp().grid.borrow().len() {
+        if pos >= self.n_items() {
             return None;
         }
+        let now = match &*self.imp().step.borrow() {
+            Some(step) => step.new_pos(pos as usize),
+            None => Some(pos as usize),
+        };
+        let Some(pos) = now.map(|p| p as u32) else {
+            return Some(glib::Object::builder().property("position", GONE).build());
+        };
         if let Some(item) = self.imp().live.borrow().get(&pos).and_then(|w| w.upgrade()) {
             return Some(item);
         }
         let item: GridItem = glib::Object::builder().property("position", pos).build();
         self.refresh(&item);
         let mut live = self.imp().live.borrow_mut();
-        // Drop the entries of cells that are gone, so the map stays as small as the cells on screen.
-        if live.len() > 4096 {
+        // Drop the entries of cells that are gone, so the map stays as small as the cells on screen and the selection. The
+        // new room is as large as the rest, so the scans for a large selection take a short time.
+        if live.len() == live.capacity() {
             live.retain(|_, w| w.upgrade().is_some());
+            let room = live.len().max(4096);
+            live.reserve(room);
         }
         live.insert(pos, item.downgrade());
         Some(item)
@@ -677,6 +1008,41 @@ impl GridModel {
         if self.imp().grid.borrow_mut().set_view(view) {
             self.schedule();
         }
+        let old = self.imp().rest.take();
+        if let Some(old) = old {
+            old.abort();
+        }
+        if self.imp().grid.borrow().near.reach > 0 {
+            let weak = self.downgrade();
+            let end = glib::MainContext::ref_thread_default().spawn_local(async move {
+                glib::timeout_future(REST).await;
+                let Some(m) = weak.upgrade() else { return };
+                if m.imp().grid.borrow_mut().rest() {
+                    m.schedule();
+                }
+            });
+            self.imp().rest.replace(Some(end));
+        }
+    }
+
+    /// The date ruler of the last view (VIEW-004).
+    pub fn ruler(&self) -> Option<Ruler> {
+        self.imp().grid.borrow().ruler()
+    }
+
+    /// VIEW-008: shows the view with this [`Layout::split`]. [`GridModel::place`] then gives the place in it.
+    pub fn set_split(&self, split: Option<Kind>) {
+        self.imp().grid.borrow_mut().set_split(split);
+    }
+
+    /// The places of the items in rows of `columns` cells of `row` pixels, in the view of now.
+    pub fn layout(&self, columns: usize, row: f64) -> Layout {
+        self.imp().grid.borrow().layout(columns, row)
+    }
+
+    /// The axis of the pressed ruler ([`Grid::axis`]).
+    pub fn axis(&self, y: f64, ends: (f64, f64)) -> Option<(Axis, Vec<Mark>)> {
+        self.imp().grid.borrow().axis(y, ends)
     }
 
     /// Runs [`GridModel::plan_now`] once when the main context is idle: a layout can give the view more than once.
@@ -760,77 +1126,178 @@ impl GridModel {
     /// of the glue can call the model again.
     fn refresh(&self, item: &GridItem) {
         let pos = item.position();
-        let (caption, label, stacked, burst, thumb) = {
+        let (label, stacked, burst, thumb) = {
             let mut g = self.imp().grid.borrow_mut();
             let row = g.row(pos).cloned();
             (
-                g.caption(pos).unwrap_or_default(),
                 g.label(pos),
                 row.as_ref().is_some_and(|r| r.versions > 1),
                 row.as_ref().is_some_and(|r| r.frames > 1),
                 g.thumb(pos),
             )
         };
-        item.set_state(caption, label, stacked, burst, thumb);
+        item.set_state(label, stacked, burst, thumb);
     }
 
     /// LIB-012: moves the items at `positions` (the selection of the grid) to the trash. While the viewer is open, it
-    /// moves the item of the viewer.
+    /// moves the item of the viewer. While a trash or a restore runs, it does nothing: the positions can be old, and the
+    /// result would replace the Undo of the first one.
     pub fn trash(&self, positions: &[u32]) {
-        let ids: Vec<i64> = {
-            let pos = self.imp().viewer.borrow().pos();
-            let g = self.imp().grid.borrow();
-            match pos {
-                Some(p) => g.id(p).into_iter().collect(),
-                None => positions.iter().filter_map(|&p| g.id(p)).collect(),
-            }
-        };
+        let ids = self.ids(positions);
         let source = self.imp().source.borrow().clone();
-        if let (false, Some(source)) = (ids.is_empty(), source) {
+        if let (false, false, Some(source)) = (self.trash_runs(), ids.is_empty(), source) {
+            self.imp().moving.set(true);
+            self.imp().started.set(Some(self.orders()));
             source.trash(self, ids, false);
         }
     }
 
-    /// The Undo button of the toast: restores the items of the last trash.
+    /// The items that an action works on: the item of the open viewer, else the items at `positions`.
+    pub fn ids(&self, positions: &[u32]) -> Vec<i64> {
+        let pos = self.imp().viewer.borrow().pos();
+        let g = self.imp().grid.borrow();
+        match pos {
+            Some(p) => g.id(p).into_iter().collect(),
+            None => positions.iter().filter_map(|&p| g.id(p)).collect(),
+        }
+    }
+
+    /// The model of the locked view: its viewer writes no line to the log (VLT-023).
+    pub fn set_private(&self) {
+        self.imp().viewer.borrow_mut().private = true;
+    }
+
+    /// Another number after each new order: an order that was read before the last one can have a locked item.
+    pub fn orders(&self) -> u32 {
+        self.imp().orders.get()
+    }
+
+    /// True while a trash or a restore runs.
+    pub fn trash_runs(&self) -> bool {
+        self.imp().moving.get()
+    }
+
+    /// True when [`GridModel::undo_trash`] has items to restore. After a trash that moved nothing, these are the items of
+    /// the trash before it.
+    pub fn can_undo(&self) -> bool {
+        !self.trash_runs() && !self.imp().undo.borrow().is_empty()
+    }
+
+    /// The Undo button of the toast: restores the items of the last trash that moved some. The items that do not come
+    /// back keep their Undo.
     pub fn undo_trash(&self) {
-        let ids = self.imp().undo.take();
+        if !self.can_undo() {
+            return;
+        }
+        let ids = self.imp().undo.borrow().clone();
         let source = self.imp().source.borrow().clone();
-        if let (false, Some(source)) = (ids.is_empty(), source) {
+        if let Some(source) = source {
+            self.imp().moving.set(true);
+            self.imp().started.set(Some(self.orders()));
             source.trash(self, ids, true);
         }
     }
 
-    /// True when the last toast has the Undo button: the trash moved at least one item.
+    /// True when the last toast has the Undo button: the trash moved at least one item, or a restore left at least one
+    /// in the trash.
     pub fn toast_has_undo(&self) -> bool {
-        !self.imp().undo.borrow().is_empty()
+        self.imp().toast_undo.get()
     }
 
     /// The result of a trash or a restore arrived on the UI thread, with the new grid order (`None` when its read
-    /// failed). The grid shows the new order, and the toast tells the result.
+    /// failed). The grid shows the new order, and the toast tells the result. True: the grid got another order in this
+    /// time, for example after a lock of pictures. `entries` can then have a locked item, so the grid does not take it,
+    /// and the caller reads the order again and gives it to [`GridModel::reload`].
     pub fn trash_done(
         &self,
         restore: bool,
         moved: Result<Moved, String>,
         entries: Option<Vec<Entry>>,
-    ) {
-        if let Some(entries) = entries {
-            self.reload(entries);
+    ) -> bool {
+        let stale = (self.imp().started.take()).is_some_and(|n| n != self.orders());
+        if let Some(entries) = entries.filter(|_| !stale) {
+            // After a trash, a key repeat of Delete finds no selection. An item that did not move leaves the selection
+            // too: the next try would take the Undo of the items that moved.
+            self.show_order(entries, restore);
         }
+        self.imp().moving.set(false);
+        // A trash that moved nothing keeps the Undo of the one before, but its toast has no button.
         let undo = match (&moved, restore) {
-            (Ok(m), false) => m.done.clone(),
-            _ => Vec::new(),
+            (Ok(m), false) if !m.done.is_empty() => Some(m.done.clone()),
+            (Ok(m), true) => Some(m.failed.iter().map(|&(id, _)| id).collect()),
+            (Err(_), true) => Some(self.imp().undo.take()),
+            _ => None,
         };
-        *self.imp().undo.borrow_mut() = undo;
+        let button = undo.as_ref().is_some_and(|ids| !ids.is_empty());
+        self.imp().toast_undo.set(button);
+        if let Some(undo) = undo {
+            self.imp().undo.replace(undo);
+        }
         *self.imp().toast.borrow_mut() = trash_text(restore, &moved);
         self.notify_toast();
+        stale
     }
 
-    /// Shows the new grid order `entries`. The grid view gets one change of all items, and each cell loads again. The
-    /// decoded thumbnails stay, so a cell that keeps its item shows its thumbnail at once. An open viewer closes,
-    /// because its position can have another item now.
+    /// Shows the new grid order `entries`, and each cell loads its data again. The decoded thumbnails stay, so a cell
+    /// that keeps its item shows its thumbnail. An open viewer closes, because its position can have another item now, and
+    /// the selection is then empty.
+    ///
+    /// The grid view gets only the changes, and an item keeps its cell object. Thus the focus and the view stay with
+    /// their items. A change of all items has two more problems in a large library. GTK then calculates the new position of
+    /// the view with 32 bits, and the product overflows. It also asks for the object of each item.
     pub fn reload(&self, entries: Vec<Entry>) {
-        let old = self.n_items();
-        let running = self.imp().grid.borrow_mut().reload(entries);
+        self.imp().orders.set(self.orders().wrapping_add(1));
+        self.show_order(entries, true);
+    }
+
+    /// [`GridModel::reload`]. Without `select`, the selection is empty after it.
+    fn show_order(&self, entries: Vec<Entry>, select: bool) {
+        let imp = self.imp();
+        let viewer = self.viewer_open();
+        if viewer {
+            self.viewer_action(Action::Close, (0.0, 0.0));
+        }
+        let changes = changes(&imp.grid.borrow().entries, &entries);
+        // The cells and the selected items. They live until the selection is back.
+        let all = |live: &HashMap<u32, glib::WeakRef<GridItem>>| -> Vec<(u32, GridItem)> {
+            let live = live.iter().filter_map(|(&p, i)| Some((p, i.upgrade()?)));
+            live.collect()
+        };
+        let mut live = all(&imp.live.borrow());
+        live.sort_unstable_by_key(|&(pos, _)| pos);
+        let new_pos = |pos: u32| moved(&changes, pos as usize).map(|p| p as u32);
+        let mut entries = Some(entries);
+        let mut change = || {
+            // With no selection, only a cell has one more reference.
+            let cells = live.iter().filter(|(_, item)| item.ref_count() > 1);
+            let cells: Vec<usize> = cells.map(|&(pos, _)| pos as usize).collect();
+            imp.live.borrow_mut().clear();
+            for (pos, item) in &live {
+                let new = new_pos(*pos);
+                item.imp().position.set(new.unwrap_or(GONE));
+                if let Some(new) = new {
+                    imp.live.borrow_mut().insert(new, item.downgrade());
+                }
+            }
+            if let Some(entries) = entries.take() {
+                self.change(entries, &changes, &cells);
+            }
+        };
+        match &*imp.keep_selection.borrow() {
+            // The key Delete goes to the item of the viewer. When the viewer closes on its own, the next Delete or a key
+            // repeat goes to the selection of the grid. The user did not see this selection, so it goes.
+            Some(keep) if viewer || !select => keep(&new_pos, false, &mut change),
+            Some(keep) if !changes.is_empty() => keep(&new_pos, true, &mut change),
+            _ => change(),
+        }
+        // The new order can have the same view, so the glue can give no new one.
+        self.schedule();
+    }
+
+    /// Takes the new order and tells the grid view the changes. `cells` has the old positions of its cells.
+    fn change(&self, entries: Vec<Entry>, changes: &[Change], cells: &[usize]) {
+        let old_len = self.imp().grid.borrow().len();
+        let running = self.imp().grid.borrow_mut().reload(entries, changes);
         for id in running {
             // The borrow ends before the call: a stop can call the model.
             let stop = self.imp().stops.borrow_mut().remove(&id);
@@ -838,13 +1305,45 @@ impl GridModel {
                 stop();
             }
         }
-        self.imp().live.borrow_mut().clear();
-        if self.viewer_open() {
-            self.viewer_action(Action::Close, (0.0, 0.0));
+        let steps = joined(changes, cells);
+        let step = &self.imp().step;
+        let none = Change {
+            old: 0..0,
+            new: 0..0,
+        };
+        *step.borrow_mut() = Some(Step {
+            changes: changes.to_vec(),
+            old_len,
+            done: none,
+        });
+        let last = steps.len().saturating_sub(1);
+        for (i, c) in steps.into_iter().enumerate() {
+            let (pos, removed, added) = (c.new.start, c.old.len(), c.new.len());
+            if i == last {
+                step.take();
+            } else if let Some(step) = &mut *step.borrow_mut() {
+                step.done = c;
+            }
+            self.items_changed(pos as u32, removed as u32, added as u32);
         }
-        self.items_changed(0, old, self.n_items());
-        // A new order with the same count changes no scroll position, so the glue can give no new view.
-        self.schedule();
+        step.take();
+    }
+
+    /// The glue gives its part of each reload.
+    pub fn set_keep_selection(&self, keep: KeepSelection) {
+        *self.imp().keep_selection.borrow_mut() = Some(keep);
+    }
+
+    /// True while more `items-changed` signals of the same reload follow.
+    pub fn changing(&self) -> bool {
+        self.imp().step.borrow().is_some()
+    }
+
+    /// The scroll position of the last view, and its columns. After a reload or a change of the view, it is the
+    /// position that keeps the first full row in view. `None` before the first layout.
+    pub fn place(&self) -> Option<(f64, usize)> {
+        let g = self.imp().grid.borrow();
+        (g.at.page > 0.0).then_some((g.at.value, g.columns))
     }
 
     /// VIEW-020: opens the viewer on the item at `pos`.
@@ -887,6 +1386,11 @@ impl GridModel {
             self.viewer_changed();
         }
         ctrl
+    }
+
+    /// The position of the item in the viewer.
+    pub fn viewer_pos(&self) -> Option<u32> {
+        self.imp().viewer.borrow().pos()
     }
 
     pub fn viewer_open(&self) -> bool {
@@ -932,6 +1436,12 @@ impl GridModel {
     /// The number of the image of the viewer ([`crate::viewer::Viewer::image_generation`]).
     pub fn viewer_image_generation(&self) -> u64 {
         self.imp().viewer.borrow().image_generation()
+    }
+
+    /// VLT-024: why the locked view shows only the thumbnail. Empty in the library.
+    pub fn viewer_message(&self) -> String {
+        let v = self.imp().viewer.borrow();
+        v.message().unwrap_or_default().to_owned()
     }
 
     /// The text of the metadata panel (VIEW-022): one line for each value.
@@ -1028,6 +1538,10 @@ impl GridModel {
     /// Stops each running request and closes the viewer: the library closes. The viewer notifies its change, so the
     /// glue turns the viewer actions off and drops the picture.
     pub fn stop(&self) {
+        let rest = self.imp().rest.take();
+        if let Some(rest) = rest {
+            rest.abort();
+        }
         let stops: Vec<_> = self.imp().stops.borrow_mut().drain().collect();
         for (_, stop) in stops {
             stop();
@@ -1054,12 +1568,9 @@ mod item_imp {
     #[derive(Default, glib::Properties)]
     #[properties(wrapper_type = super::GridItem)]
     pub struct GridItem {
-        /// The index in the grid order.
+        /// The index in the grid order. A reload changes it.
         #[property(get, construct_only)]
         pub position: Cell<u32>,
-        /// The date of the first cell of a day, else empty (VIEW-001).
-        #[property(get)]
-        pub caption: RefCell<String>,
         /// The accessible label. It changes last, after each other value: the glue copies the values when it changes.
         #[property(get)]
         pub label: RefCell<String>,
@@ -1093,22 +1604,13 @@ impl GridItem {
         self.imp().thumb.borrow().clone()
     }
 
-    fn set_state(
-        &self,
-        caption: String,
-        label: String,
-        stacked: bool,
-        burst: bool,
-        thumb: Option<Thumb>,
-    ) {
+    fn set_state(&self, label: String, stacked: bool, burst: bool, thumb: Option<Thumb>) {
         let imp = self.imp();
-        *imp.caption.borrow_mut() = caption;
         imp.stacked.set(stacked);
         imp.burst.set(burst);
         *imp.thumb.borrow_mut() = thumb;
         *imp.label.borrow_mut() = label;
         // The label goes last: the glue copies all values when it changes.
-        self.notify_caption();
         self.notify_stacked();
         self.notify_burst();
         self.notify_label();
@@ -1164,6 +1666,7 @@ mod tests {
             page: rows as f64 * 100.0,
             upper: len.div_ceil(columns) as f64 * 100.0,
             scale: 1,
+            time: Duration::ZERO,
         }
     }
 
@@ -1173,15 +1676,46 @@ mod tests {
         }
     }
 
-    /// VIEW-001: the first cell of each day has the date, the second has none.
+    /// VIEW-004: the ruler follows the view and its columns.
     #[test]
-    fn captions_mark_the_first_cell_of_each_day() {
-        let g = Grid::new(entries(5));
-        assert_eq!(g.caption(0).as_deref(), Some("2024-10-04"));
-        assert_eq!(g.caption(1), None);
-        assert_eq!(g.caption(2).as_deref(), Some("2024-10-03"));
-        assert_eq!(g.caption(3), None);
-        assert_eq!(g.caption(5), None);
+    fn the_ruler_follows_the_view() {
+        let mut g = Grid::new(entries(100));
+        assert_eq!(g.ruler(), None);
+        g.set_view(&view(100, 2, 3, 4));
+        let r = g.ruler().unwrap();
+        // Two items each day and two columns: each row has a new day.
+        assert_eq!((r.now.month, r.now.day), (10, 1));
+        assert_eq!(
+            r.marks.iter().map(|m| m.y).collect::<Vec<_>>(),
+            [0.0, 100.0, 200.0, 300.0]
+        );
+        g.set_view(&view(100, 10, 3, 4));
+        assert_eq!(g.ruler().unwrap().now.day, 19);
+    }
+
+    /// A library that does not fill the view: GTK then gives the height of the view as the end of the scroll.
+    #[test]
+    fn a_small_library_has_its_marks_at_its_rows() {
+        // 20 items: one row of 7 for each day, and 6 items of the last day.
+        let entry = |id| Entry {
+            id,
+            capture_ts: 1_700_000_000 - id / 7 * 86_400,
+        };
+        let mut g = Grid::new((0..20).map(entry).collect());
+        g.set_view(&View {
+            width: 7 * 136,
+            cell: 136,
+            value: 0.0,
+            page: 626.0,
+            upper: 626.0,
+            scale: 1,
+            time: Duration::ZERO,
+        });
+        let marks = g.ruler().unwrap().marks;
+        let ys: Vec<f64> = marks.iter().map(|m| m.y).collect();
+        assert_eq!(ys, [0.0, 136.0, 272.0]);
+        assert_eq!(g.near.view, 0..20);
+        assert_eq!(g.axis(100.0, (0.0, 600.0)), None, "nothing to scroll");
     }
 
     /// The pages of the cells in view and of the prefetch rows load once. No cell in view loads nothing: the
@@ -1360,6 +1894,7 @@ mod tests {
             Near {
                 view: 10..12,
                 up: false,
+                reach: 0,
             },
         );
         let new = |pos, bytes| Stored {
@@ -1393,18 +1928,18 @@ mod tests {
         let p = g.plan();
         load(&mut g, &p);
         let p = g.plan();
-        assert_eq!((p.cover, p.requests.len()), (128, 40));
+        assert_eq!((p.cover, p.requests.len()), (96, 40));
         // The half of the results is there at the change.
         for (id, _, _, request) in &p.requests[..20] {
             g.thumb_done(*id, *request, Ok(thumb(4)));
         }
         assert!(!g.set_view(&View {
-            width: 1099,
+            width: 1019,
             ..at(1)
         }));
         assert!(g.set_view(&at(2)));
         let p = g.plan();
-        assert_eq!((p.cover, p.requests.len(), p.cancels.len()), (224, 40, 20));
+        assert_eq!((p.cover, p.requests.len(), p.cancels.len()), (192, 40, 20));
         assert!(g.thumb(0).is_some(), "the old thumbnail shows");
         answer(&mut g, &p, 16);
         assert_eq!(g.thumb(0).unwrap().pixels.len(), 16);
@@ -1413,6 +1948,13 @@ mod tests {
         assert_eq!(g.plan().requests, [], "the larger ones stay");
         g.set_view(&at(9));
         assert_eq!(g.plan().cover, thumbs::THUMB_EDGE);
+        // The cell of the app at the default text size.
+        g.set_view(&View {
+            width: 27 * 136,
+            cell: 136,
+            ..at(1)
+        });
+        assert_eq!(g.plan().cover, 128);
     }
 
     /// Gives the thumbnail of each request of `plan`, with `bytes` bytes.
@@ -1446,7 +1988,7 @@ mod tests {
             g.plan()
         };
         let running = |g: &Grid| {
-            let mut v: Vec<u32> = g.inflight.values().map(|&(p, ..)| p).collect();
+            let mut v: Vec<u32> = g.inflight.values().map(|r| r.pos).collect();
             v.sort_unstable();
             v
         };
@@ -1469,6 +2011,390 @@ mod tests {
         assert_eq!(running(&g).last(), Some(&(LEN as u32 - 1)));
         // No layout yet.
         assert!(!g.set_view(&View::default()));
+    }
+
+    /// Scrolls with `demand` thumbnails for each one that the helpers can decode, and gives the mean part of the cells in
+    /// view that have a picture. The helpers are the ones of the app: `GRID_HELPERS`, each with one batch in work and one
+    /// that waits. The oldest request goes first. The view and the rate are those of a monitor of 3840 x 1600 at 144 Hz.
+    fn filled(demand: f64, up: bool) -> f64 {
+        use crate::source::{BATCH, GRID_HELPERS};
+        const LEN: usize = 200_000;
+        const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
+        // 20,000 px/s with rows of 136 px. The rows of `view` have 100 px.
+        let speed = 20_000.0 / 1.36;
+        // The cells that come into view each second, and the time of one batch.
+        let cells = speed / 100.0 * 27.0;
+        let batch = Duration::from_secs_f64((BATCH * GRID_HELPERS) as f64 * demand / cells);
+        let mut g = Grid::new(entries(LEN));
+        let mut queue = std::collections::VecDeque::new();
+        let mut helpers =
+            vec![std::collections::VecDeque::<(Duration, Vec<_>)>::new(); GRID_HELPERS];
+        let (mut full, mut all) = (0, 0);
+        for frame in 0..300 {
+            let now = FRAME * frame;
+            // The height of the view is no multiple of a row.
+            let mut v = view(LEN, 27, 0, 12);
+            v.page += 25.0;
+            v.time = now;
+            let way = speed * now.as_secs_f64();
+            v.value = if up { v.upper - v.page - way } else { way };
+            // The decodes since the last frame.
+            for h in &mut helpers {
+                while let Some((_, jobs)) = h.pop_front_if(|(end, _)| *end <= now) {
+                    for (id, request) in jobs {
+                        g.thumb_done(id, request, Ok(thumb(256 * 192 * 4)));
+                    }
+                }
+                while h.len() < 2 && !queue.is_empty() {
+                    let jobs = queue.drain(..BATCH.min(queue.len())).collect();
+                    let start = h.back().map_or(now, |b| b.0);
+                    h.push_back((start + batch, jobs));
+                }
+            }
+            g.set_view(&v);
+            let p = g.plan();
+            load(&mut g, &p);
+            queue.retain(|(id, _)| !p.cancels.contains(id));
+            queue.extend(p.requests.iter().map(|r| (r.0, r.3)));
+            // The start has no rows ahead yet.
+            if frame > 100 {
+                let has = |&p: &usize| g.thumbs.map.contains_key(&g.entries[p].id);
+                full += g.near.view.clone().filter(has).count();
+                all += g.near.view.len();
+            }
+        }
+        full as f64 / all as f64
+    }
+
+    /// PERF-001: a scroll that needs more thumbnails than the helpers can decode shows as many as they decode. No
+    /// request waits until its cell is out of view.
+    #[test]
+    fn a_scroll_above_the_decode_rate_fills_its_part_of_the_cells() {
+        for up in [false, true] {
+            for demand in [1.1, 1.5, 2.0] {
+                let part = filled(demand, up) * demand;
+                assert!(
+                    part > 0.8,
+                    "{part:.2} of the decodes show, demand {demand}, up {up}"
+                );
+            }
+        }
+    }
+
+    /// PERF-001: a fast scroll asks only for the cells that come into view after an answer. A thumbnail that a helper
+    /// already has still shows, and a stopped request leaves no failed mark. After the scroll, each cell in view gets
+    /// its request.
+    #[test]
+    fn the_end_of_a_fast_scroll_asks_for_the_view() {
+        let mut g = Grid::new(entries(4000));
+        let at = |row: usize| View {
+            time: Duration::from_millis(row as u64 * 11),
+            ..view(4000, 10, row, 8)
+        };
+        let (mut asked, mut stopped) = (HashMap::new(), HashSet::new());
+        // 9,100 px/s: 7 rows in the time of an answer.
+        for row in 0..=100 {
+            g.set_view(&at(row));
+            for _ in 0..2 {
+                let p = g.plan();
+                load(&mut g, &p);
+                stopped.extend(p.cancels);
+                asked.extend(p.requests.iter().map(|r| (r.0, r.3)));
+            }
+        }
+        assert!(!g.set_view(&at(100)), "the same frame again");
+        assert_eq!(g.window(), 1150..1230);
+        let mut wait: Vec<u32> = g
+            .inflight
+            .values()
+            .filter(|r| !r.late)
+            .map(|r| r.pos)
+            .collect();
+        wait.sort_unstable();
+        assert_eq!(wait, (1150..1230).collect::<Vec<_>>());
+        assert!(stopped.contains(&2010) && stopped.contains(&2011));
+        assert_eq!(
+            g.thumb_done(2010, asked[&2010], Ok(thumb(4))),
+            Some(vec![1010])
+        );
+        assert_eq!(g.thumb_done(2011, asked[&2011], Err("stop".into())), None);
+        assert!(g.rest() && !g.rest());
+        let again: HashSet<u32> = g.plan().requests.iter().map(|r| r.1).collect();
+        assert!((1000..1080).all(|p| again.contains(&p) == (p != 1010)));
+        // A jump is not a scroll.
+        g.set_view(&View {
+            time: at(101).time,
+            ..at(300)
+        });
+        assert_eq!(g.near.reach, 0);
+    }
+
+    /// The run of [`any_order_of_views_and_answers_ends_with_the_view`]: a grid, and what its plans asked for.
+    #[derive(Default)]
+    struct Run {
+        g: Grid,
+        /// The last request of each item.
+        last: HashMap<i64, u64>,
+        /// The requests with an answer to come. A stopped or an answered one can stay here.
+        open: Vec<(i64, u64)>,
+        /// The requests with a stop, and the ones with an answer that counted.
+        stopped: HashSet<u64>,
+        done: HashSet<u64>,
+        failed: HashSet<i64>,
+    }
+
+    impl Run {
+        /// Runs a plan and loads its pages. `INFLIGHT`, the bound of the running requests, is 4 views and 6 rows: the
+        /// window has 2 views and 6 rows, `keep` has one more view, and late requests are in a view and its reach.
+        fn plan(&mut self, load_pages: bool) -> Plan {
+            let p = self.g.plan();
+            for (page, ids) in &p.pages {
+                if load_pages {
+                    let rows = ids.iter().map(|&id| row(id, 1, 0)).collect();
+                    self.g.page_loaded(*page, rows);
+                } else {
+                    self.g.page_failed(*page);
+                }
+            }
+            self.stopped
+                .extend(p.cancels.iter().map(|id| self.last[id]));
+            for r in &p.requests {
+                self.last.insert(r.0, r.3);
+                self.open.push((r.0, r.3));
+            }
+            let view_rows = (self.g.at.page / self.g.at.row()).ceil() as usize + 1;
+            let inflight_max = (4 * view_rows + 2 * PREFETCH_ROWS) * self.g.columns;
+            assert!(
+                self.g.inflight.len() <= inflight_max,
+                "{} requests run, limit {inflight_max}",
+                self.g.inflight.len()
+            );
+            p
+        }
+
+        /// A new order of the items: `cut` goes, and the ones that went before come back.
+        fn reload(&mut self, items: usize, cut: Range<usize>) {
+            let mut new = entries(items);
+            new.drain(cut);
+            let c = changes(&self.g.entries, &new);
+            let running = self.g.reload(new, &c);
+            self.stopped.extend(running.iter().map(|id| self.last[id]));
+        }
+
+        fn answer(&mut self, (id, number): (i64, u64), result: Result<Thumb, String>) {
+            let error = result.is_err();
+            let current = self.last[&id] == number && !self.done.contains(&number);
+            let stopped = self.stopped.contains(&number);
+            match self.g.thumb_done(id, number, result) {
+                Some(changed) => {
+                    assert!(current && !(stopped && error), "{id}, request {number}");
+                    assert_eq!(self.g.id(changed[0]), Some(id));
+                    self.done.insert(number);
+                    if error {
+                        self.failed.insert(id);
+                    }
+                }
+                None => assert!(!current || stopped, "{id}, request {number}"),
+            }
+            assert_eq!(self.g.failed.contains_key(&id), self.failed.contains(&id));
+            assert!(self.g.thumbs.bytes <= THUMB_BYTES);
+        }
+    }
+
+    /// VIEW-011, PERF-006: scrolls, jumps, resizes, new orders and wrong values in any order, with answers that are late, doubled,
+    /// for a stopped request, an error or missing. After the scroll and the answers, each cell in view has its picture,
+    /// and the plan asks for nothing more. Only a full store can ask again, for cells outside the view. The seed is fixed.
+    #[test]
+    fn any_order_of_views_and_answers_ends_with_the_view() {
+        const ITEMS: usize = 5000;
+        let mut seed = 1u64;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let pixels = glib::Bytes::from_owned(vec![0u8; 700 << 10]);
+        // Each kind of step must come: evicted thumbnails, late answers in view, wrong views.
+        let (mut full, mut late, mut wrong) = (0, 0, 0);
+        for round in 0..60 {
+            // In each second run, all pictures of a view have room in the store, but not all of its window.
+            let small = round % 2 == 1;
+            let picture = |id: i64| {
+                let size = (300 + id as usize * 37 % 400) << if small { 7 } else { 10 };
+                Thumb {
+                    pixels: glib::Bytes::from_bytes(&pixels, 0..size),
+                    ..thumb(0)
+                }
+            };
+            let mut run = Run {
+                g: Grid::new(entries(ITEMS)),
+                ..Run::default()
+            };
+            run.g.split = [None, Some(Kind::Month), Some(Kind::Day)][round % 3];
+            let (mut v, mut speed) = (view(ITEMS, 10, below(400) as usize, 8), 0.0);
+            run.g.set_view(&v);
+            for _ in 0..60 {
+                let ms = [0, 7, 7, 14, 21, 150][below(6) as usize];
+                match below(13) {
+                    0 => speed = below(60_000) as f64 - 30_000.0,
+                    1 => speed = 0.0,
+                    2 => v.value = below(50_000) as f64,
+                    3 => {
+                        let columns = 1 + below(20) as usize;
+                        v = View {
+                            page: 50.0 + below(1_100) as f64,
+                            time: v.time,
+                            value: v.value,
+                            ..view(ITEMS, columns, 0, 1)
+                        };
+                    }
+                    4 => v.scale = 1 + below(3) as i32,
+                    5 => v.time = v.time.saturating_sub(Duration::from_millis(below(300))),
+                    6 => {
+                        let x =
+                            [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0][below(4) as usize];
+                        let mut w = v;
+                        *[&mut w.value, &mut w.page, &mut w.upper][below(3) as usize] = x;
+                        run.g.set_view(&w);
+                        run.g.ruler();
+                        wrong += 1;
+                    }
+                    7 => {
+                        run.g.rest();
+                    }
+                    8 => {
+                        let start = below(ITEMS as u64 - 400) as usize;
+                        run.reload(ITEMS, start..start + below(400) as usize);
+                        v.value = run.g.at.value;
+                    }
+                    _ => {}
+                }
+                v.time += Duration::from_millis(ms);
+                v.value =
+                    (v.value + speed * ms as f64 / 1000.0).clamp(0.0, (v.upper - v.page).max(0.0));
+                run.g.set_view(&v);
+                run.plan(below(8) > 0);
+                for _ in 0..below(120).min(run.open.len() as u64) {
+                    // The first ones are the oldest: most answers come in order.
+                    let among = [4, run.open.len() as u64][below(2) as usize];
+                    let i = below(among.max(1)) as usize;
+                    let Some(&r) = run.open.get(i) else { continue };
+                    if below(10) > 0 {
+                        run.open.remove(i);
+                    }
+                    let stopped = run.stopped.contains(&r.1);
+                    late += usize::from(stopped && run.g.running(r.0, r.1));
+                    match below(20) {
+                        // A stopped request can stay with no answer.
+                        0..5 if stopped => {}
+                        0 => run.answer(r, Err("damaged".into())),
+                        5..12 if stopped => run.answer(r, Err("stop".into())),
+                        _ => run.answer(r, Ok(picture(r.0))),
+                    }
+                }
+                full += usize::from(run.g.thumbs.bytes > THUMB_BYTES - (700 << 10));
+            }
+            run.g.set_view(&v);
+            run.g.rest();
+            // The second plan has the cell data of the first one.
+            for _ in 0..2 {
+                run.plan(true);
+            }
+            let answer_all = |run: &mut Run| {
+                for r in std::mem::take(&mut run.open) {
+                    if !run.stopped.contains(&r.1) {
+                        run.answer(r, Ok(picture(r.0)));
+                    }
+                }
+            };
+            answer_all(&mut run);
+            let bytes: usize = run
+                .g
+                .thumbs
+                .map
+                .values()
+                .map(|s| s.thumb.pixels.len())
+                .sum();
+            assert_eq!(run.g.thumbs.bytes, bytes);
+            for pos in run.g.near.view.clone() {
+                let id = run.g.id(pos as u32).unwrap();
+                assert!(
+                    run.failed.contains(&id) || run.g.thumb(pos as u32).is_some(),
+                    "no picture at {pos}"
+                );
+            }
+            let view = run.g.near.view.clone();
+            let more = run.plan(true);
+            assert!(
+                more.requests
+                    .iter()
+                    .all(|r| !view.contains(&(r.1 as usize)))
+            );
+            answer_all(&mut run);
+            let last = run.plan(true);
+            // ponytail: a full store can drop a thumbnail outside the view again, so each plan asks for it. A rank with the
+            // order of the window is the upgrade.
+            assert!(
+                last.requests
+                    .iter()
+                    .all(|r| !small && !view.contains(&(r.1 as usize))),
+                "{last:?}"
+            );
+            assert!(last.pages.is_empty() && last.cancels.is_empty());
+        }
+        assert!(
+            full > 100 && late > 100 && wrong > 100,
+            "{full} {late} {wrong}"
+        );
+    }
+
+    /// PERF-001: a scroll with a steady speed asks one time for each thumbnail and stops no request, also when the
+    /// position is between two rows and the frames have different lengths.
+    #[test]
+    fn a_steady_scroll_asks_one_time_for_each_thumbnail() {
+        for (speed, up, height) in [
+            (1_000.0, false, 192),
+            (5_000.0, false, 192),
+            (5_000.0, true, 192),
+            (14_000.0, false, 210),
+        ] {
+            let mut g = Grid::new(entries(50_000));
+            let (mut asked, mut stopped, mut ms) = (Vec::new(), 0, 0);
+            // The answers come 2 frames later. At the highest speed, the thumbnails are so large that the store has no
+            // room for all rows ahead.
+            let mut wait = std::collections::VecDeque::from(vec![Vec::new(); 2]);
+            for frame in 0..400 {
+                ms += [7, 7, 14, 21][frame % 4];
+                let mut v = view(50_000, 27, 0, 12);
+                v.page += 25.0;
+                v.time = Duration::from_millis(ms);
+                let way = speed * ms as f64 / 1000.0;
+                v.value = if up { v.upper - v.page - way } else { way };
+                g.set_view(&v);
+                let mut now = Vec::new();
+                for _ in 0..2 {
+                    let p = g.plan();
+                    load(&mut g, &p);
+                    // The first frames have no speed yet.
+                    if frame > 40 {
+                        stopped += p.cancels.len();
+                    }
+                    asked.extend(p.requests.iter().map(|r| r.0));
+                    now.extend(p.requests);
+                }
+                wait.push_back(now);
+                for (id, _, _, request) in wait.pop_front().unwrap() {
+                    g.thumb_done(id, request, Ok(thumb(256 * height * 4)));
+                }
+            }
+            let one: HashSet<i64> = asked.iter().copied().collect();
+            assert_eq!(
+                (asked.len(), stopped),
+                (one.len(), 0),
+                "{speed} px/s, up {up}"
+            );
+        }
     }
 
     /// PERF-006: with large thumbnails, the view gets its pixels first and the total stays in the limit. The rows that
@@ -1598,6 +2524,40 @@ mod tests {
         .unwrap();
     }
 
+    /// PERF-001: a fast scroll that stops gives no new view. The model then asks for the cells in view without one.
+    #[test]
+    fn the_model_ends_a_fast_scroll() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let fake = Rc::new(Fake::default());
+            let m = GridModel::new(entries(100), fake.clone());
+            m.set_view(&view(100, 1, 0, 4));
+            m.plan_now();
+            m.page_loaded(0, Some((1000..1100).map(|id| row(id, 1, 0)).collect()));
+            for step in 0..=20 {
+                m.set_view(&View {
+                    time: Duration::from_millis(step as u64 * 10),
+                    ..view(100, 1, step, 4)
+                });
+            }
+            assert!(m.imp().grid.borrow().near.reach > 0, "control: a scroll");
+            let first = PathBuf::from("1020.jpg");
+            m.plan_now();
+            assert!(!fake.thumbs.borrow().contains(&first));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while !fake.thumbs.borrow().contains(&first) {
+                assert!(std::time::Instant::now() < end, "no request at rest");
+                ctx.iteration(false);
+            }
+            m.stop();
+            for t in fake.threads.take() {
+                t.join().unwrap();
+            }
+            while ctx.iteration(false) {}
+        })
+        .unwrap();
+    }
+
     /// A reload after an import: the list model tells the view of the new count, the running requests stop and the
     /// cells load their pages again. The thumbnail of an item stays with the item at its new position.
     #[test]
@@ -1631,7 +2591,7 @@ mod tests {
             }];
             new.extend(entries(2));
             m.reload(new);
-            assert_eq!(*changes.borrow(), [(0, 2, 3)]);
+            assert_eq!(*changes.borrow(), [(0, 0, 1)]);
             assert_eq!(m.n_items(), 3);
             assert_eq!(*fake.stopped.borrow(), [PathBuf::from("1000.jpg")]);
             assert_eq!(m.imp().grid.borrow().id(0), Some(999));
@@ -1651,6 +2611,220 @@ mod tests {
         .unwrap();
     }
 
+    /// A list that follows the signals of the model as GTK does has the new order after each reload, and at each signal it has
+    /// the count of items of the model. Each cell keeps the object of its item, and the signals are few. The orders
+    /// are random with a fixed seed: near places, far places, new items, no items, all items.
+    #[test]
+    fn a_list_that_follows_the_signals_has_the_new_order() {
+        let mut seed = 7u64;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let (mut signals, mut joins) = (0, 0);
+        for round in 0..300 {
+            // Items with the same time have the order of their ids.
+            let mut pool: Vec<Entry> = (0..1 + below(3000) as i64)
+                .map(|id| Entry {
+                    id,
+                    capture_ts: -id / 3 * 60,
+                })
+                .collect();
+            if round % 10 == 9 {
+                // Not a sorted list: the changes are still right.
+                pool.reverse();
+            }
+            let mut order = |keep: u64| -> Vec<Entry> {
+                let mut left: Vec<Entry> = pool
+                    .iter()
+                    .copied()
+                    .filter(|_| below(1000) < keep)
+                    .collect();
+                let cut = below(left.len() as u64 + 1) as usize;
+                let len = below(100) as usize;
+                left.drain(cut..(cut + len).min(left.len()));
+                left
+            };
+            let share = [0, 300, 990, 1000];
+            let (from, to) = (order(share[round % 4]), order(share[round / 4 % 4]));
+            let m = GridModel::new(from.clone(), Rc::new(Reentrant));
+            // The cells in a view and one cell far away.
+            let mut cells = Vec::new();
+            if let Some(last) = from.len().checked_sub(1) {
+                let start = below(from.len() as u64) as usize;
+                cells.extend((start..(start + 60).min(last)).chain([last]).map(|p| {
+                    let item = m.item_at(p as u32).unwrap();
+                    (from[p].id, item)
+                }));
+            }
+            // The list of GTK: the object of each cell, and the id of each other item.
+            let ids = |list: &[Entry]| list.iter().map(|e| e.id).collect::<Vec<_>>();
+            let mirror = Rc::new(RefCell::new(ids(&from)));
+            let count = Rc::new(Cell::new(0));
+            let (l, c, new) = (mirror.clone(), count.clone(), ids(&to));
+            m.connect_items_changed(move |m, pos, removed, added| {
+                let (pos, removed, added) = (pos as usize, removed as usize, added as usize);
+                let mut l = l.borrow_mut();
+                let more = (pos..pos + added).map(|p| {
+                    // The signals go from the start to the end, so a new item is at its last position.
+                    let item = m.item_at(p as u32).unwrap();
+                    assert_eq!(item.position() as usize, p);
+                    new[p]
+                });
+                let more: Vec<i64> = more.collect();
+                l.splice(pos..pos + removed, more);
+                assert_eq!(m.n_items() as usize, l.len());
+                // An item after the change has its new position, or it goes with a later signal.
+                if let Some(id) = l.get(pos + added) {
+                    let at = m.item_at((pos + added) as u32).unwrap().position();
+                    assert!(at == GONE || new[at as usize] == *id);
+                }
+                c.set(c.get() + 1);
+            });
+            m.reload(to.clone());
+            assert_eq!(*mirror.borrow(), ids(&to), "round {round}");
+            assert!(m.imp().step.borrow().is_none());
+            if from == to {
+                assert_eq!(count.get(), 0);
+            }
+            for (id, item) in &cells {
+                // Only a sorted list has each item in one place.
+                match to.iter().position(|e| e.id == *id) {
+                    Some(p) if round % 10 != 9 => {
+                        assert_eq!(item.position() as usize, p);
+                        assert_eq!(&m.item_at(p as u32).unwrap(), item);
+                    }
+                    None => assert_eq!(item.position(), GONE),
+                    _ => {}
+                }
+            }
+            // The changes before, between and after the cells, and the ones at the cells: these are at most some hundred
+            // positions, and each two signals have more than JOIN of them.
+            assert!(count.get() <= 16, "{} signals", count.get());
+            let all = changes(&from, &to).len();
+            signals += count.get();
+            joins += usize::from(all > count.get());
+        }
+        assert!(signals > 100 && joins > 100, "control: {signals}, {joins}");
+    }
+
+    /// The view goes with the first full row, so the plan after a reload asks for the cells of the new place. A view at the
+    /// top stays there.
+    #[test]
+    fn the_view_follows_a_new_order() {
+        let all = entries(1000);
+        // The view starts in the middle of the row 20, so its first full row is the row 21 with the item 210.
+        for (cut, value, now) in [
+            (0..30, 2050.0, 1750.0),
+            (900..1000, 2050.0, 2050.0),
+            (210..220, 2050.0, 2050.0),
+            // The next item that is left is at the position 210.
+            (205..400, 2050.0, 1950.0),
+            (0..5, 0.0, 0.0),
+            // The end of the library is nearer.
+            (100..990, 2050.0, 800.0),
+        ] {
+            let mut g = Grid::new(all.clone());
+            g.set_view(&View {
+                value,
+                ..view(1000, 10, 0, 3)
+            });
+            let mut new = all.clone();
+            new.drain(cut.clone());
+            let c = changes(&all, &new);
+            g.reload(new, &c);
+            assert_eq!(g.at.value, now, "{cut:?}");
+            let first = (now / 100.0) as usize * 10;
+            assert_eq!(g.near.view.start, first, "{cut:?}");
+            assert!(g.near.view.end <= g.len());
+        }
+        // An empty library has no place. The next items show from the top.
+        let mut g = Grid::new(all.clone());
+        g.set_view(&View {
+            value: 2050.0,
+            ..view(1000, 10, 0, 3)
+        });
+        g.reload(Vec::new(), &changes(&all, &[]));
+        g.reload(all.clone(), &changes(&[], &all));
+        assert_eq!((g.at.value, g.near.view.clone()), (0.0, 0..30));
+    }
+
+    /// VIEW-008: in the views with sections, the first full row stays at its place too, after a new order with other rows and
+    /// gaps above it.
+    #[test]
+    fn a_view_with_sections_follows_a_new_order() {
+        // 7 items each day, so each day has a row of 5 and a row of 2.
+        let all: Vec<Entry> = (0..700)
+            .map(|id| Entry {
+                id,
+                capture_ts: (1_000 - id / 7) * 86_400 + 700 - id,
+            })
+            .collect();
+        let cuts = [0..3, 0..70, 3..200, 205..230];
+        // The first item of a row. By month, the row has items of two days.
+        let views = [(Kind::Month, 209), (Kind::Day, 210)];
+        for ((split, at), cut) in views.into_iter().flat_map(|v| cuts.clone().map(|c| (v, c))) {
+            let kept = if cut.contains(&at) { 230 } else { at };
+            let mut g = Grid::new(all.clone());
+            g.split = Some(split);
+            let value = g.layout(5, 100.0).place(at).0 - 30.0;
+            g.set_view(&View {
+                value,
+                ..view(700, 5, 0, 3)
+            });
+            assert_eq!(
+                (g.layout.split, g.layout.first_full(value)),
+                (Some(split), at)
+            );
+            let mut new = all.clone();
+            new.drain(cut.clone());
+            let c = changes(&all, &new);
+            g.reload(new, &c);
+            assert_eq!(g.layout.split, Some(split), "{cut:?}");
+            let pos = g.entries.iter().position(|e| e.id == kept as i64).unwrap();
+            assert_eq!(
+                g.layout.place(pos).0 - g.at.value,
+                30.0,
+                "{split:?} {cut:?}"
+            );
+        }
+    }
+
+    /// VIEW-008: a change of the view and a new order keep the first full row, in both orders, with no layout between them.
+    #[test]
+    fn a_change_of_the_view_and_a_new_order_keep_the_place() {
+        // 10 items each day, so item 200 starts a row of 5 in each view.
+        let new: Vec<Entry> = (0..700)
+            .map(|id| Entry {
+                id,
+                capture_ts: (1_000 - id / 10) * 86_400 + 700 - id,
+            })
+            .collect();
+        let all = new[30..].to_vec();
+        for (from, to) in [(None, Some(Kind::Day)), (Some(Kind::Day), None)] {
+            for order_first in [true, false] {
+                let mut g = Grid::new(all.clone());
+                g.split = from;
+                let value = g.layout(5, 100.0).place(170).0 - 30.0;
+                g.set_view(&View {
+                    value,
+                    ..view(670, 5, 0, 3)
+                });
+                if !order_first {
+                    g.set_split(to);
+                }
+                g.reload(new.clone(), &changes(&all, &new));
+                if order_first {
+                    g.set_split(to);
+                }
+                let below = g.layout(5, 100.0).place(200).0 - g.at.value;
+                assert_eq!(below, 30.0, "{from:?} {to:?} {order_first}");
+            }
+        }
+    }
+
     /// PERF-006: a cell whose thumbnail went for the memory limit drops its pixels, also while the cell lives. Thus all
     /// cells together never hold more than the store. Control: the cell had the pixels before.
     #[test]
@@ -1666,7 +2840,7 @@ mod tests {
             // The farthest first: each new thumbnail pushes out a farther one.
             for (i, item) in items.iter().enumerate().rev() {
                 let id = 1000 + i as i64;
-                let request = m.imp().grid.borrow().inflight[&id].1;
+                let request = m.imp().grid.borrow().inflight[&id].number;
                 m.thumb_done(id, request, Ok(thumb(one)));
                 assert!(item.thumb().is_some());
                 let held: usize = items
@@ -1737,7 +2911,7 @@ mod tests {
                 Some(vec![row(1000, 2, 3), row(1001, 1, 0), row(1002, 1, 0)]),
             );
             let seen = seen.borrow();
-            for p in ["caption", "stacked", "burst", "label"] {
+            for p in ["stacked", "burst", "label"] {
                 assert!(seen.iter().any(|n| n == p), "no notify of {p}: {seen:?}");
             }
             assert_eq!(seen.last().map(String::as_str), Some("label"));
@@ -2097,13 +3271,117 @@ mod tests {
         let r = g.plan().requests;
         g.thumb_done(1000, r[0].3, Ok(thumb(4)));
         g.thumb_done(1001, r[1].3, Err("bad".into()));
-        let mut running = g.reload(entries(4)[1..].to_vec());
+        let new = entries(4)[1..].to_vec();
+        let c = changes(&g.entries, &new);
+        let mut running = g.reload(new, &c);
         running.sort_unstable();
         assert_eq!(running, [1002, 1003]);
         assert!(g.thumbs.map.contains_key(&1000) && g.failed.contains_key(&1001));
         assert_eq!(g.id(0), Some(1001));
         assert!(g.row(0).is_none(), "the pages went");
         assert_eq!(g.plan().pages.len(), 1);
+    }
+
+    /// VLT-021: the window shows an empty model after the locked view. The panel gets its text from the model.
+    #[test]
+    fn a_model_with_no_item_has_no_text_for_the_panel() {
+        let m = GridModel::new(Vec::new(), Rc::new(TrashFake::default()));
+        assert_eq!(
+            m.viewer_panel() + &m.viewer_label() + &m.viewer_message(),
+            ""
+        );
+    }
+
+    /// An Undo that ends after a lock of pictures: its order still has the locked item, so the grid does not take it.
+    /// Control: without a new order, the grid takes the one of the Undo.
+    #[test]
+    fn a_late_undo_does_not_show_a_locked_item() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            for locked in [false, true] {
+                let m = GridModel::new(entries(4), Rc::new(TrashFake::default()));
+                let done = || {
+                    Ok(Moved {
+                        done: vec![1000],
+                        failed: vec![],
+                    })
+                };
+                m.trash(&[0]);
+                assert!(!m.trash_done(false, done(), Some(entries(4)[1..].to_vec())));
+                m.undo_trash();
+                if locked {
+                    m.reload(entries(4)[2..].to_vec());
+                }
+                assert_eq!(m.trash_done(true, done(), Some(entries(4))), locked);
+                assert_eq!(m.n_items(), if locked { 2 } else { 4 });
+            }
+        })
+        .unwrap();
+    }
+
+    /// LIB-012: one trash or restore runs at a time, and a second one does nothing. A trash that moves nothing, or that ends
+    /// with an error, keeps the Undo of the one before, but its own toast has no Undo.
+    #[test]
+    fn one_trash_at_a_time_and_a_failed_one_keeps_the_undo() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let fake = Rc::new(TrashFake::default());
+            let m = GridModel::new(entries(4), fake.clone());
+            let calls = || fake.calls.borrow().len();
+            let done = |ids: &[i64]| {
+                Ok(Moved {
+                    done: ids.to_vec(),
+                    failed: vec![],
+                })
+            };
+            m.trash(&[0]);
+            assert!(m.trash_runs() && !m.can_undo());
+            m.trash(&[1]);
+            assert_eq!(calls(), 1, "a second trash");
+            m.trash_done(false, done(&[1000]), Some(entries(4)[1..].to_vec()));
+            assert!(m.can_undo() && m.toast_has_undo());
+
+            m.trash(&[0]);
+            m.undo_trash();
+            assert_eq!(calls(), 2, "an undo while a trash runs");
+            m.trash_done(false, Err("busy".into()), None);
+            assert!(m.can_undo() && !m.toast_has_undo());
+            m.trash(&[0]);
+            let failed = Moved {
+                done: vec![],
+                failed: vec![(1001, "busy".into())],
+            };
+            m.trash_done(false, Ok(failed), None);
+            assert!(m.can_undo() && !m.toast_has_undo());
+
+            m.undo_trash();
+            assert_eq!(fake.calls.borrow()[3], (vec![1000], true));
+            m.undo_trash();
+            m.trash(&[0]);
+            assert_eq!(calls(), 4, "a trash while a restore runs");
+            m.trash_done(true, done(&[1000]), Some(entries(4)));
+            assert!(!m.can_undo() && !m.toast_has_undo() && !m.trash_runs());
+
+            // The items that a restore leaves in the trash keep their Undo.
+            m.trash(&[0, 1]);
+            m.trash_done(false, done(&[1000, 1001]), Some(entries(4)[2..].to_vec()));
+            m.undo_trash();
+            m.trash_done(true, Err("busy".into()), None);
+            assert!(m.can_undo() && m.toast_has_undo(), "a failed restore");
+            m.undo_trash();
+            assert_eq!(fake.calls.borrow()[6], (vec![1000, 1001], true));
+            let part = Moved {
+                done: vec![1000],
+                failed: vec![(1001, "busy".into())],
+            };
+            m.trash_done(true, Ok(part), None);
+            assert!(m.can_undo() && m.toast_has_undo(), "a part");
+            m.undo_trash();
+            assert_eq!(fake.calls.borrow()[7], (vec![1001], true));
+            m.trash_done(true, done(&[1001]), Some(entries(4)));
+            assert!(!m.can_undo() && !m.toast_has_undo());
+        })
+        .unwrap();
     }
 
     /// The source of the trash test: it records each call and keeps the model.

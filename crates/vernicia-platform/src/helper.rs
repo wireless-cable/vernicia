@@ -2,11 +2,8 @@
 //! and starts a new helper after a crash, a hang, an error or `MAX_REQUESTS` (ARC-011, AD-5).
 
 use crate::channel::{ChannelError, Helper};
-use crate::outbuf::{OutBuf, SEALS, SealError, Sealed};
-use rustix::fs::{
-    FileType, FsWord, MemfdFlags, OFlags, PROC_SUPER_MAGIC, fcntl_add_seals, fcntl_getfl, fstat,
-    fstatfs, memfd_create,
-};
+use crate::outbuf::{InputBuf, OutBuf, SealError, Sealed, SealedInput};
+use rustix::fs::{FileType, FsWord, OFlags, PROC_SUPER_MAGIC, fcntl_getfl, fstat, fstatfs};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, pidfd_open, pidfd_send_signal, waitid,
 };
@@ -579,7 +576,7 @@ impl HelperProc {
         batch: Batch,
     ) -> Result<Result<Decoded, HelperError>, ProcError> {
         let Batch { op, srcs, outs } = batch;
-        let inputs: Vec<_> = srcs.iter().map(AsFd::as_fd).collect();
+        let inputs: Vec<_> = srcs.iter().map(SealedInput::as_fd).collect();
         let (checked, sealed) = self.request(op, &inputs, outs, DEADLINE)?;
         Ok(match checked.into_result() {
             Ok(Payload::Batch(sizes)) => Ok(Decoded { sizes, sealed }),
@@ -738,16 +735,23 @@ impl HelperProc {
 /// so one thread can do them while the helper works for another thread.
 pub struct Batch {
     op: Op,
-    srcs: Vec<OwnedFd>,
+    srcs: Vec<SealedInput>,
     outs: Vec<OutBuf>,
 }
 
 impl Batch {
-    /// The cached thumbnails `jpegs` (at most `MAX_BATCH`), each in a sealed read-only memfd, and for each an output
-    /// buffer of `edge` x `edge` RGBA8 pixels. The helper makes an image smaller, but not below `cover` pixels on a
-    /// side.
+    /// [`Batch::sealed`] for thumbnails of the cache.
     pub fn new(jpegs: &[&[u8]], edge: u32, cover: u32) -> Result<Batch, ProcError> {
-        let n = jpegs.len();
+        // One item above the limit is enough for the refusal.
+        let jpegs = jpegs.iter().take(MAX_BATCH + 1);
+        let srcs = jpegs.map(|j| sealed_input(j)).collect::<Result<_, _>>()?;
+        Self::sealed(srcs, edge, cover)
+    }
+
+    /// The sealed thumbnails `srcs` (at most `MAX_BATCH`), and for each an output buffer of `edge` x `edge` RGBA8 pixels. The
+    /// helper makes an image smaller, but not below `cover` pixels on a side.
+    fn sealed(srcs: Vec<SealedInput>, edge: u32, cover: u32) -> Result<Batch, ProcError> {
+        let n = srcs.len();
         // One item above the limit is enough for the refusal of `Bounded::new`, and each index fits in the `u8` of a slot.
         let items = (0..n.min(MAX_BATCH + 1))
             .map(|i| CachedItem {
@@ -764,16 +768,92 @@ impl Batch {
                 cover,
                 format: PixelFormat::Rgba8,
             },
-            srcs: jpegs
-                .iter()
-                .map(|j| sealed_input(j))
-                .collect::<io::Result<_>>()
-                .map_err(ProcError::Spawn)?,
+            srcs,
             outs: (0..n)
-                .map(|_| OutBuf::new(len))
+                .map(|_| {
+                    let out = OutBuf::new(len)?;
+                    // An image with sides of 4:3 that is less than 2 times too large for `cover`.
+                    out.reserve((u64::from(cover) * u64::from(cover)).saturating_mul(8));
+                    Ok(out)
+                })
                 .collect::<io::Result<_>>()
                 .map_err(ProcError::Spawn)?,
         })
+    }
+}
+
+/// A helper for the files of the locked view, and for nothing else (VLT-023). It has its own process, which starts for it
+/// and ends at its drop. It takes only a [`SealedInput`], and no other helper takes one: a helper that a locked picture
+/// took over cannot put its pixels into the output of a normal request, which goes to the thumbnail cache.
+///
+/// Store none of its output.
+pub struct PrivateHelper(HelperProc);
+
+impl PrivateHelper {
+    /// As [`HelperProc::new`]. True in `stop` ends each request. The lines of the helper go nowhere: a line can have text
+    /// of the locked picture.
+    pub fn new(program: &Path, stop: &Arc<AtomicBool>) -> io::Result<PrivateHelper> {
+        Self::start(program, &[], Self::no_log(), stop)
+    }
+
+    fn no_log() -> LogFactory {
+        Box::new(|| Box::new(|_| {}))
+    }
+
+    /// For the tests: the arguments of the test mode of the helper, and a sink for its lines in place of
+    /// the normal one.
+    #[cfg(feature = "it")]
+    pub fn with_args(
+        program: &Path,
+        args: &[&str],
+        log: Option<LogFactory>,
+        stop: &Arc<AtomicBool>,
+    ) -> io::Result<PrivateHelper> {
+        Self::start(program, args, log.unwrap_or_else(Self::no_log), stop)
+    }
+
+    /// For the tests: a request with no file, and the process of the helper after it.
+    #[cfg(feature = "it")]
+    pub fn ping(&mut self, deadline: Duration) -> (Result<Checked, ProcError>, Option<u32>) {
+        let r = self.0.request(Op::Ping, &[], vec![], deadline);
+        (r.map(|(c, _)| c), self.0.pid())
+    }
+
+    fn start(
+        program: &Path,
+        args: &[&str],
+        log: LogFactory,
+        stop: &Arc<AtomicBool>,
+    ) -> io::Result<PrivateHelper> {
+        let mut h = HelperProc::new(program, args, Role::Image, log)?;
+        h.stop = Arc::clone(stop);
+        Ok(PrivateHelper(h))
+    }
+
+    /// The images of the thumbnails `srcs`, as [`Batch::new`], [`HelperProc::decode_batch`] and [`Decoded::read`].
+    pub fn thumbs(
+        &mut self,
+        srcs: Vec<SealedInput>,
+        edge: u32,
+        cover: u32,
+    ) -> Result<BatchReply, ProcError> {
+        match self.0.decode_batch(Batch::sealed(srcs, edge, cover)?)? {
+            Ok(images) => images.read().map(Ok),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// As [`HelperProc::probe`].
+    pub fn probe(
+        &mut self,
+        file: &SealedInput,
+    ) -> Result<Result<vernicia_proto::ProbeInfo, HelperError>, ProcError> {
+        self.0.probe(file.as_fd())
+    }
+
+    /// As [`HelperProc::full`].
+    pub fn full(&mut self, file: &SealedInput, size: Size) -> Result<DecodedReply, ProcError> {
+        self.0.full(file.as_fd(), size)
     }
 }
 
@@ -868,22 +948,11 @@ pub fn set_helper_name() -> io::Result<()> {
     Ok(())
 }
 
-/// A memfd with `bytes`, sealed against each change, opened again read-only through `/proc/self/fd`: `request`
-/// accepts only a read-only input fd.
-fn sealed_input(bytes: &[u8]) -> io::Result<OwnedFd> {
-    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
-    let fd = match memfd_create("vernicia-in", flags | MemfdFlags::NOEXEC_SEAL) {
-        Err(rustix::io::Errno::INVAL) => memfd_create("vernicia-in", flags)?,
-        fd => fd?,
-    };
-    std::fs::File::from(fd.try_clone()?).write_all(bytes)?;
-    fcntl_add_seals(&fd, SEALS)?;
-    let link = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    Ok(rustix::fs::open(
-        link.as_str(),
-        OFlags::RDONLY | OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?)
+/// `bytes` as a sealed input.
+fn sealed_input(bytes: &[u8]) -> Result<SealedInput, ProcError> {
+    let mut buf = InputBuf::new(bytes.len() as u64).map_err(ProcError::Spawn)?;
+    buf.write_all(bytes).map_err(ProcError::Spawn)?;
+    buf.seal().map_err(ProcError::Seal)
 }
 
 impl Drop for HelperProc {

@@ -239,7 +239,7 @@ pub struct Moved {
 /// than [`FILES_MAX`], or when a file is not only of this item: a version of another item uses it, or its path is
 /// also the path of a sidecar row (for a file) or of a file row (for a sidecar). The query loads no path longer than
 /// 4096 bytes: `length` of a BLOB column reads only the record header.
-fn files(conn: &Connection, id: i64) -> Result<Result<Vec<PathBuf>, String>, Error> {
+pub(crate) fn files(conn: &Connection, id: i64) -> Result<Result<Vec<PathBuf>, String>, Error> {
     let mut stmt = conn
         .prepare_cached(&format!(
             "SELECT CASE WHEN length(f.rel_path) <= 4096 THEN f.rel_path END, \
@@ -503,6 +503,18 @@ fn lists(
     let reader = db.reader()?;
     let mut out = Vec::new();
     for &id in ids {
+        // The caller holds the lock of the trash, and no journal row comes without this lock.
+        let moves: bool = reader
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM vault_op WHERE item_id = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if moves {
+            failed.push((id, "This picture is in use. Try again.".into()));
+            continue;
+        }
         match files(&reader, id)? {
             Ok(paths) => out.push((id, paths)),
             Err(why) => failed.push((id, why)),

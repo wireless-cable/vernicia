@@ -30,7 +30,10 @@ sha2.workspace = true
 # The tests of tools/test-it.sh: no route, private HOME.
 it = []
 # The AT-SPI tests of tools/test-ui.sh. They need a private session bus and a virtual X server.
-uitest = ["dep:atspi"]
+uitest = ["dep:atspi", "locked-pictures"]
+# The commands of the locked pictures (section 21 of the requirements). It is off until a run on a real
+# desktop showed that the view closes at each signal.
+locked-pictures = []
 # The measuring hook of tools/test-perf.sh (src/perf.rs). It is off in each release build.
 perf = []
 

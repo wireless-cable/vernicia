@@ -195,6 +195,143 @@ pub(super) fn side_name(file: &OsStr, side: &OsStr, final_name: &OsStr) -> std::
     std::ffi::OsString::from_vec(out)
 }
 
+/// The library paths `olds` of the files of one item with the number `n` (LIB-013), and unchanged with 0. A sidecar
+/// follows the name of its file. A long name gets a shorter stem, so that its sidecar also fits into 255 bytes.
+pub(crate) fn numbered_group(olds: &[PathBuf], n: u32) -> Vec<PathBuf> {
+    if n == 0 {
+        return olds.to_vec();
+    }
+    let new = |name: &OsStr| {
+        let (stem, ext) = stem_ext(name.as_bytes());
+        // The dot, the number with its hyphen, and `.xmp`.
+        let rest = ext.map_or(0, |e| e.len() + 1) + 1 + n.to_string().len() + 4;
+        let mut end = stem.len().min(255usize.saturating_sub(rest)).max(1);
+        // Not inside a character of UTF-8.
+        while end > 1 && end < stem.len() && stem[end] & 0xc0 == 0x80 {
+            end -= 1;
+        }
+        let short = [&stem[..end], &name.as_bytes()[stem.len()..]].concat();
+        fsx::numbered(OsStr::from_bytes(&short), n)
+    };
+    let files: Vec<_> = olds.iter().filter(|p| !is_sidecar(p)).collect();
+    olds.iter()
+        .map(|old| {
+            let (dir, name) = fsx::split(old);
+            let of = |full: bool| {
+                files.iter().map(|f| fsx::split(f)).find(|(d, f)| {
+                    *d == dir
+                        && match full {
+                            true => name.as_bytes()[..name.len() - 4] == *f.as_bytes(),
+                            false => stem_ext(f.as_bytes()).0 == stem_ext(name.as_bytes()).0,
+                        }
+                })
+            };
+            let file = match is_sidecar(old) {
+                true => of(true).or_else(|| of(false)),
+                false => None,
+            };
+            dir.join(match file {
+                Some((_, f)) => side_name(f, name, &new(f)),
+                None => new(name),
+            })
+        })
+        .collect()
+}
+
+/// IMP-017: true when `rel` is `<file>.xmp` or `<stem>.xmp` of a file of `own`.
+pub(crate) fn is_side_name(rel: &Path, own: &[PathBuf]) -> bool {
+    let (dir, name) = fsx::split(rel);
+    is_sidecar(rel)
+        && own.iter().map(|o| fsx::split(o)).any(|(d, o)| {
+            let base = &name.as_bytes()[..name.len() - 4];
+            d == dir && (base == o.as_bytes() || base == stem_ext(o.as_bytes()).0)
+        })
+}
+
+/// The sidecars on the disk that no row gives to a file, for the files of one item.
+#[derive(Debug, Default)]
+pub(crate) struct Loose {
+    /// The sidecars of this item by the rules of IMP-017.
+    pub ours: Vec<PathBuf>,
+    /// The sidecars that can belong to this item or to another one, and the ones that are too large.
+    pub unclear: Vec<PathBuf>,
+}
+
+/// IMP-017: finds each sidecar next to the files `own` of one item that has no row, or a row without a file.
+/// `<file>.xmp` belongs to its file.
+/// `<stem>.xmp` belongs to the item only when each file with this stem in the folder is a file of the item. A name such
+/// as `<stem>_01.<ext>.xmp`, which darktable gives to a duplicate, has no file of its own, so it is not clear.
+pub(crate) fn loose_sidecars(
+    c: &rusqlite::Connection,
+    lib: std::os::fd::BorrowedFd<'_>,
+    own: &[PathBuf],
+) -> Result<Loose, (PathBuf, std::io::Error)> {
+    let mut dirs: BTreeMap<&Path, Vec<&[u8]>> = BTreeMap::new();
+    for p in own {
+        let (dir, name) = fsx::split(p);
+        dirs.entry(dir).or_default().push(name.as_bytes());
+    }
+    let mut out = Loose::default();
+    for (dir, own) in dirs {
+        let err = |e: rustix::io::Errno| (dir.to_owned(), e.into());
+        let fd = fsx::open_dirs(lib, dir, false).map_err(err)?;
+        let mut sides = Vec::new();
+        let mut media = Vec::new();
+        for e in rustix::fs::Dir::read_from(&fd).map_err(err)? {
+            let name = e.map_err(err)?.file_name().to_bytes().to_vec();
+            if name.starts_with(b".") {
+                continue;
+            }
+            match is_sidecar(Path::new(OsStr::from_bytes(&name))) {
+                true => sides.push(name),
+                false => media.push(name),
+            }
+        }
+        sides.sort_unstable();
+        for side in sides {
+            let base = &side[..side.len() - 4];
+            // The file itself can be gone after a stop.
+            let clear = if own.contains(&base) {
+                true
+            } else if media.iter().any(|m| m == base) {
+                continue;
+            } else if own.iter().any(|o| stem_ext(o).0 == base) {
+                media
+                    .iter()
+                    .filter(|m| stem_ext(m).0 == base)
+                    .all(|m| own.contains(&&m[..]))
+            } else {
+                let (stem, ext) = stem_ext(base);
+                let copy_of =
+                    |o: &&[u8]| (Some(stem_ext(o).0), stem_ext(o).1) == (export_short(stem), ext);
+                match own.iter().any(copy_of) {
+                    true => false,
+                    false => continue,
+                }
+            };
+            let rel = dir.join(OsStr::from_bytes(&side));
+            let sql = |e: super::Error| (rel.clone(), std::io::Error::other(e.text));
+            if super::has_owner(c, &rel).map_err(sql)? {
+                continue;
+            }
+            let st = rustix::fs::statat(
+                &fd,
+                OsStr::from_bytes(&side),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(err)?;
+            let regular = rustix::fs::FileType::from_raw_mode(st.st_mode)
+                == rustix::fs::FileType::RegularFile;
+            if clear && regular && st.st_size as u64 <= SIDECAR_MAX {
+                out.ours.push(rel);
+            } else {
+                out.unclear.push(rel);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// What the burst rule reads of one item: the camera, the capture time when known, and the frame values.
 #[derive(Debug, Clone)]
 pub(super) struct Shot {

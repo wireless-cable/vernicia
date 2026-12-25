@@ -23,7 +23,8 @@ Not built yet:
 
 ## Install
 
-You build vernicia from its source code. A package for Gentoo is planned. No system has a package yet.
+Gentoo has a package in the overlay [wireless-overlay](https://github.com/wireless-cable/wireless-overlay). The README of
+the overlay has the steps. On each other system, you build vernicia from its source code.
 
 1. Check your system. vernicia needs Linux 6.12 or later with Landlock turned on, because it opens photos only in a
    sandbox. The first command shows the version. The second command must show the word `landlock`.

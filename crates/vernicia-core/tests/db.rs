@@ -174,9 +174,12 @@ const SCHEMA: &[&str] = &[
     "burst_cover_check",
     "item_burst_check",
     "item_burst_frame",
+    "vault_op",
+    "vault_op_file",
+    "vault_clean",
 ];
 
-/// UT-LIB-004: a new library gets schema version 4 with each table, index and trigger, and no backup. The control:
+/// UT-LIB-004: a new library gets schema version 6 with each table, index and trigger, and no backup. The control:
 /// the file does not exist before the open.
 #[test]
 fn migration_from_empty() {
@@ -193,12 +196,12 @@ fn migration_from_empty() {
     for n in SCHEMA {
         assert!(names.iter().any(|x| x == n), "{n} is missing");
     }
-    assert_eq!(write(&db, |c| user_version(c).unwrap()), 4);
-    assert_eq!(latest(), 4);
+    assert_eq!(write(&db, |c| user_version(c).unwrap()), 6);
+    assert_eq!(latest(), 6);
     // A second open migrates nothing and makes no backup.
     drop(db);
     let db = open(&lib).expect("open again");
-    assert_eq!(write(&db, |c| user_version(c).unwrap()), 4);
+    assert_eq!(write(&db, |c| user_version(c).unwrap()), 6);
     assert!(!lib.join(DIR).join(db::BACKUP_DIR).exists());
 }
 
@@ -1858,8 +1861,8 @@ fn a_second_open_keeps_the_backup_of_the_first() {
     }
     let c = raw(&lib);
     c.execute_batch("BEGIN IMMEDIATE").unwrap();
-    c.execute_batch(MIGRATIONS[3]).unwrap();
-    c.pragma_update(None, "user_version", 4).unwrap();
+    c.execute_batch(&MIGRATIONS[3..].concat()).unwrap();
+    c.pragma_update(None, "user_version", latest()).unwrap();
     c.execute_batch("COMMIT").unwrap();
     lock.unlock().unwrap();
     second.join().unwrap().expect("the second open");
@@ -1932,6 +1935,204 @@ fn v3_library_migrates() {
     assert_eq!(user_version(&b).unwrap(), 3);
     assert_eq!(columns(&b), old);
     assert_eq!(all_rows(&b, &old), before);
+}
+
+/// LIB-004, VLT-002: a version 4 library migrates to the newest version. Its rows are the ones of the version 3 fixture
+/// and a video part, which only version 4 has. Each value of each table is the same. The new tables are empty. The backup has version 4 and the same rows. The control: before
+/// the open, the library has version 4 and no table for locked pictures.
+#[test]
+fn v4_library_migrates() {
+    let lib = library("v4-migration");
+    v3_library(&lib);
+    let mut c = raw(&lib);
+    db::migrate(&mut c, &lib.join(DIR), &MIGRATIONS[..4]).unwrap();
+    c.execute_batch(
+        "UPDATE file SET motion_offset = 1, motion_len = 16, motion_still_us = 5 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(user_version(&c).unwrap(), 4);
+    let old = columns(&c);
+    assert!(!old.iter().any(|(t, _)| t.starts_with("vault_")));
+    let before = all_rows(&c, &old);
+    drop(c);
+    drop(open(&lib).expect("open"));
+    let c = raw(&lib);
+    assert_eq!(user_version(&c).unwrap(), latest());
+    assert_eq!(all_rows(&c, &old), before);
+    for t in ["vault_op", "vault_op_file", "vault_clean"] {
+        assert_eq!(count(&c, &format!("SELECT count(*) FROM {t}")), 0);
+    }
+    let b = Connection::open(lib.join(DIR).join(db::BACKUP_DIR).join("vernicia-v4.db")).unwrap();
+    assert_eq!(user_version(&b).unwrap(), 4);
+    assert_eq!(all_rows(&b, &old), before);
+}
+
+/// VLT-003: version 6 makes the empty journal again. With a row in it, the migration stops, and the row stays.
+#[test]
+fn migration_6_stops_at_a_row_of_the_journal() {
+    for (n, rows) in [("empty", 0), ("row", 1)] {
+        let lib = library(&format!("journal-{n}"));
+        drop(open(&lib).expect("open"));
+        let c = raw(&lib);
+        c.execute_batch(&format!(
+            "DROP TABLE vault_op_file; DROP TABLE vault_op; DROP TABLE vault_clean; {} PRAGMA user_version = 5;",
+            include_str!("../src/db/0005_v5.sql")
+        ))
+        .unwrap();
+        if rows == 1 {
+            c.execute_batch("INSERT INTO vault_op VALUES (1, 'lock', 1, zeroblob(16), 'verified')")
+                .unwrap();
+        }
+        drop(c);
+        assert_eq!(open(&lib).is_ok(), rows == 0, "{n}");
+        let c = raw(&lib);
+        assert_eq!(
+            user_version(&c).unwrap(),
+            if rows == 0 { latest() } else { 5 }
+        );
+        assert_eq!(count(&c, "SELECT count(*) FROM vault_op"), rows);
+    }
+}
+
+/// VLT-003, B7: the CHECKs of the journal and of the clean list. The controls: the good rows of a lock and of an unlock.
+#[test]
+fn the_journal_of_locked_pictures_refuses_bad_rows() {
+    let lib = library("vault-checks");
+    let db = open(&lib).expect("open");
+    write(&db, |c| {
+        let mut n = 0;
+        let mut op = |values: &str| {
+            n += 1;
+            c.execute_batch(&format!(
+                "INSERT INTO vault_op (id, store_id, direction, item_id, step, slots_sha256) \
+                 VALUES ({n}, randomblob(16), {values})"
+            ))
+        };
+        for good in [
+            "'lock', 1, 'planned', NULL",
+            "'lock', 1, 'verified', NULL",
+            "'lock', 1, 'deleting', zeroblob(32)",
+            "'unlock', NULL, 'planned', zeroblob(32)",
+            "'unlock', NULL, 'planned', NULL",
+            "'unlock', 1, 'recorded', NULL",
+        ] {
+            op(good).unwrap();
+        }
+        for bad in [
+            "'lock', NULL, 'planned', NULL",
+            "'lock', 1, 'recorded', NULL",
+            "'unlock', 1, 'planned', NULL",
+            "'unlock', NULL, 'recorded', NULL",
+            "'unlock', 1, 'verified', NULL",
+            "'unlock', 1, 'deleting', NULL",
+            "'lock', 1, 'deleting', NULL",
+            "'lock', 1, 'verified', zeroblob(32)",
+            "'lock', 1, 'deleting', zeroblob(31)",
+            "'move', 1, 'planned', NULL",
+        ] {
+            let e = op(bad).expect_err(bad).to_string();
+            assert!(e.contains("CHECK constraint failed"), "{bad}: {e}");
+        }
+        let id = "INSERT INTO vault_op VALUES (99, 'lock', 1, zeroblob(15), 'planned', NULL)";
+        assert!(c.execute_batch(id).is_err());
+        let file = |values: &str| {
+            c.execute_batch(&format!("INSERT INTO vault_op_file VALUES (1, {values})"))
+        };
+        let (h, no) = ("zeroblob(32)", "NULL, NULL");
+        for good in [
+            format!("'m', NULL, {no}, {no}"),
+            format!("'t', NULL, {no}, 9, {h}"),
+            format!("'0', x'61', 0, {h}, {no}"),
+            format!("'12', x'61', 5, {h}, 9, {h}"),
+        ] {
+            file(&good).expect(&good);
+        }
+        for bad in [
+            // The part is not the end of a name in the store.
+            format!("'x', x'61', 5, {h}, {no}"),
+            format!("'', x'61', 5, {h}, {no}"),
+            format!("'-1', x'61', 5, {h}, {no}"),
+            format!("'01', x'61', 5, {h}, {no}"),
+            format!("'1/../2', x'61', 5, {h}, {no}"),
+            // A file of the item with no path, and a path of the metadata.
+            format!("'2', NULL, 5, {h}, {no}"),
+            format!("'2', x'', 5, {h}, {no}"),
+            format!("'2', zeroblob(4097), 5, {h}, {no}"),
+            format!("'m', x'61', 5, {h}, {no}"),
+            // One value of a pair, and a wrong length.
+            format!("'2', x'61', 5, NULL, {no}"),
+            format!("'2', x'61', NULL, {h}, {no}"),
+            format!("'2', x'61', -1, {h}, {no}"),
+            format!("'2', x'61', 5, zeroblob(31), {no}"),
+            format!("'2', x'61', 5, {h}, 9, NULL"),
+            format!("'2', x'61', 5, {h}, NULL, {h}"),
+            format!("'2', x'61', 5, {h}, 0, {h}"),
+        ] {
+            let e = file(&bad).expect_err(&bad).to_string();
+            assert!(e.contains("constraint failed"), "{bad}: {e}");
+        }
+        // The files of an item go with its row.
+        c.execute_batch("DELETE FROM vault_op WHERE id = 1")
+            .unwrap();
+        assert_eq!(count(c, "SELECT count(*) FROM vault_op_file"), 0);
+        c.execute_batch("INSERT INTO vault_clean VALUES (zeroblob(32))")
+            .unwrap();
+        assert!(
+            c.execute_batch("INSERT INTO vault_clean VALUES (zeroblob(31))")
+                .is_err()
+        );
+    });
+}
+
+/// LIB-044: an edit of the rating or of a mark writes nothing into the index, and the search finds the item as before.
+/// The control: an edit of a title, of a description and of tags changes the index and the result.
+#[test]
+fn only_an_edit_of_a_text_changes_the_index() {
+    let lib = library("edit-index");
+    let db = open(&lib).expect("open");
+    write(&db, |c| {
+        let id = add_item(c, "a.jpg", 0, None);
+        let edit = |c: &mut Connection, e: Edit| {
+            assert!(
+                apply_edit(c, id, &e, Origin::Owner, None)
+                    .unwrap()
+                    .is_some()
+            );
+        };
+        let index = |c: &Connection| all_rows(c, &columns_of_index(c));
+        let hits = |c: &Connection| {
+            ["harbour", "sunset", "boat", "jpg"].map(|w| {
+                count(
+                    c,
+                    &format!("SELECT count(*) FROM item_fts WHERE item_fts MATCH '{w}'"),
+                )
+            })
+        };
+        let mut before = index(c);
+        for (e, found) in [
+            (Edit::Title(Some("Harbour".into())), [1, 0, 0, 1]),
+            (Edit::Description(Some("Sunset".into())), [1, 1, 0, 1]),
+            (Edit::Tags(vec!["Boat".into()]), [1, 1, 1, 1]),
+        ] {
+            edit(c, e);
+            assert_ne!(index(c), before);
+            assert_eq!(hits(c), found);
+            before = index(c);
+        }
+        for e in [Edit::Rating(4), Edit::Favourite(true), Edit::Hidden(true)] {
+            edit(c, e);
+            assert_eq!(index(c), before);
+            assert_eq!(hits(c), [1; 4]);
+        }
+        edit(c, Edit::Title(None));
+        assert_eq!(hits(c), [0, 1, 1, 1]);
+    });
+}
+
+fn columns_of_index(c: &Connection) -> Vec<(String, String)> {
+    let mut all = columns(c);
+    all.retain(|(t, _)| t.starts_with("item_fts_"));
+    all
 }
 
 /// LIB-047, B7: the CHECKs of the video part, for an INSERT and for an UPDATE of a file of 1000 bytes. The controls:
@@ -2141,6 +2342,17 @@ fn free_space_child() {
             .join("vernicia-v1.db")
             .exists()
     );
+    // VLT-010: the work before the first picture lock needs space for the `-wal`. The control: without the large file, it
+    // runs.
+    let db = open(&small).expect("open again");
+    let no = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let large = fs_root.join("large");
+    fs::write(&large, vec![1; 20 << 20]).unwrap();
+    let e = db.drop_old_text(&no).expect_err("no space");
+    assert_eq!(e.kind, Kind::Full, "{e}");
+    fs::remove_file(&large).unwrap();
+    assert!(db.drop_old_text(&no).expect("the work"));
+    drop(db);
     // 24 MiB in use: the backup needs 24 MiB and 64 MiB spare, and the file system has less than 60 MiB free.
     let big = fs_root.join("big");
     v1_library(&big, 4096, 24);

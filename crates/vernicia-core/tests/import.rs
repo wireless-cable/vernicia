@@ -6258,9 +6258,9 @@ fn an_import_does_not_start_during_a_recovery() {
     go.send(()).unwrap();
     let rec = recovery.join().unwrap().unwrap();
     let why = r.stopped.clone().unwrap_or_default();
-    assert!(why.contains("finishes an old import"), "{r:#?}");
+    assert!(why.contains("works with this library now"), "{r:#?}");
     let why = adopt.stopped.clone().unwrap_or_default();
-    assert!(why.contains("finishes an old import"), "{adopt:#?}");
+    assert!(why.contains("works with this library now"), "{adopt:#?}");
     assert_eq!(library_files(&other).len(), 1);
     assert_eq!(rec.finished, 1, "{rec:?}");
     let adopt = run(&db, request(&d.lib, Mode::Adopt));

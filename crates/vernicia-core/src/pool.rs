@@ -176,6 +176,15 @@ impl Pool {
     }
 }
 
+/// Gives the calling thread the lowest CPU class, for long work in the background. The I/O class of Linux follows it. The
+/// thread never gets its old class back, so call it only on a thread of its own.
+pub fn lowest_priority() {
+    // For Linux, the process id 0 is the calling thread.
+    if let Err(e) = rustix::process::setpriority_process(None, 19) {
+        log(Level::Debug, "pool", &format!("no low priority: {e}"));
+    }
+}
+
 /// The CPU count of `std::thread::available_parallelism`, or 1 CPU when it fails.
 pub fn system_cpus() -> NonZero<usize> {
     std::thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN)

@@ -1,0 +1,71 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The settings dialog (SET-007). The order of the choices is the one of the lists in `vernicia_core::settings`.
+Adw.PreferencesWindow dialog {
+  title: _("Preferences");
+  modal: true;
+  destroy-with-parent: true;
+  search-enabled: false;
+  default-width: 520;
+  default-height: 460;
+
+  Adw.PreferencesPage {
+    Adw.PreferencesGroup {
+      title: _("Library");
+
+      Adw.ComboRow ruler_style {
+        title: _("Date Ruler");
+
+        model: StringList {
+          strings [
+            _("Ruler"),
+            _("Calendar"),
+            _("Timeline"),
+            _("Month Bands"),
+          ]
+        };
+      }
+
+      Adw.ComboRow grid_view {
+        title: _("Rows");
+
+        model: StringList {
+          strings [
+            _("Continuous"),
+            _("Separated by Month"),
+            _("Separated by Date"),
+          ]
+        };
+      }
+    }
+
+    Adw.PreferencesGroup {
+      title: _("Pictures");
+
+      Adw.ComboRow transition {
+        title: _("Change of the Picture");
+
+        model: StringList {
+          strings [
+            _("Slide"),
+            _("Fade"),
+          ]
+        };
+      }
+
+      Adw.ComboRow transition_ms {
+        title: _("Speed of the Transitions");
+
+        model: StringList {
+          strings [
+            _("Fast (120 ms)"),
+            _("Normal (180 ms)"),
+            _("Slow (250 ms)"),
+            _("Off"),
+          ]
+        };
+      }
+    }
+  }
+}

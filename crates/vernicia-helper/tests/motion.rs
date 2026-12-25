@@ -1,11 +1,21 @@
 //! The request `Motion` (LIB-047) through `HelperProc` and the real sandboxed helper. With the feature `it`: a helper
 //! that sends a hostile reply, crashes or hangs.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Seek, SeekFrom};
-use std::os::fd::AsFd;
+use std::num::NonZero;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use vernicia_core::db::Db;
+use vernicia_core::import::{self, MediaKind, Probe, ProbeError};
+use vernicia_core::pool::Pool;
+use vernicia_core::thumbs;
+use vernicia_core::vault::Key;
+use vernicia_core::vault::moves;
+use vernicia_core::vault::slots::{FreePassword, new_lock, prepare_library};
 use vernicia_platform::helper::{DEADLINE, HelperProc, ProcError};
 use vernicia_proto::{Motion, Role};
 use vernicia_testkit::fixtures::{
@@ -49,6 +59,98 @@ fn photo(before: &str) -> (Vec<u8>, Motion) {
         still_us: Some(1_500_000),
     };
     (file, part)
+}
+
+/// The real helper for the import and the thumbnails.
+struct Helper(std::sync::Mutex<HelperProc>);
+
+impl vernicia_core::import::Media for Helper {
+    fn probe(&self, file: &File) -> Result<Probe, ProbeError> {
+        let mut h = self.0.lock().unwrap();
+        let info = h.probe(file.as_fd()).unwrap().unwrap();
+        let motion = motion(&mut h, file, DEADLINE).unwrap();
+        Ok(Probe {
+            kind: MediaKind::Photo,
+            format: "image".into(),
+            phash: None,
+            subsec_ms: None,
+            burst_id: None,
+            seq_no: None,
+            info,
+            motion,
+        })
+    }
+}
+
+impl thumbs::Generator for Helper {
+    fn thumb(
+        &mut self,
+        file: BorrowedFd<'_>,
+        edge: u32,
+    ) -> Result<thumbs::Thumb, thumbs::GenError> {
+        let (jpeg, phash) = self.0.lock().unwrap().thumb(file, edge).unwrap().unwrap();
+        Ok(thumbs::Thumb { jpeg, phash })
+    }
+}
+
+/// LIB-047, VLT-001, VLT-004: a live picture of a Samsung phone goes through the import with the real helper, into a
+/// picture lock and out again. It keeps its bytes with the video part, and the position of the part in its row.
+#[test]
+fn a_live_picture_goes_into_a_lock_and_back() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("live-lock");
+    let _ = fs::remove_dir_all(&root);
+    let (lib, src) = (root.join("lib"), root.join("src"));
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    let (bytes, part) = photo("");
+    fs::write(src.join("live.jpg"), &bytes).unwrap();
+    let db = Arc::new(Db::open_at(&lib, &root.join("state")).unwrap());
+    let helper = || Helper(slot(&[]).into());
+    let pool = Arc::new(Pool::with_helpers(vec![helper()]).unwrap());
+    let cache = thumbs::Thumbs::open(&root.join("cache"), thumbs::DEFAULT_CAP, pool).unwrap();
+    // As the program does at each open: it stores the id.
+    cache.set_place(thumbs::Place::new(&lib, &db.library_id().unwrap()));
+    let jobs = Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap());
+    let req = import::Request::new(&src, import::folder_id(&src), import::Mode::Copy);
+    let r = import::start(db.clone(), jobs, Arc::new(helper()), req, None);
+    assert_eq!(r.unwrap().wait().counts().imported, 1);
+    // The path, and the video part.
+    let row = || {
+        let c = db.reader().unwrap();
+        c.query_row(
+            "SELECT v.item_id, CAST(f.rel_path AS TEXT), f.motion_offset, f.motion_len, f.motion_still_us \
+             FROM file f JOIN version v ON v.file_id = f.id",
+            [],
+            |r| {
+                let part = Motion::Part {
+                    offset: r.get::<_, i64>(2)? as u64,
+                    len: r.get::<_, i64>(3)? as u64,
+                    still_us: r.get(4)?,
+                };
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, part))
+            },
+        )
+    };
+    let (item, rel, found) = row().unwrap();
+    assert_eq!(found, part);
+    let dotv = File::open(lib.join(".vernicia")).unwrap();
+    let no = Arc::new(AtomicBool::new(false));
+    let free = FreePassword::check(None, String::from("the live password").into(), &no).unwrap();
+    let prepare = || prepare_library(&db, &cache, &no);
+    let opened = new_lock(dotv.as_fd(), &Key::generate(), free, &prepare, &no)
+        .unwrap()
+        .opened;
+    let stop = moves::Stop::default();
+    let m = moves::lock(&db, &cache, &opened, &[item], &stop);
+    assert_eq!(m.done.len(), 1, "{m:?}");
+    assert!(!lib.join(&rel).exists());
+    assert!(row().is_err(), "no row");
+    let m = moves::unlock(&db, &cache, &opened.key, &[m.done[0].1], &stop);
+    assert_eq!(m.done.len(), 1, "{m:?}");
+    let (_, now, found) = row().unwrap();
+    assert_eq!((now, found), (rel.clone(), part));
+    assert_eq!(fs::read(lib.join(rel)).unwrap(), bytes);
+    let _ = fs::remove_dir_all(&root);
 }
 
 /// The sandboxed helper finds the part, also in a packet near the size of a segment with thousands of attributes.

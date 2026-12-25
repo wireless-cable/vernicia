@@ -4,6 +4,8 @@
 @define-color vernicia_status_bg @headerbar_bg_color;
 @define-color vernicia_error_bg @error_bg_color;
 @define-color vernicia_error_fg @error_fg_color;
+@define-color vernicia_locked_bg @warning_bg_color;
+@define-color vernicia_locked_fg @warning_fg_color;
 
 .status-line {
   background-color: @vernicia_status_bg;
@@ -18,34 +20,117 @@
   border-spacing: 1em;
 }
 
-/* The library grid. A cell has a fixed size, so each row of cells has the same height. The picture has 0.25em around it.
-   Its top margin also has the line of the date (1.5em), also in a cell with no date. The picture draws its `color` when
-   it has no thumbnail. */
+/* The library grid. The picture draws its `color` when it has no thumbnail. src/thumb.rs sets the size of a cell and the
+   gap between the pictures: at most scales of the display, only a size in steps of 4 pixels gives equal gaps. */
 @define-color vernicia_placeholder_bg alpha(@view_fg_color, 0.08);
 @define-color vernicia_mark_bg alpha(@window_bg_color, 0.8);
 
 .grid-thumb {
-  min-width: 10em;
-  min-height: 10em;
-  margin: 1.75em 0.25em 0.25em;
   color: @vernicia_placeholder_bg;
 }
 
-.grid-date {
+/* The full date next to the ruler during its drag. */
+.grid-ruler-date {
   font-weight: bold;
-  min-height: 1.5em;
-  margin: 0.25em 0.25em 0;
+  padding: 0.3em 0.6em;
+  margin: 0 0.3em;
+  border-radius: 0.4em;
+}
+
+/* The colors of the date ruler. */
+.grid-ruler-accent {
+  color: @accent_color;
+}
+
+.grid-ruler-block {
+  color: @accent_bg_color;
+}
+
+.grid-ruler-block-text {
+  color: @accent_fg_color;
+}
+
+/* The background of the page of the viewer. */
+.viewer-motion {
+  color: @window_bg_color;
+}
+
+/* The lines of the dates are under the grid view. The area has the background. */
+.library-grid {
+  background: none;
+}
+
+/* The gap is too small to show a state. Thus the state is on the picture: the accent color shines through a selected
+   picture and is a frame on it. The focus is a line in the text color around the cell, over the frame. */
+.library-grid > child {
+  padding: 0;
+  border-radius: 0;
+  transition: none;
+}
+
+.library-grid > child:hover .grid-thumb {
+  filter: brightness(1.12);
+}
+
+.library-grid > child:selected {
+  background-color: @accent_bg_color;
+  outline: 0.2em solid @accent_bg_color;
+  outline-offset: -0.2em;
+}
+
+.library-grid > child:selected .grid-thumb {
+  opacity: 0.7;
+}
+
+.library-grid > child:focus-visible {
+  outline: 0.2em solid @view_fg_color;
+  outline-offset: -0.2em;
+}
+
+/* Both states show: the focus line at the edge, and the frame of the selection inside it. */
+.library-grid > child:selected:focus-visible .grid-thumb {
+  outline: 0.2em solid @accent_bg_color;
+  outline-offset: -0.4em;
 }
 
 .grid-marks {
   background-color: @vernicia_mark_bg;
   border-radius: 0.3em;
   padding: 0.15em;
-  margin: 0.55em;
+  margin: 0.45em;
   border-spacing: 0.2em;
 }
 
 /* The import dialog. */
 .import-box {
   padding: 1em;
+}
+
+/* What belongs to a radio button of the recovery page. */
+.vault-choice {
+  margin-left: 2em;
+}
+
+/* The limits page: the rows look like text on the background of the dialog. */
+.vault-limits {
+  background: none;
+}
+
+.vault-limits > row {
+  padding: 0.2em 0.5em;
+}
+
+.vault-limits > row.limits-heading {
+  padding-top: 0.8em;
+}
+
+/* The button at the top of the window while locked pictures show. */
+.locked-view-button {
+  background-color: @vernicia_locked_bg;
+  color: @vernicia_locked_fg;
+  font-weight: bold;
+}
+
+.locked-view-button:hover {
+  filter: brightness(1.08);
 }

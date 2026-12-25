@@ -4,6 +4,9 @@
 //! events from the device event controller of the AT-SPI registry.
 #![cfg(feature = "uitest")]
 
+#[path = "ui/vault.rs"]
+mod vault;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -532,11 +535,12 @@ fn the_opening_page_tells_about_a_migration() {
     let lib = empty_library(&home);
     let dir = lib.join(DIR);
     let db = Db::open_at(&lib, &home.path("state")).unwrap();
-    // The reverse of migration 4. The open compares the schema with the schema of version 3.
+    // The reverse of migrations 6, 5 and 4. The open compares the schema with the schema of version 3.
     db.writer()
         .call(|c| {
             c.execute_batch(
-                "ALTER TABLE file DROP COLUMN motion_still_us; ALTER TABLE file DROP COLUMN motion_len; \
+                "DROP TABLE vault_op_file; DROP TABLE vault_op; DROP TABLE vault_clean; \
+                 ALTER TABLE file DROP COLUMN motion_still_us; ALTER TABLE file DROP COLUMN motion_len; \
                  ALTER TABLE file DROP COLUMN motion_offset; PRAGMA user_version = 3;",
             )
         })
@@ -1113,15 +1117,7 @@ fn the_grid_shows_the_library_with_thumbnails() {
         })
         .await;
         assert_eq!(got, want);
-        // VIEW-001: the date shows once for each day.
         let nodes = app_tree(&a11y).await;
-        for date in ["2024-05-17", "2024-05-16"] {
-            let n = nodes
-                .iter()
-                .filter(|n| n.name == date && n.role == Role::Label)
-                .count();
-            assert_eq!(n, 1, "{date}");
-        }
         find(&nodes, "No items selected", Role::Label);
 
         // VIEW-002: Home selects the first cell, Shift+Right twice adds two cells.
@@ -1153,7 +1149,7 @@ fn the_grid_shows_the_library_with_thumbnails() {
             has(n, "3 items selected", Role::Label).then_some(())
         })
         .await;
-        // UI-004: a screen reader gets the name, the selection and the focus of each cell, with and without a date.
+        // UI-004: a screen reader gets the name, the selection and the focus of each cell.
         let mut table = Vec::new();
         for n in app_tree(&a11y).await {
             if n.role == Role::TableCell {
@@ -1167,12 +1163,12 @@ fn the_grid_shows_the_library_with_thumbnails() {
         }
         table.sort();
         let cell = |name: &str, selected, focused| (name.to_owned(), selected, focused);
-        let burst = "2024-05-17 Photo, 2024-05-17, burst of 3 frames Burst";
+        let burst = "Photo, 2024-05-17, burst of 3 frames Burst";
         let stack = "Photo, 2024-05-17, stack of 2 versions More than one version";
         let want = [
-            cell("2024-05-16 Photo, 2024-05-16", false, false),
-            cell(burst, true, false),
+            cell("Photo, 2024-05-16", false, false),
             cell("Photo, 2024-05-17", true, true),
+            cell(burst, true, false),
             cell(stack, true, false),
         ];
         assert_eq!(table, want);
@@ -1369,6 +1365,22 @@ async fn press(a11y: &AccessibilityConnection, name: &str, role: Role) {
         action.do_action(0).await.unwrap(),
         "{name} refused its action"
     );
+}
+
+/// Clicks the middle of a widget with the mouse. The window is at the place 0, 0 of the screen: Xvfb has no window manager.
+async fn click(a11y: &AccessibilityConnection, name: &str, role: Role) {
+    let nodes = app_tree(a11y).await;
+    let place = find(&nodes, name, role).proxy.proxies().await.unwrap();
+    let place = place.component().await.unwrap();
+    let place = place.get_extents(atspi::CoordType::Window).await.unwrap();
+    let (x, y) = (place.0 + place.2 / 2, place.1 + place.3 / 2);
+    let mouse = DeviceEventControllerProxy::new(a11y.connection());
+    let mouse = mouse.await.unwrap();
+    // The pointer goes back to the middle of the screen, where Xvfb starts it. With no window manager, only a window under
+    // the pointer gets the keys, and the dialogs of the next tests are in the middle.
+    for (x, y, event) in [(x, y, "abs"), (x, y, "b1c"), (640, 512, "abs")] {
+        mouse.generate_mouse_event(x, y, event).await.unwrap();
+    }
 }
 
 /// The name of the first label that starts with `prefix`.
@@ -2070,13 +2082,8 @@ fn delete_moves_a_photo_to_the_trash_and_undo_brings_it_back() {
         keys.generate_keyboard_event(DELETE, "", KeySynthType::Pressrelease)
             .await
             .unwrap();
-        // VIEW-001: the first cell of the day has the date, also when it is another cell than before.
-        let dates = |n: &[Node<'_>]| {
-            let date = |n: &&Node<'_>| n.name == "2024-05-17" && n.role == Role::Label;
-            n.iter().filter(date).count()
-        };
-        wait_for(&a11y, "one cell with the date and the Undo button", |n| {
-            (cells(n).len() == 1 && dates(n) == 1 && has(n, "Undo", Role::Button)).then_some(())
+        wait_for(&a11y, "one cell and the Undo button", |n| {
+            (cells(n).len() == 1 && has(n, "Undo", Role::Button)).then_some(())
         })
         .await;
         assert!(!lib.join(rel).exists());
@@ -2091,8 +2098,8 @@ fn delete_moves_a_photo_to_the_trash_and_undo_brings_it_back() {
             .await
             .unwrap();
         assert!(undo.do_action(0).await.unwrap());
-        wait_for(&a11y, "two cells again and one date", |n| {
-            (cells(n).len() == 2 && dates(n) == 1).then_some(())
+        wait_for(&a11y, "two cells again", |n| {
+            (cells(n).len() == 2).then_some(())
         })
         .await;
     });
@@ -2940,10 +2947,15 @@ mod key {
     pub const ESCAPE: i32 = 9;
     pub const TAB: i32 = 23;
     pub const RETURN: i32 = 36;
+    pub const CONTROL_L: i32 = 37;
     pub const SHIFT_L: i32 = 50;
+    pub const COMMA: i32 = 59;
+    pub const ALT_L: i32 = 64;
     pub const F10: i32 = 76;
     pub const HOME: i32 = 110;
     pub const RIGHT: i32 = 114;
+    pub const END: i32 = 115;
+    pub const DOWN: i32 = 116;
     pub const DELETE: i32 = 119;
 }
 
@@ -3118,6 +3130,505 @@ fn ten_items_selected_with_shift_go_to_the_trash() {
     assert!(library_bytes(&lib) == before, "a file changed or is gone");
 }
 
+/// LIB-012: a second Delete or a key repeat never moves a photo that the user did not choose. Each case ends with the last
+/// photo in the trash too, so the second Delete had its time. A case gives the photos in the trash.
+#[test]
+fn a_second_delete_takes_only_chosen_photos() {
+    let cases: [(&str, &[&str]); 16] = [
+        // Shift goes from the photo that the viewer showed last, and after a trash from the photo with the focus.
+        ("next, next, close, Shift+Right", &["02.jpg", "03.jpg"]),
+        ("trash, Shift+Right", &["00.jpg", "02.jpg"]),
+        // The viewer closes on another photo than the one of its open: only this photo is selected then.
+        ("next, close", &["01.jpg"]),
+        ("next, close at once", &["01.jpg"]),
+        ("next, close with the mouse", &["01.jpg"]),
+        ("next, close with the button", &["01.jpg"]),
+        ("3 selected, next, close", &["03.jpg"]),
+        // On the same photo, the selection stays.
+        ("3 selected, close", &["00.jpg", "01.jpg", "02.jpg"]),
+        ("grid", &["00.jpg"]),
+        ("key repeat", &["00.jpg"]),
+        ("viewer", &["01.jpg"]),
+        ("viewer, 3 selected", &["03.jpg"]),
+        ("undo", &[]),
+        // The selection stays at an import, and the label shows it.
+        ("import", &["00.jpg"]),
+        ("viewer, import", &[]),
+        ("one photo cannot move, undo", &[]),
+    ];
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let got = cases.map(|(case, _)| (case, second_delete(case)));
+    let got = got.each_ref().map(|(c, g)| (*c, g.as_slice()));
+    let want = cases.map(|(c, w)| (c, w.iter().map(|w| w.to_string()).collect::<Vec<_>>()));
+    let want = want.each_ref().map(|(c, w)| (*c, w.as_slice()));
+    assert_eq!(got, want);
+}
+
+/// Runs one case of [`a_second_delete_takes_only_chosen_photos`].
+fn second_delete(case: &str) -> Vec<String> {
+    use vernicia_testkit::library::{Shot, make};
+    let home = Home::new("ui-second-delete");
+    let lib = home.path("lib");
+    let names = ["00.jpg", "01.jpg", "02.jpg", "03.jpg", "04.jpg"];
+    // One day for each photo, the newest first.
+    let shots: Vec<Shot> = (0..)
+        .zip(names)
+        .map(|(i, name)| Shot {
+            name,
+            capture: (19_860 - i) * 86_400,
+            seed: i as u32,
+            burst: None,
+        })
+        .collect();
+    make(&lib, &home.path("src"), &home.path("state"), &shots);
+    save_library(&home, &lib.canonicalize().unwrap());
+    let locked = lib.join("2024/05/16");
+    let mut lock = None;
+    assert!(locked.join("01.jpg").is_file());
+    let trashed = || trashed(&lib);
+    let _app = home.start();
+    block_on(async {
+        let a11y = &connect().await;
+        let keys = Keys::new(a11y).await;
+        let count = async |n: usize| {
+            let what = format!("{case}: {n} cells");
+            wait_for(a11y, &what, |nodes| (cells(nodes).len() == n).then_some(())).await
+        };
+        let selected = async |text: &str| {
+            wait_for(a11y, &format!("{case}: {text}"), |n| {
+                has(n, text, Role::Label).then_some(())
+            })
+            .await
+        };
+        // Opens the photo with the focus and goes to the next one, `name`.
+        let view_next = async |name: &str| {
+            keys.press(36).await;
+            wait_for(a11y, "the viewer", |n| {
+                let open = |n: &Node<'_>| n.role == Role::Image && n.name.contains(".jpg");
+                n.iter().any(open).then_some(())
+            })
+            .await;
+            keys.press(key::RIGHT).await;
+            wait_for(a11y, name, |n| {
+                let shows = |n: &Node<'_>| n.role == Role::Image && n.name.contains(name);
+                n.iter().any(shows).then_some(())
+            })
+            .await;
+        };
+        count(5).await;
+        keys.press(key::HOME).await;
+        selected("1 item selected").await;
+        let more = match case {
+            "viewer, 3 selected" | "3 selected, next, close" | "3 selected, close" => 2,
+            "one photo cannot move, undo" => 1,
+            _ => 0,
+        };
+        if more > 0 {
+            keys.send(key::SHIFT_L, "", KeySynthType::Press).await;
+            for _ in 0..more {
+                keys.press(key::RIGHT).await;
+            }
+            keys.send(key::SHIFT_L, "", KeySynthType::Release).await;
+            selected(&format!("{} items selected", more + 1)).await;
+        }
+        let mut left = 4;
+        let shift_right = async || {
+            keys.send(key::SHIFT_L, "", KeySynthType::Press).await;
+            keys.press(key::RIGHT).await;
+            keys.send(key::SHIFT_L, "", KeySynthType::Release).await;
+        };
+        match case {
+            "next, next, close, Shift+Right" => {
+                view_next("01.jpg").await;
+                keys.press(key::RIGHT).await;
+                keys.press(key::ESCAPE).await;
+                count(5).await;
+                shift_right().await;
+                wait_for(a11y, "a wider selection", |n| {
+                    (!has(n, "1 item selected", Role::Label)).then_some(())
+                })
+                .await;
+            }
+            "trash, Shift+Right" => {
+                keys.send(key::CONTROL_L, "", KeySynthType::Press).await;
+                keys.press(key::RIGHT).await;
+                keys.press(key::RIGHT).await;
+                keys.send(key::CONTROL_L, "", KeySynthType::Release).await;
+                keys.press(key::DELETE).await;
+                count(4).await;
+                shift_right().await;
+                selected("1 item selected").await;
+            }
+            "next, close at once" => {
+                // The keys come faster than the transitions.
+                for code in [key::RETURN, key::RIGHT, key::ESCAPE] {
+                    keys.press(code).await;
+                }
+            }
+            "next, close" | "3 selected, next, close" => {
+                let shown = ["01.jpg", "03.jpg"][usize::from(more > 0)];
+                view_next(shown).await;
+                keys.press(key::ESCAPE).await;
+                count(5).await;
+                selected("1 item selected").await;
+            }
+            "next, close with the mouse" | "next, close with the button" => {
+                view_next("01.jpg").await;
+                if case.ends_with("mouse") {
+                    click(a11y, "Back to the Grid", Role::Button).await;
+                } else {
+                    press(a11y, "Back to the Grid", Role::Button).await;
+                }
+                count(5).await;
+            }
+            "3 selected, close" => {
+                keys.press(key::RETURN).await;
+                wait_for(a11y, "the viewer", |n| {
+                    let open = |n: &Node<'_>| n.role == Role::Image && n.name.contains("02.jpg");
+                    n.iter().any(open).then_some(())
+                })
+                .await;
+                keys.press(key::ESCAPE).await;
+                count(5).await;
+                selected("3 items selected").await;
+            }
+            "grid" => {
+                keys.press(key::DELETE).await;
+                count(4).await;
+            }
+            "key repeat" => {
+                keys.press(key::DELETE).await;
+                keys.press(key::DELETE).await;
+                // End counts only after the new order.
+                count(4).await;
+            }
+            "viewer" => {
+                view_next("01.jpg").await;
+                keys.press(key::DELETE).await;
+                count(4).await;
+            }
+            "viewer, 3 selected" => {
+                view_next("03.jpg").await;
+                keys.press(key::DELETE).await;
+                count(4).await;
+            }
+            "undo" => {
+                keys.press(key::DELETE).await;
+                count(4).await;
+                press(a11y, "Undo", Role::Button).await;
+                count(5).await;
+                left = 5;
+            }
+            "import" | "viewer, import" => {
+                if case == "viewer, import" {
+                    view_next("01.jpg").await;
+                }
+                import_one(a11y, &home, 9).await;
+                count(6).await;
+                present(&home, a11y).await;
+                left = 6;
+            }
+            "one photo cannot move, undo" => {
+                lock = Some(Locked::new(&locked));
+                keys.press(key::DELETE).await;
+                count(4).await;
+            }
+            _ => unreachable!(),
+        }
+        // The second Delete, and then the last photo as the end of the case.
+        keys.press(key::DELETE).await;
+        if case == "import" {
+            count(5).await;
+        }
+        if case.contains("close") || case.contains("Shift") {
+            let gone = match case {
+                "3 selected, close" => 3,
+                "next, next, close, Shift+Right" | "trash, Shift+Right" => 2,
+                _ => 1,
+            };
+            count(5 - gone).await;
+        }
+        keys.press(key::END).await;
+        selected("1 item selected").await;
+        let last = if left == 6 { "a.jpg" } else { "04.jpg" };
+        if case == "one photo cannot move, undo" {
+            // The second Delete tried no photo again, so Undo still has the photo that moved.
+            press(a11y, "Undo", Role::Button).await;
+            count(5).await;
+        }
+        let end = Instant::now() + DEADLINE;
+        while !trashed().iter().any(|n| n == last) {
+            assert!(Instant::now() < end, "{case}: {:?}", trashed());
+            keys.press(key::DELETE).await;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        drop(lock);
+        let mut names = trashed();
+        names.retain(|n| n != last);
+        names
+    })
+}
+
+/// Three photos of three days, `00.jpg` first in the grid, in a library that the next start opens.
+fn three_photos(home: &Home) -> PathBuf {
+    photos_of(home, [19_860, 19_859, 19_858])
+}
+
+fn photos_of(home: &Home, days: [i64; 3]) -> PathBuf {
+    use vernicia_testkit::library::{Shot, make};
+    let lib = home.path("lib");
+    let shot = |i: u32, name| Shot {
+        name,
+        capture: days[i as usize] * 86_400,
+        seed: i,
+        burst: None,
+    };
+    let shots = [shot(0, "00.jpg"), shot(1, "01.jpg"), shot(2, "02.jpg")];
+    make(&lib, &home.path("src"), &home.path("state"), &shots);
+    save_library(home, &lib.canonicalize().unwrap());
+    lib
+}
+
+/// A folder that refuses each change until the drop, also when the test fails: the next run removes the folder.
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(dir: &Path) -> Self {
+        let lock = Self(dir.into());
+        lock.set(0o555);
+        lock
+    }
+
+    fn set(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, PermissionsExt::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.set(0o755);
+    }
+}
+
+/// The names of the photos in the trash of `lib`.
+fn trashed(lib: &Path) -> Vec<String> {
+    let files = library_bytes(&lib.join(".vernicia/trash"));
+    let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    let mut names: Vec<String> = files.keys().map(name).collect();
+    names.sort();
+    names
+}
+
+/// LIB-012: Delete works only on the photos that the window shows. In each case, the first photo is selected, and the
+/// session ends after the key: the close waits for the trash. The cases that go back are the control.
+#[test]
+fn delete_works_only_on_what_the_window_shows() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let cases: [(&str, &[&str]); 12] = [
+        ("preferences", &[]),
+        ("preferences, back", &["00.jpg"]),
+        ("viewer, preferences", &[]),
+        // The next photo does not come behind the dialog.
+        ("viewer, preferences, back", &["00.jpg"]),
+        // The button Undo and its action restore no photo behind the dialog.
+        ("trash, preferences", &["00.jpg"]),
+        ("map", &[]),
+        ("map, back", &["00.jpg"]),
+        ("viewer, map", &[]),
+        // The key Right on the map page does not go to the next photo of the viewer.
+        ("viewer, map, back", &["00.jpg"]),
+        ("lost", &[]),
+        ("import", &[]),
+        ("import, back", &["00.jpg"]),
+    ];
+    let got = cases.map(|(case, _)| (case, delete_at(case)));
+    assert_eq!(
+        got,
+        cases.map(|(c, w)| (c, w.iter().map(|w| w.to_string()).collect()))
+    );
+}
+
+/// Runs one case of [`delete_works_only_on_what_the_window_shows`]. Gives the photos in the trash.
+fn delete_at(case: &str) -> Vec<String> {
+    let home = Home::new("ui-delete-at");
+    let lib = three_photos(&home);
+    let mut app = home.start();
+    block_on(async {
+        let a11y = &connect().await;
+        let keys = Keys::new(a11y).await;
+        let alt = async |code| {
+            keys.send(key::ALT_L, "", KeySynthType::Press).await;
+            keys.press(code).await;
+            keys.send(key::ALT_L, "", KeySynthType::Release).await;
+        };
+        wait_for(a11y, "3 cells", |n| (cells(n).len() == 3).then_some(())).await;
+        keys.press(key::HOME).await;
+        wait_for(a11y, "one selected cell", |n| {
+            has(n, "1 item selected", Role::Label).then_some(())
+        })
+        .await;
+        let shows = |n: &[Node<'_>], name: &str| {
+            n.iter()
+                .any(|n| n.role == Role::Image && n.name.contains(name))
+        };
+        if case.starts_with("viewer") {
+            keys.press(key::RETURN).await;
+            wait_for(a11y, "the viewer", |n| shows(n, "00.jpg").then_some(())).await;
+        }
+        if case.contains("trash") {
+            keys.press(key::DELETE).await;
+            wait_for(a11y, "two cells", |n| {
+                (cells(n).len() == 2 && has(n, "Undo", Role::Button)).then_some(())
+            })
+            .await;
+        }
+        if case.contains("preferences") {
+            open_preferences(a11y, &keys).await;
+            keys.press(key::RIGHT).await;
+            for action in ["trash", "undo-trash", "viewer-next", "viewer-close"] {
+                let args = [action, "[]", "@a{sv} {}"];
+                gdbus(BUS_WINDOW, "org.gtk.Actions.Activate", &args);
+            }
+            keys.press(key::DELETE).await;
+            focused(a11y).await;
+        }
+        if case.contains("map") {
+            alt(12).await;
+            wait_for_page(a11y, "Map", MAP_TEXT).await;
+            keys.press(key::RIGHT).await;
+        }
+        if case == "lost" {
+            let other = home.path("other/.vernicia");
+            std::fs::create_dir_all(&other).unwrap();
+            // With one child only, the dialog completes the path to this child.
+            std::fs::create_dir(home.path("other/photos")).unwrap();
+            std::fs::write(other.join("vernicia.db"), [7; 9000]).unwrap();
+            keys.press(key::F10).await;
+            wait_for_focused(a11y, Role::MenuItem).await;
+            keys.press(key::DOWN).await;
+            keys.press(key::RETURN).await;
+            let title = "Choose the Library Folder";
+            choose_in_dialog(a11y, &keys, title, other.parent().unwrap()).await;
+            wait_for(a11y, "the offer", |n| {
+                has(n, "Make a New Database", Role::Button).then_some(())
+            })
+            .await;
+            present(&home, a11y).await;
+        }
+        if case.starts_with("import") {
+            let src = home.path("new");
+            std::fs::create_dir_all(&src).unwrap();
+            let photo = fixture_photo(9, 90, "2024:05:01 12:00:00", None);
+            std::fs::write(src.join("a.jpg"), photo).unwrap();
+            open_in_app(&home, &[&src]);
+            wait_for_window(a11y, "Import").await;
+        }
+        match case {
+            "map, back" | "viewer, map, back" => {
+                alt(10).await;
+                let photo = |n: &[Node<'_>]| shows(n, "00.jpg") || cells(n).len() == 3;
+                wait_for(a11y, "the photos again", |n| photo(n).then_some(())).await;
+            }
+            "preferences, back" | "viewer, preferences, back" => {
+                keys.press(key::ESCAPE).await;
+                wait_for(a11y, "no dialog", |n| {
+                    (!has(n, "Date Ruler", Role::ComboBox)).then_some(())
+                })
+                .await;
+                present(&home, a11y).await;
+            }
+            "import, back" => {
+                press(a11y, "Cancel", Role::Button).await;
+                wait_for(a11y, "no dialog", |n| {
+                    (!has(n, "Import", Role::Button)).then_some(())
+                })
+                .await;
+                present(&home, a11y).await;
+            }
+            _ => {}
+        }
+        if case != "trash, preferences" {
+            keys.press(key::DELETE).await;
+        }
+        if case == "import" {
+            // The session bus reaches the actions of the window behind the dialog.
+            let args = ["trash", "[]", "@a{sv} {}"];
+            gdbus(BUS_WINDOW, "org.gtk.Actions.Activate", &args);
+        }
+        if case.ends_with("back") {
+            wait_for(a11y, "two cells", |n| (cells(n).len() == 2).then_some(())).await;
+        }
+        // The answer comes after the key event.
+        focused(a11y).await;
+        quit_action();
+    });
+    wait_end(&mut app, DEADLINE);
+    trashed(&lib)
+}
+
+/// LIB-012: the button Undo restores the photos of its own message. A new trash takes the message before it away. A
+/// trash that moves nothing keeps the Undo of the trash before it, and the message with this Undo comes back.
+#[test]
+fn undo_restores_the_photos_of_its_message() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-undo-message");
+    let lib = three_photos(&home);
+    let locked = lib.join("2024/05/15");
+    assert!(locked.join("02.jpg").is_file());
+    let _app = home.start();
+    block_on(async {
+        let a11y = &connect().await;
+        let keys = Keys::new(a11y).await;
+        let delete_first = async |more: usize, left: usize| {
+            wait_for(a11y, "the cells", |n| {
+                (cells(n).len() == left + more + 1).then_some(())
+            })
+            .await;
+            keys.press(key::HOME).await;
+            keys.send(key::SHIFT_L, "", KeySynthType::Press).await;
+            for _ in 0..more {
+                keys.press(key::RIGHT).await;
+            }
+            keys.send(key::SHIFT_L, "", KeySynthType::Release).await;
+            let text = ["1 item selected", "2 items selected"][more];
+            wait_for(a11y, text, |n| has(n, text, Role::Label).then_some(())).await;
+            keys.press(key::DELETE).await;
+        };
+        let message = async |text: &str, undo: bool| {
+            wait_for(a11y, text, |n| {
+                let shows = n
+                    .iter()
+                    .any(|n| n.role == Role::Label && n.name.starts_with(text));
+                (shows && has(n, "Undo", Role::Button) == undo).then_some(())
+            })
+            .await;
+        };
+        delete_first(0, 2).await;
+        message("1 item moved to the trash", true).await;
+        press(a11y, "Undo", Role::Button).await;
+        message("1 item restored", false).await;
+        assert_eq!(trashed(&lib), [""; 0]);
+
+        delete_first(1, 1).await;
+        message("2 items moved to the trash", true).await;
+        let lock = Locked::new(&locked);
+        delete_first(0, 0).await;
+        message("1 item did not move", false).await;
+        drop(lock);
+        message("2 items moved to the trash", true).await;
+        // This message goes away for the next one.
+        delete_first(0, 0).await;
+        message("1 item moved to the trash", true).await;
+        press(a11y, "Undo", Role::Button).await;
+        message("1 item restored", false).await;
+        assert_eq!(trashed(&lib), ["00.jpg", "01.jpg"]);
+    });
+}
+
 /// Types the path of the folder `dir` into the folder dialog `title` of GTK and chooses it. The slash opens the text
 /// field of the dialog.
 async fn choose_in_dialog(
@@ -3126,13 +3637,38 @@ async fn choose_in_dialog(
     title: &str,
     dir: &Path,
 ) {
+    type_in_dialog(a11y, keys, title, dir, dir).await;
+}
+
+/// Types `path` into the file dialog `title` of GTK, and chooses it when the dialog has `want`.
+async fn type_in_dialog(
+    a11y: &AccessibilityConnection,
+    keys: &Keys<'_>,
+    title: &str,
+    path: &Path,
+    want: &Path,
+) {
     wait_for_window(a11y, title).await;
-    let path = dir.to_str().unwrap();
-    keys.text(path).await;
-    wait_for(a11y, "the path in the dialog", |n| {
-        n.iter().any(|n| n.role == Role::Text).then_some(())
-    })
-    .await;
+    keys.text(path.to_str().unwrap()).await;
+    let path = want.to_str().unwrap();
+    // The events of a long path take time. The dialog completes the path when the folder has one child only.
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let mut texts = Vec::new();
+        for n in app_tree(a11y).await {
+            if n.role == Role::Text
+                && let Ok(p) = n.proxy.proxies().await
+                && let Ok(t) = p.text().await
+            {
+                texts.extend(t.get_text(0, -1).await);
+            }
+        }
+        if texts.iter().any(|t| t.trim_end_matches('/') == path) {
+            break;
+        }
+        assert!(Instant::now() < end, "the dialog has no {path}: {texts:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     keys.press(key::RETURN).await;
 }
 
@@ -3209,7 +3745,7 @@ fn the_keyboard_chooses_a_folder_imports_and_views() {
         })
         .await;
         present(&home, &a11y).await;
-        keys.tab_to(&a11y, "2024-05-01 Photo, 2024-05-01", Role::TableCell)
+        keys.tab_to(&a11y, "Photo, 2024-05-01", Role::TableCell)
             .await;
         keys.press(key::HOME).await;
         wait_for(&a11y, "one selected cell", |n| {
@@ -3353,10 +3889,10 @@ fn the_items_of_the_main_menu_have_names() {
         for _ in 0..2 {
             present(&home, &a11y).await;
             keys.press(key::F10).await;
-            let mut names = wait_for(&a11y, "three menu items", |n| {
+            let mut names = wait_for(&a11y, "six menu items", |n| {
                 let items = n.iter().filter(|n| n.role == Role::MenuItem);
                 let names: Vec<String> = items.map(|n| n.name.clone()).collect();
-                (names.len() == 3).then_some(names)
+                (names.len() == 6).then_some(names)
             })
             .await;
             names.sort();
@@ -3365,7 +3901,10 @@ fn the_items_of_the_main_menu_have_names() {
                 [
                     "Change Library Folder…",
                     "Import a Folder…",
-                    "Move to Trash"
+                    "Lock the Selected Pictures…",
+                    "Move to Trash",
+                    "Open Locked Pictures…",
+                    "Preferences"
                 ]
             );
             keys.press(key::ESCAPE).await;
@@ -3375,4 +3914,134 @@ fn the_items_of_the_main_menu_have_names() {
             .await;
         }
     });
+}
+
+/// The tops of the three cells on the screen, sorted.
+async fn tops(a11y: &AccessibilityConnection) -> Vec<i32> {
+    let mut tops = Vec::new();
+    for n in app_tree(a11y).await {
+        if n.role == Role::TableCell {
+            let place = n.proxy.proxies().await.unwrap().component().await.unwrap();
+            let place = place.get_extents(atspi::CoordType::Window).await.unwrap();
+            tops.push(place.1);
+        }
+    }
+    tops.sort_unstable();
+    tops
+}
+
+/// IT-SET-007: the settings dialog opens with its key, each choice has a name, and the keyboard changes each one. The
+/// continuous view shows at once: the three photos are in one row. Then the view by month shows: the photo of the second
+/// month has its own row. After a restart, it still shows, and the dialog has the last choices. Then the view by date
+/// comes back. Control: before the change, the default view shows each of the three dates in its own row.
+#[test]
+fn the_look_changes_at_once_and_survives_a_restart() {
+    use vernicia_core::settings::{GridView, RulerStyle, Transition, load};
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-preferences");
+    // 2024-05-02, 2024-05-01 and 2024-04-30.
+    photos_of(&home, [19_845, 19_844, 19_843]);
+    // Each row of the dialog, the key that takes another choice in its list, and the text of that choice.
+    let rows = [
+        ("Date Ruler", key::HOME, "Ruler"),
+        ("Rows", key::HOME, "Continuous"),
+        ("Change of the Picture", key::END, "Fade"),
+        ("Speed of the Transitions", key::END, "Off"),
+    ];
+    let app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        three_cells(&a11y).await;
+        three_rows(&a11y).await;
+        let keys = Keys::new(&a11y).await;
+        open_preferences(&a11y, &keys).await;
+        for (name, to, choice) in rows {
+            choose(&a11y, &keys, name, to, choice).await;
+        }
+        one_row(&a11y).await;
+        choose(&a11y, &keys, "Rows", key::DOWN, "Separated by Month").await;
+        two_rows(&a11y).await;
+        // The dialog shows each change before the file has it.
+        let end = Instant::now() + DEADLINE;
+        loop {
+            let s = load(&home.settings()).settings;
+            let have = (s.ruler_style, s.grid_view, s.transition, s.transition_ms);
+            if have == (RulerStyle::Ruler, GridView::ByMonth, Transition::Fade, 0) {
+                break;
+            }
+            assert!(Instant::now() < end, "the file has {have:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    drop(app);
+    let _app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        three_cells(&a11y).await;
+        two_rows(&a11y).await;
+        let keys = Keys::new(&a11y).await;
+        open_preferences(&a11y, &keys).await;
+        wait_for(&a11y, "the last choices", |n| {
+            let texts = ["Ruler", "Separated by Month", "Fade", "Off"];
+            texts.iter().all(|t| has(n, t, Role::Label)).then_some(())
+        })
+        .await;
+        choose(&a11y, &keys, "Rows", key::END, "Separated by Date").await;
+        three_rows(&a11y).await;
+    });
+}
+
+/// Takes the choice `choice` with the key `to` in the list of the row `name` of the settings dialog.
+async fn choose(
+    a11y: &AccessibilityConnection,
+    keys: &Keys<'_>,
+    name: &str,
+    to: i32,
+    choice: &str,
+) {
+    keys.tab_to(a11y, name, Role::ComboBox).await;
+    keys.press(key::RETURN).await;
+    wait_for_focused(a11y, Role::ListItem).await;
+    keys.press(to).await;
+    keys.press(key::RETURN).await;
+    wait_for(a11y, choice, |n| has(n, choice, Role::Label).then_some(())).await;
+}
+
+async fn three_cells(a11y: &AccessibilityConnection) {
+    wait_for(a11y, "3 cells", |n| (cells(n).len() == 3).then_some(())).await;
+}
+
+/// Waits until each of three cells has its own row.
+async fn three_rows(a11y: &AccessibilityConnection) {
+    wait_for_tops(a11y, "three rows", |t| t[0] < t[1] && t[1] < t[2]).await;
+}
+
+/// Waits until the third of three cells is alone in the second row.
+async fn two_rows(a11y: &AccessibilityConnection) {
+    wait_for_tops(a11y, "two rows", |t| t[0] == t[1] && t[1] < t[2]).await;
+}
+
+async fn one_row(a11y: &AccessibilityConnection) {
+    wait_for_tops(a11y, "one row", |t| t[0] == t[2]).await;
+}
+
+async fn wait_for_tops(a11y: &AccessibilityConnection, what: &str, is: impl Fn(&[i32]) -> bool) {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let t = tops(a11y).await;
+        if t.len() == 3 && is(&t) {
+            return;
+        }
+        assert!(Instant::now() < end, "no {what}: {t:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Opens the settings dialog with its key.
+async fn open_preferences(a11y: &AccessibilityConnection, keys: &Keys<'_>) {
+    keys.send(key::CONTROL_L, "", KeySynthType::Press).await;
+    keys.press(key::COMMA).await;
+    keys.send(key::CONTROL_L, "", KeySynthType::Release).await;
+    wait_for_window(a11y, "Preferences").await;
 }

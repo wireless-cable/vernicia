@@ -213,6 +213,11 @@ impl Widgets {
         }
     }
 
+    /// True while the import dialog is over the main window.
+    pub fn is_open(&self) -> bool {
+        self.dialog.is_visible()
+    }
+
     /// The main window closed. The dialog is a window of its own.
     pub(crate) fn destroy(&self) {
         self.dialog.destroy();
@@ -301,6 +306,10 @@ pub(crate) fn bind(app: &Rc<App>) {
     window.add_controller(drop);
 
     let a = app.clone();
+    app.import_ui
+        .dialog
+        .connect_visible_notify(move |_| crate::set_actions(&a));
+    let a = app.clone();
     app.import_ui.dialog.connect_close_request(move |_| {
         a.importer.borrow_mut().close();
         glib::Propagation::Proceed
@@ -373,6 +382,13 @@ fn sort(app: &Rc<App>, items: Vec<Option<PathBuf>>) {
 
 /// Gives `s` to the import view model. The library open calls it again with the sources that waited for it.
 pub(crate) fn propose(app: &Rc<App>, s: Sources) {
+    if app.vault.busy() {
+        app.main
+            .borrow_mut()
+            .push_error(vernicia_viewmodel::vault::import_refused());
+        show(app);
+        return;
+    }
     if let Some(e) = vm::ignored_message(s.ignored) {
         app.main.borrow_mut().push_error(e);
     }
@@ -555,6 +571,8 @@ fn reload(app: &Rc<App>, t: &Target) {
             .as_ref()
             .is_some_and(|t| Arc::ptr_eq(&t.db, &db));
         drop_off(db);
+        // The close of the locked view reads the order again.
+        let same = same && !a.vault.in_view();
         if let (true, Ok(Ok(entries)), Some(model)) = (same, entries, current(&a)) {
             model.reload(entries);
         }
