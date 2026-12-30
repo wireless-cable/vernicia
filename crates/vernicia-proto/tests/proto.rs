@@ -52,6 +52,7 @@ fn hello(layers: &[Layer]) -> Reply {
         role: Role::Image,
         layers: Bounded::new(layers.to_vec()).unwrap(),
         landlock_abi: 6,
+        threads: 1,
     }))
 }
 
@@ -81,10 +82,17 @@ fn probe() -> ProbeInfo {
             width: 1920,
             height: 1080,
         }),
+        raw: false,
         subsec_ms: Some(123),
         burst_id: Some("4F2A1C3E-0B7D-4E21-9A35-6C8D2F1E0A47".into()),
         seq_no: Some(1),
+        single_shot: false,
         body_serial: Some("R5CW1234567".into()),
+        video: Some(Video {
+            duration_ms: Some(MAX_DURATION_MS),
+            utc: Some(1_700_000_000),
+            codec: Some("hvc1".into()),
+        }),
     }
 }
 
@@ -181,6 +189,7 @@ fn cases() -> Vec<(Op, Reply, Vec<u64>)> {
             Op::Full {
                 file: f,
                 format: rgba,
+                preview: false,
                 out,
             },
             ok(Payload::Pixels(S10)),
@@ -293,7 +302,7 @@ fn ut_motion_role() {
         check_as(Op::Motion { file: FdSlot(0) }, &reply, role, &[])
     };
     assert_eq!(check(Role::Image), Ok(()));
-    for role in [Role::Heif, Role::Video, Role::Ai] {
+    for role in [Role::Video, Role::Ai] {
         assert_eq!(check(role), Err(Error::Role), "{role:?}");
     }
 }
@@ -492,6 +501,7 @@ fn ut_buf_count() {
     let full = Op::Full {
         file: FdSlot(0),
         format: PixelFormat::Rgba8,
+        preview: false,
         out: FdSlot(1),
     };
     let px = ok(Payload::Pixels(S10));
@@ -594,6 +604,7 @@ fn ut_dims() {
     let full = |format| Op::Full {
         file: FdSlot(0),
         format,
+        preview: false,
         out: FdSlot(1),
     };
     let px = |width, height| ok(Payload::Pixels(Size { width, height }));
@@ -643,6 +654,7 @@ fn ut_buffer_size() {
     let full = |format| Op::Full {
         file: FdSlot(0),
         format,
+        preview: false,
         out: FdSlot(1),
     };
     let px = ok(Payload::Pixels(S10));
@@ -1469,4 +1481,111 @@ fn ut_probe_burst_fields() {
             assert!(!id_ok(&bad), "{bad:?}");
         }
     }
+}
+
+/// MED-031: `check_reply` refuses a video with a length, a time or an identifier outside its limits, and `sanitize`
+/// drops only the bad value. Control: the value at the limit passes.
+#[test]
+fn limits_of_a_video() {
+    let req = Request {
+        seq: 1,
+        op: Op::Probe { file: FdSlot(0) },
+    };
+    let check = |p: ProbeInfo| {
+        let reply = Reply {
+            seq: 1,
+            ..ok(Payload::Probe(Box::new(p)))
+        };
+        check_reply(&req, &encode(&reply).unwrap(), Role::Image, &[]).map(drop)
+    };
+    let good = probe();
+    assert_eq!(check(good.clone()), Ok(()));
+    // No file is a video and a RAW file.
+    let both = ProbeInfo {
+        raw: true,
+        ..good.clone()
+    };
+    assert_eq!(check(both.clone()), Err(Error::WrongPayload));
+    let raw = ProbeInfo {
+        video: None,
+        ..both
+    };
+    assert_eq!(check(raw), Ok(()));
+    type Edit = fn(&mut Video);
+    let cases: [(Edit, Error); 5] = [
+        (
+            |v| v.duration_ms = Some(MAX_DURATION_MS + 1),
+            Error::Duration,
+        ),
+        (|v| v.utc = Some(MAX_CAPTURE_TIME + 1), Error::CaptureTime),
+        (|v| v.codec = Some(String::new()), Error::Id),
+        (|v| v.codec = Some("a b".into()), Error::Id),
+        (|v| v.codec = Some("x".repeat(MAX_ID + 1)), Error::Id),
+    ];
+    for (edit, want) in cases {
+        let mut bad = good.clone();
+        edit(bad.video.as_mut().unwrap());
+        assert_eq!(check(bad.clone()), Err(want));
+        bad.sanitize();
+        assert_eq!(check(bad.clone()), Ok(()));
+        let (v, all) = (bad.video.unwrap(), good.video.clone().unwrap());
+        let kept = [
+            v.duration_ms == all.duration_ms,
+            v.utc == all.utc,
+            v.codec == all.codec,
+        ];
+        assert_eq!(kept.iter().filter(|k| **k).count(), 2);
+    }
+}
+
+/// No head is a photo and a video. The brands of both lists, with the ones of image sequences. The main process checks a
+/// probe with these functions, so a brand in both would end a good helper.
+#[test]
+fn no_head_is_a_photo_and_a_video() {
+    let heif = "heic heix heim heis hevc hevx hevm hevs mif1 mif2 mif3 msf1 avif avis";
+    let video = "isom iso2 iso8 mp41 mp42 mp71 avc1 hvc1 av01 3gp4 3gr6 3gs7 3ge6 3gg6 3g2a M4V  MSNV XAVC mmp4 f4v  \
+                 F4V  dash qt  ";
+    let brands = |s: &str| -> Vec<Vec<u8>> {
+        let whole = s.as_bytes().chunks(5);
+        whole.map(|b| b[..4].to_vec()).collect()
+    };
+    for (list, photo) in [(heif, true), (video, false)] {
+        for b in brands(list) {
+            let head = [b"\0\0\0\x18ftyp", &b[..]].concat();
+            let name = String::from_utf8_lossy(&b).into_owned();
+            assert_eq!((is_heif(&head), is_video(&head)), (photo, !photo), "{name}");
+        }
+    }
+}
+
+/// The brands of a video. A photo, a sound file and a short head are none.
+#[test]
+fn heads_of_videos() {
+    let head = |b: &[u8]| is_video(&[b"\0\0\0\x18", b].concat());
+    for b in [
+        "ftypisom",
+        "ftypiso6",
+        "ftypmp42",
+        "ftypqt  ",
+        "ftyp3gp4",
+        "ftyp3g2a",
+        "ftypM4V ",
+        "moov\0\0\0\0",
+        "wide\0\0\0\0",
+    ] {
+        assert!(head(b.as_bytes()), "{b}");
+    }
+    for b in [
+        "ftypheic",
+        "ftypavif",
+        "ftypmif1",
+        "ftypM4A ",
+        "ftypcrx ",
+        "ftypjxl ",
+        "ftyp",
+        "JFIF\0\0\0\0",
+    ] {
+        assert!(!head(b.as_bytes()), "{b}");
+    }
+    assert!(!is_video(b""));
 }

@@ -30,6 +30,10 @@ pub(super) struct Frame {
     pub burst: Option<String>,
 }
 
+fn differ<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x != y)
+}
+
 impl Frame {
     /// The checked frame values of a probe. A value from a helper is hostile (B1): milliseconds above 999, the
     /// sequence number 0 (the helper and the reply check start at 1), an empty burst identifier, one longer than
@@ -53,11 +57,14 @@ impl Frame {
     /// same burst identifier, or other milliseconds, or another sequence number. A value that one of them does not
     /// have tells nothing.
     pub fn may_match(&self, other: &Frame) -> bool {
-        fn differ<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
-            matches!((a, b), (Some(x), Some(y)) if x != y)
-        }
         let same_burst = matches!((&self.burst, &other.burst), (Some(x), Some(y)) if x == y);
-        !(same_burst || differ(&self.subsec, &other.subsec) || differ(&self.seq, &other.seq))
+        !same_burst && self.may_be_one_shot(other)
+    }
+
+    /// LIB-050: false when the milliseconds or the sequence numbers tell that the two are not one shot. The RAW file
+    /// and the JPEG of one frame of a burst have the same burst identifier, so it does not count here.
+    pub fn may_be_one_shot(&self, other: &Frame) -> bool {
+        !(differ(&self.subsec, &other.subsec) || differ(&self.seq, &other.seq))
     }
 }
 
@@ -66,6 +73,8 @@ struct Original {
     item: i64,
     ph: u64,
     frame: Frame,
+    /// The file is a RAW file (LIB-050).
+    raw: bool,
 }
 
 /// The perceptual hashes of the originals (version `seq` 0) of the library, in memory for one import (LIB-015).
@@ -75,7 +84,7 @@ pub(super) struct Phashes {
     dated: HashMap<i64, Vec<Original>>,
     /// Items with no known capture time.
     undated: Vec<Original>,
-    /// Originals with no perceptual hash: they never match.
+    /// Photos whose original has no perceptual hash: they never match. A video never has one.
     pub missing: usize,
 }
 
@@ -91,14 +100,24 @@ pub fn burst_text(b: Option<Vec<u8>>) -> Option<String> {
     b.and_then(|b| String::from_utf8(b).ok())
 }
 
+/// The note of the report about [`Phashes::missing`].
+pub fn not_compared(photos: usize) -> String {
+    match photos {
+        1 => "One photo of the library was not compared yet. A file that looks like it can be missing here.".into(),
+        n => format!(
+            "{n} photos of the library were not compared yet. A file that looks like one of them can be missing here."
+        ),
+    }
+}
+
 impl Phashes {
     pub fn load(c: &rusqlite::Connection) -> rusqlite::Result<Self> {
         let mut out = Self::default();
         let mut s = c.prepare(
-            "SELECT v.item_id, i.capture_ts, i.date_known, f.phash, i.subsec_ms, i.seq_no, CAST(i.camera_burst AS BLOB) \
-             FROM version v JOIN item i ON i.id = v.item_id JOIN file f ON f.id = v.file_id WHERE v.seq = 0",
+            "SELECT v.item_id, i.capture_ts, i.date_known, f.phash, i.subsec_ms, i.seq_no, CAST(i.camera_burst AS BLOB), \
+             f.format = ?1 FROM version v JOIN item i ON i.id = v.item_id JOIN file f ON f.id = v.file_id WHERE v.seq = 0 AND i.kind = 'photo'",
         )?;
-        let mut rows = s.query([])?;
+        let mut rows = s.query([super::RAW])?;
         while let Some(r) = rows.next()? {
             match r.get::<_, Option<i64>>(3)? {
                 Some(ph) => {
@@ -107,7 +126,8 @@ impl Phashes {
                         seq: r.get(5)?,
                         burst: burst_text(r.get(6)?),
                     };
-                    out.add(r.get(0)?, r.get(1)?, r.get(2)?, ph as u64, frame);
+                    let (item, ts, known) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    out.add(item, ts, known, ph as u64, frame, r.get(7)?);
                 }
                 None => out.missing += 1,
             }
@@ -115,8 +135,13 @@ impl Phashes {
         Ok(out)
     }
 
-    pub fn add(&mut self, item: i64, ts: i64, known: bool, ph: u64, frame: Frame) {
-        let o = Original { item, ph, frame };
+    pub fn add(&mut self, item: i64, ts: i64, known: bool, ph: u64, frame: Frame, raw: bool) {
+        let o = Original {
+            item,
+            ph,
+            frame,
+            raw,
+        };
         match known {
             true => self.dated.entry(ts).or_default().push(o),
             false => self.undated.push(o),
@@ -126,6 +151,36 @@ impl Phashes {
     /// LIB-015 rule 3: an item with the capture second `ts` and a near hash. The import skips the file.
     pub fn same(&self, ts: i64, ph: u64, frame: &Frame) -> Option<i64> {
         nearest(self.dated.get(&ts)?.iter(), ph, frame)
+    }
+
+    /// LIB-050: the items that can be the shot of a file, the nearest hash first: the same capture second and a near
+    /// hash. Each has the answer of [`Frame::may_match`]. None when no item can take the file: then each item has the
+    /// same kind of original, a RAW file or not. The caller compares the names. At most [`super::group::BURST_MAX`]
+    /// items: each costs a search in the database.
+    pub fn shots(&self, ts: i64, ph: u64, frame: &Frame, raw: bool) -> Vec<(i64, bool)> {
+        let near = || {
+            (self.dated.get(&ts).into_iter().flatten())
+                .filter(|o| near(o.ph, ph) && o.frame.may_be_one_shot(frame))
+        };
+        if near().all(|o| o.raw == raw) {
+            return Vec::new();
+        }
+        let mut out: Vec<_> = near()
+            .map(|o| ((o.ph ^ ph).count_ones(), o.item, o.frame.may_match(frame)))
+            .collect();
+        out.sort_unstable();
+        out.truncate(super::group::BURST_MAX);
+        out.into_iter().map(|(_, item, one)| (item, one)).collect()
+    }
+
+    /// LIB-050: the original of `item` is now a JPEG with the hash `ph`, and not its RAW file. A RAW file with no
+    /// hash is not in the check, so the JPEG then joins it with its own frame values.
+    pub fn set_jpeg(&mut self, item: i64, ts: i64, ph: u64, frame: Frame) {
+        let all = self.dated.entry(ts).or_default();
+        match all.iter_mut().find(|o| o.item == item) {
+            Some(o) => (o.ph, o.raw) = (ph, false),
+            None => self.add(item, ts, true, ph, frame, false),
+        }
     }
 
     /// LIB-015, LIB-017: the item that a file looks like, for the report. A file with no capture time is compared
@@ -161,15 +216,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_note_has_singular_and_plural() {
+        assert!(not_compared(1).starts_with("One photo of the library was not"));
+        assert!(not_compared(2).starts_with("2 photos of the library were not"));
+    }
+
     /// A tie of two items at the same distance gives the lower item id, in each order of the rows. The frame values
     /// keep two frames of a burst apart. The control: with equal or absent values, the items match.
     #[test]
     fn rule_three() {
         let none = Frame::default();
         let mut p = Phashes::default();
-        p.add(9, 100, true, 0b11, none.clone());
-        p.add(4, 100, true, 0b101, none.clone());
-        p.add(7, 0, false, 0b110, none.clone());
+        p.add(9, 100, true, 0b11, none.clone(), false);
+        p.add(4, 100, true, 0b101, none.clone(), false);
+        p.add(7, 0, false, 0b110, none.clone(), false);
         assert_eq!(p.same(100, 0b1, &none), Some(4));
         assert_eq!(p.like(100, true, 0b1, &none), Some(4));
         assert_eq!(p.like(5, false, 0b1, &none), Some(4));
@@ -177,8 +238,13 @@ mod tests {
         // A dated file: the undated items and its own second only.
         assert_eq!(p.like(101, true, 0b1, &none), Some(7));
         let mut q = Phashes::default();
-        q.add(1, 100, true, 0, frame(Some(100), Some(5), Some("U")));
+        q.add(1, 100, true, 0, frame(Some(100), Some(5), Some("U")), false);
         assert_eq!(q.same(100, 0, &frame(Some(100), Some(5), None)), Some(1));
+        // LIB-050: the RAW file of this frame has the same burst identifier. Another frame has another number.
+        let raw = |seq| frame(None, Some(seq), Some("U"));
+        assert_eq!(q.shots(100, 0, &raw(5), true), [(1, false)]);
+        assert!(q.shots(100, 0, &raw(6), true).is_empty());
+        assert!(q.shots(100, 0, &raw(5), false).is_empty());
         assert_eq!(q.same(100, 0, &none), Some(1));
         assert_eq!(q.same(100, 0, &frame(Some(200), None, None)), None);
         assert_eq!(q.same(100, 0, &frame(None, Some(6), None)), None);
@@ -210,10 +276,13 @@ mod tests {
                 focal_length: None,
                 iso: None,
                 embedded_preview: None,
+                raw: false,
                 subsec_ms: None,
                 burst_id: None,
                 seq_no: None,
+                single_shot: false,
                 body_serial: None,
+                video: None,
             },
             phash: None,
             subsec_ms: None,

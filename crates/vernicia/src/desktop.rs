@@ -15,20 +15,13 @@ use vernicia_platform::sandbox::set_dumpable;
 
 use vernicia_viewmodel::vault::{NO_DELAY, NO_SIGNALS};
 
+use crate::fullscreen::SAVERS;
 use crate::vault;
 
 const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
-/// The interfaces of the screen savers. Each one has the signal `ActiveChanged(b)`.
-const SAVERS: [&str; 5] = [
-    "org.freedesktop.ScreenSaver",
-    "org.gnome.ScreenSaver",
-    "org.cinnamon.ScreenSaver",
-    "org.mate.ScreenSaver",
-    "org.xfce.ScreenSaver",
-];
 /// The limit of a call to the login service, in milliseconds.
 const CALL_LIMIT: i32 = 5_000;
 
@@ -138,6 +131,11 @@ pub async fn portal_takes_calls() -> bool {
 /// What the user must know when the locked view does not close at each signal in time.
 pub fn fails() -> Option<&'static str> {
     STATE.with_borrow(|s| s.fails)
+}
+
+/// True from the signal before a suspend until the signal after it.
+pub fn suspends() -> bool {
+    STATE.with_borrow(|s| s.suspends)
 }
 
 /// Waits until vernicia has the signals and the inhibitor, or until this failed, or until the limit of one call.

@@ -7,17 +7,19 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use vernicia_platform::helper::{DEADLINE, HelperProc, ProcError};
+use vernicia_decode::meta::is_tiff_raw;
+use vernicia_platform::helper::{DEADLINE, HelperProc, MAX_THREADS, ProcError};
 use vernicia_platform::outbuf::OutBuf;
 use vernicia_proto::{
-    CaptureTime, ErrKind, FdSlot, HelperError, MAX_NAME, Op, Payload, ProbeInfo, Ratio, Role, Size,
-    jpeg_buf_len,
+    CaptureTime, ErrKind, FdSlot, Gps, HelperError, MAX_NAME, Op, Payload, ProbeInfo, Ratio, Role,
+    Size, Video, jpeg_buf_len,
 };
 use vernicia_testkit::fixtures::{
-    Exif, Fixtures, QUADRANT_COLOURS, TiffEntry, apple_maker_note, damaged, encode, exif_tiff,
-    gif_frame_over_screen, jpeg_of, png_bytes, png_chunk, png_with_iccp, quadrants,
-    samsung_trailer, scene, tiff_1x1, webp_with_exif,
+    Exif, Fixtures, QUADRANT_COLOURS, TiffEntry, VideoSpec, apple_maker_note, damaged, encode,
+    exif_tiff, gif_frame_over_screen, heif_files, jpeg_of, png_bytes, png_chunk, png_with_iccp,
+    quadrants, samsung_trailer, scene, tiff_1x1, video_bytes, webp_with_exif,
 };
+use vernicia_testkit::raw::{Data, Dng, JXL_SIZE, Tag, gain_map, gain_table, mef};
 
 const BIN: &str = env!("CARGO_BIN_EXE_vernicia-helper");
 const BURST_UUID: &str = "4F2A1C3E-0B7D-4E21-9A35-6C8D2F1E0A47";
@@ -29,6 +31,15 @@ const FORMATS: [ImageFormat; 6] = [
     ImageFormat::Tiff,
     ImageFormat::Bmp,
 ];
+
+/// `VERNICIA_FUZZ_SEED` gives each lane of a long run its own inputs.
+fn fuzz_seed() -> u64 {
+    std::env::var("VERNICIA_FUZZ_SEED")
+        .map_or(0, |n| {
+            n.parse::<u64>().expect("VERNICIA_FUZZ_SEED is a number")
+        })
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
 
 fn slot() -> HelperProc {
     let sink = Box::new(|| Box::new(|_: &[u8]| {}) as Box<dyn FnMut(&[u8]) + Send>);
@@ -199,11 +210,13 @@ fn it_med_001_gif_first_frame() {
     assert_eq!(top_corners(&t.img), [0, 0]);
 }
 
-/// HEIF, AVIF, RAW and video are M2: a clear `Unsupported`. The RAW marks of a TIFF container: a CR2 header,
-/// DNGVersion, SubIFDs, a reduced-resolution IFD0 and the make. Controls: a plain TIFF, and a plain TIFF with `CR`
-/// in a pad before IFD0, decode.
+/// A sound in an MP4 container is `Unsupported`. A HEIC or an AVIF file with only its first box is `Corrupt`. A TIFF container with a RAW mark
+/// and no picture that rawler or the walk of the IFDs finds never shows the small picture of its IFD0. The marks are a CR2
+/// header, DNGVersion, SubIFDs, a reduced-resolution IFD0 and the make. A DNG needs no decoder of its maker, so it is
+/// `Corrupt`. An IFD0 with more entries than the walk reads is `Corrupt` too. Controls: a plain TIFF, and a plain TIFF with
+/// `CR` in a pad before IFD0, decode.
 #[test]
-fn it_med_001_later_formats_unsupported() {
+fn it_med_001_other_formats_give_an_error() {
     let fx = Fixtures::new().unwrap();
     let mut p = slot();
     let one = |tag, typ, value| tiff_1x1(&[], &[TiffEntry::inline(tag, typ, 1, value)], &[], &[]);
@@ -213,24 +226,28 @@ fn it_med_001_later_formats_unsupported() {
         &[],
         b"NIKON CORPORATION\0",
     );
-    let cases: [(&str, Vec<u8>); 8] = [
+    let many: Vec<_> = (0..1025)
+        .map(|_| TiffEntry::inline(0x14a, 4, 1, 100))
+        .collect();
+    let cases: [(&str, Vec<u8>); 9] = [
         ("HEIC", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec()),
         ("AVIF", b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf".to_vec()),
-        ("MP4", b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2".to_vec()),
+        ("sound in MP4", video_sound()),
         ("CR2", tiff_1x1(b"CR\x02\0\0\0\0\0", &[], &[], &[])),
         ("DNG", one(0xc612, 1, 0x0104)),
+        ("1025 entries", tiff_1x1(&[], &many, &[], &[])),
         ("SubIFDs", one(0x14a, 4, 100)),
         ("NewSubfileType 1", one(0xfe, 4, 1)),
         ("NIKON", nikon),
     ];
     for (name, bytes) in cases {
         let f = file(&fx, &bytes);
-        assert_eq!(
-            err_kind(thumb(&mut p, &f, 64)),
-            ErrKind::Unsupported,
-            "{name}"
-        );
-        assert_eq!(err_kind(probe(&mut p, &f)), ErrKind::Unsupported, "{name}");
+        let want = match name {
+            "DNG" | "1025 entries" | "HEIC" | "AVIF" => ErrKind::Corrupt,
+            _ => ErrKind::Unsupported,
+        };
+        assert_eq!(err_kind(thumb(&mut p, &f, 64)), want, "{name}");
+        assert_eq!(err_kind(probe(&mut p, &f)), want, "{name}");
     }
     for (name, bytes) in [
         ("plain TIFF", tiff_1x1(&[], &[], &[], &[])),
@@ -329,10 +346,13 @@ fn it_med_003_probe_fields() {
             focal_length: Some(Ratio { num: 63, den: 10 }),
             iso: Some(50),
             embedded_preview: None,
+            raw: false,
             subsec_ms: Some(70),
             burst_id: Some(BURST_UUID.into()),
             seq_no: None,
+            single_shot: false,
             body_serial: Some("R5CW1234567".into()),
+            video: None,
         }
     );
     let bare = ok_probe(
@@ -358,10 +378,13 @@ fn it_med_003_probe_fields() {
             focal_length: None,
             iso: None,
             embedded_preview: None,
+            raw: false,
             subsec_ms: None,
             burst_id: None,
             seq_no: None,
+            single_shot: false,
             body_serial: None,
+            video: None,
         }
     );
 }
@@ -507,6 +530,188 @@ impl Rng {
     }
 }
 
+/// A RAW file of each kind with the picture `img` and the preview `jpeg`. The JPEG XL file has a picture of its own, and
+/// the preview `jxl`.
+fn raw_fixtures(img: &image::RgbImage, jpeg: &[u8], jxl: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let dng = |img, data, tags| {
+        Dng {
+            img,
+            data,
+            preview: Some(if data == Data::Jxl { jxl } else { jpeg }),
+            orientation: 1,
+            date: Some("2024:05:01 12:30:00"),
+            tags,
+        }
+        .build()
+        .0
+    };
+    let tables = |(w, h)| {
+        vec![
+            Tag(0xc741, 7, gain_map(w, h, (2, 2), &[1.5; 4])),
+            Tag(0xcd2d, 7, gain_table((2, 2), 3, &[1.2; 12])),
+        ]
+    };
+    let small = quadrants(JXL_SIZE.0, JXL_SIZE.1);
+    vec![
+        ("DNG pattern", dng(img, Data::Cfa, vec![])),
+        (
+            "DNG linear",
+            dng(img, Data::Linear, tables(img.dimensions())),
+        ),
+        ("DNG restarts", dng(img, Data::Restarts, vec![])),
+        ("DNG JPEG XL", dng(&small, Data::Jxl, tables(JXL_SIZE))),
+        ("MEF", mef(img, jpeg)),
+    ]
+}
+
+/// MED-004 for RAW: random changes in the tags, the tables, the preview and the raw data. Each request gives a valid reply or a
+/// dead helper, and the same slot then makes a thumbnail of a good file. The probe of a DNG and each preview do not use
+/// rawler: no helper dies there. A viewer helper with 8 threads gives the same full picture as a helper with one thread.
+/// `VERNICIA_FUZZ_INPUTS` sets the count for each file. Control: each good file gives a
+/// thumbnail, a probe and a full picture with the brightness of its preview, so the changes also reach the tone curve.
+#[test]
+fn it_med_004_damaged_raw_files() {
+    let mutations = std::env::var("VERNICIA_FUZZ_INPUTS")
+        .map_or(24, |n| n.parse().expect("VERNICIA_FUZZ_INPUTS is a count"));
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot();
+    let mut viewer = slot().with_threads(MAX_THREADS);
+    let img = scene(96, 64, 0);
+    // The same scenes, darker or brighter, with no black and no white: a power does not change these.
+    let fixtures = |power: f32| {
+        let previews = [scene(240, 160, 0), quadrants(240, 180)].map(|mut img| {
+            img.iter_mut()
+                .for_each(|v| *v = ((f32::from(*v / 2 + 60) / 255.0).powf(power) * 255.0) as u8);
+            jpeg_of(&img, 80, &Exif::default())
+        });
+        raw_fixtures(&img, &previews[0], &previews[1])
+    };
+    let control = file(&fx, &encode(&img, ImageFormat::Png));
+    let mut rng = Rng(0x5eed_0d9e_5eed_0d9e ^ fuzz_seed());
+    let mut counts = std::collections::BTreeMap::new();
+    for ((kind, good), (_, dark)) in fixtures(0.6).into_iter().zip(fixtures(1.5)) {
+        ok_thumb(&mut p, &file(&fx, &good), 32, kind);
+        let mut mean = |b: &[u8]| {
+            let img = ok_full(&mut p, &file(&fx, b), kind);
+            img.iter().map(|&v| f64::from(v)).sum::<f64>() / img.len() as f64
+        };
+        // The colours of the Mamiya are too strong for the scene, and its path is the one of the pattern data.
+        let curve = mean(&good) > mean(&dark) + 10.0;
+        assert!(curve || kind == "MEF", "{kind}: no tone curve");
+        // The tags and the tables are at the end of the file: half of the changes go there.
+        let tags = u32::from_le_bytes(good[4..8].try_into().unwrap()) as usize;
+        for i in 0..mutations {
+            let what = format!("{kind} mutation {i}");
+            let mut b = good.clone();
+            for _ in 0..1 + rng.below(8) {
+                let at = match rng.below(2) {
+                    0 => rng.below(b.len()),
+                    _ => tags + rng.below(b.len() - tags),
+                };
+                b[at] = [0, 0xff, rng.below(256) as u8][rng.below(3)];
+            }
+            if rng.below(8) == 0 {
+                b.truncate(rng.below(b.len()) + 1);
+            }
+            let f = File::open(fx.write("damaged", &b).unwrap()).unwrap();
+            let t = outcome(thumb(&mut p, &f, 32), &what);
+            *counts.entry(("thumb", t)).or_insert(0) += 1;
+            let info = probe(&mut p, &f);
+            let good = info.as_ref().ok().and_then(|r| r.as_ref().ok());
+            // No buffer above 64 MiB here.
+            let fits = |s: &Size| u64::from(s.width) * u64::from(s.height) <= 16 << 20;
+            let size = good.map(upright).filter(fits);
+            let small = good.and_then(|i| {
+                let size = i.embedded_preview?;
+                Some(upright(&ProbeInfo { size, ..i.clone() }))
+            });
+            let m = outcome(info, &what);
+            // With DNGVersion in place, the walk of the IFDs gives the probe.
+            let dng = b.windows(4).any(|w| w == [0x12, 0xc6, 1, 0]);
+            assert!(!dng || m != "helper ended", "{what}");
+            *counts.entry(("probe", m)).or_insert(0) += 1;
+            if let Some(size) = size {
+                let (one, more) = (p.full(f.as_fd(), size), viewer.full(f.as_fd(), size));
+                if let (Ok(Ok(a)), Ok(Ok(b))) = (&one, &more) {
+                    assert!(a == b, "{what}: {MAX_THREADS} threads give another picture");
+                }
+                let (v, w) = (outcome(one, &what), outcome(more, &what));
+                *counts.entry(("full", v)).or_insert(0) += 1;
+                *counts.entry(("full, 8 threads", w)).or_insert(0) += 1;
+                if v != w {
+                    // Only the address space can make a difference: the threads take a part of it.
+                    assert!([v, w].contains(&"helper ended"), "{what}: {v} and {w}");
+                    eprintln!("{what}: {v}, with {MAX_THREADS} threads {w}");
+                }
+            }
+            if let Some(size) = small.filter(fits) {
+                let v = outcome(p.preview(f.as_fd(), size), &what);
+                assert_ne!(v, "helper ended", "{what}");
+                *counts.entry(("preview", v)).or_insert(0) += 1;
+            }
+            ok_thumb(&mut p, &control, 32, &format!("control after {what}"));
+        }
+    }
+    eprintln!("damaged RAW file outcomes: {counts:?}");
+}
+
+/// A RAW file that makes rawler panic writes no line to the log of the helper: the panics of about 300 such files in a
+/// row spend the log budget of the slot, and the helper then ends at a good file. The reply has the text of the panic.
+/// The same is true for a panic in each other thread of the pool. Control: the default output of a panic is two lines or
+/// more.
+#[test]
+fn it_med_004_a_panic_of_rawler_writes_no_log() {
+    for threads in [1, MAX_THREADS] {
+        panic_with_no_log(threads);
+    }
+}
+
+fn panic_with_no_log(threads: u8) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = Box::new(move || {
+        let tx = tx.clone();
+        Box::new(move |l: &[u8]| tx.send(l.to_vec()).unwrap()) as Box<dyn FnMut(&[u8]) + Send>
+    });
+    let mut p = HelperProc::new(
+        Path::new(BIN),
+        &["--it-ping", "pool-panic"],
+        Role::Image,
+        sink,
+    )
+    .unwrap()
+    .with_threads(threads);
+    let fx = Fixtures::new().unwrap();
+    let img = scene(96, 64, 0);
+    // No colour has this number.
+    let bad = Dng {
+        img: &img,
+        data: Data::Cfa,
+        preview: None,
+        orientation: 1,
+        date: None,
+        tags: vec![Tag(0x828e, 1, vec![99; 4])],
+    };
+    let f = file(&fx, &bad.build().0);
+    let size = probe(&mut p, &f).unwrap().unwrap().size;
+    let e = p.full(f.as_fd(), size).unwrap().unwrap_err();
+    assert!(e.text.contains("CFA"), "{e:?}");
+    if threads > 1 {
+        // The error ended the helper. The first RAW file of the next one turns the output of a panic off.
+        ok_full(&mut p, &file(&fx, &mef(&img, &[])), "good");
+        p.request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+    }
+    // The end of the slot ends the helper and its log reader.
+    drop(p);
+    let lines: Vec<_> = rx
+        .iter()
+        .map(|l| String::from_utf8_lossy(&l).into_owned())
+        .collect();
+    // The main process writes the line about the `Hello`.
+    assert!(lines[0].starts_with("hello: "), "{lines:?}");
+    // The log skips the second `Hello`, which is the same.
+    assert_eq!(lines[1..], [""; 0]);
+}
+
 /// MED-004: damaged files of each format never crash the main process. The thumbnail, the probe and the full view of
 /// each give a valid reply, `Corrupt`, `TooLarge`, or a dead helper. After each, the same slot makes a thumbnail of a
 /// good file. `VERNICIA_FUZZ_INPUTS` sets the count of mutations for each format, and 100,000 is the run of MED-004. Zero bytes are always
@@ -520,7 +725,7 @@ fn it_med_004_damaged_files() {
     let mut p = slot();
     let img = scene(96, 64, 0);
     let control = file(&fx, &encode(&img, ImageFormat::Png));
-    let mut rng = Rng(0x5eed_f11e_5eed_f11e);
+    let mut rng = Rng(0x5eed_f11e_5eed_f11e ^ fuzz_seed());
     let mut counts = std::collections::BTreeMap::new();
     for format in FORMATS {
         let good = encode(&img, format);
@@ -554,8 +759,10 @@ fn it_med_004_damaged_files() {
                 let v = outcome(p.full(f.as_fd(), size), &what);
                 *counts.entry(("full", v)).or_insert(0) += 1;
             }
-            // The first 12 bytes hold the format mark of each format (and `CR` of a CR2).
-            if bytes.len() >= 12 && bytes[..12] == good[..12] {
+            // The first 12 bytes hold the format mark of each format (and `CR` of a CR2). A change can make a RAW mark in the
+            // tags of a TIFF.
+            let raw = is_tiff_raw(&mut std::io::Cursor::new(&bytes));
+            if bytes.len() >= 12 && bytes[..12] == good[..12] && !raw {
                 assert!(t != "unsupported" && m != "unsupported", "{what}");
             }
             if name == "empty" {
@@ -982,8 +1189,66 @@ fn it_lib_046_burst_tags() {
     assert_eq!(info.burst_id, None);
 }
 
+/// An MP4 file with a sound track only.
+fn video_sound() -> Vec<u8> {
+    let mut file = video_bytes(&VideoSpec::default());
+    let at = file.windows(4).position(|w| w == b"vide").unwrap();
+    file[at..at + 4].copy_from_slice(b"soun");
+    file
+}
+
+/// MED-031: the values of a video come from its boxes, in the sandbox of the image role. A thumbnail and a full image are
+/// `Unsupported`. A cut file is `Corrupt`, and pictures above the pixel limit are `TooLarge`.
+#[test]
+fn it_med_031_values_of_a_video() {
+    let fx = Fixtures::new().unwrap();
+    let mut p = slot();
+    let mut spec = VideoSpec {
+        brand: b"qt  ",
+        turn: 90,
+        utc: Some(1_744_464_030),
+        codec: b"hvc1",
+        apple: &[
+            (
+                "com.apple.quicktime.creationdate",
+                "2025-04-12T15:20:30+0200",
+            ),
+            ("com.apple.quicktime.location.ISO6709", "+48.8577+002.2950/"),
+        ],
+        index_last: true,
+        ..VideoSpec::default()
+    };
+    let good = video_bytes(&spec);
+    let f = file(&fx, &good);
+    let info = p.probe(f.as_fd()).unwrap().unwrap();
+    assert_eq!((info.size.width, info.size.height), (1920, 1080));
+    assert_eq!(info.orientation, 6);
+    let time = CaptureTime {
+        local: 1_744_471_230,
+        offset: Some(120),
+    };
+    assert_eq!(info.capture_time, Some(time));
+    let place = Gps {
+        lat: 48.8577,
+        lon: 2.295,
+    };
+    assert_eq!(info.gps, Some(place));
+    let want = Video {
+        duration_ms: Some(83_400),
+        utc: Some(1_744_464_030),
+        codec: Some("hvc1".into()),
+    };
+    assert_eq!(info.video, Some(want));
+    assert_eq!(err_kind(thumb(&mut p, &f, 64)), ErrKind::Unsupported);
+    let cut = file(&fx, &good[..good.len() / 2]);
+    assert_eq!(err_kind(probe(&mut p, &cut)), ErrKind::Corrupt);
+    spec.size = (60_000, 60_000);
+    let large = file(&fx, &video_bytes(&spec));
+    assert_eq!(err_kind(probe(&mut p, &large)), ErrKind::TooLarge);
+}
+
 /// IMP-050: the look at the first bytes that starts the adopt of a new library agrees with the probe of the helper: yes for
-/// each format, no for a text, a PDF and a RAW file that starts as a TIFF file.
+/// each format and for RAW files, no for a text, a PDF and a TIFF container with an unknown extension.
 #[test]
 fn the_look_at_a_new_library_agrees_with_the_probe() {
     use vernicia_core::import::looks_supported;
@@ -995,11 +1260,45 @@ fn the_look_at_a_new_library_agrees_with_the_probe() {
         assert!(looks_supported(&file, name.as_ref()), "{name}");
         assert!(p.probe(file.as_fd()).unwrap().is_ok(), "{name}");
     }
+    let (img, jpeg) = (
+        quadrants(64, 48),
+        jpeg_of(&quadrants(64, 48), 90, &Exif::default()),
+    );
+    let dng = raw_fixtures(&img, &jpeg, &jpeg).swap_remove(0).1;
+    for (name, bytes) in [("a.dng", dng), ("a.MEF", mef(&img, &jpeg))] {
+        let file = file(&fx, &bytes);
+        assert!(looks_supported(&file, name.as_ref()), "{name}");
+        assert!(p.probe(file.as_fd()).unwrap().is_ok(), "{name}");
+    }
+    // The brand counts, not the name. A build without the feature `heic` also knows the format of a HEIC file.
+    for (name, bytes) in heif_files() {
+        let file = file(&fx, &bytes);
+        assert!(looks_supported(&file, "a.xyz".as_ref()), "{name}");
+        match p.probe(file.as_fd()).unwrap() {
+            Err(e) if !cfg!(feature = "heic") && name.ends_with(".heic") => {
+                assert_eq!(e.kind, ErrKind::NoHeic, "{name}");
+            }
+            r => {
+                let size = r.expect(name).size;
+                let r = p.full(file.as_fd(), size).unwrap();
+                assert!(r.is_ok(), "{name}: {:?}", r.err());
+            }
+        }
+    }
+    for brand in [b"isom", b"qt  ", b"3gp4"] {
+        let spec = VideoSpec {
+            brand,
+            ..VideoSpec::default()
+        };
+        let file = file(&fx, &video_bytes(&spec));
+        assert!(looks_supported(&file, "a".as_ref()), "{brand:?}");
+        assert!(p.probe(file.as_fd()).unwrap().is_ok(), "{brand:?}");
+    }
     let tiff = encode(&quadrants(64, 48), ImageFormat::Tiff);
     for (name, bytes) in [
         ("notes.txt", b"some notes".as_slice()),
         ("invoice.pdf", b"%PDF-1.7 "),
-        ("a.nef", &tiff),
+        ("a.xyz", &tiff),
         ("empty.jpg", b""),
     ] {
         assert!(!looks_supported(&file(&fx, bytes), name.as_ref()), "{name}");

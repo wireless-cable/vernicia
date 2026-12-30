@@ -1,20 +1,24 @@
 //! The import view model (IMP-001, IMP-002, IMP-003, IMP-013, IMP-040, LIB-017): what a drop or the folder dialog
-//! imports, the choice of copy, move or adopt in place (IMP-050), the text of the progress line, the report with the
+//! imports, the choice of copy, move or adopt in place (IMP-050), the progress, the report with the
 //! action *Import anyway*, and the message of the recovery at the open of a library (IMP-011). The glue runs
 //! `core::import` on its own thread and copies these values into the widgets.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use vernicia_core::db::Db;
+use vernicia_core::db::{Db, Error};
+use vernicia_core::grid::FileRef;
 use vernicia_core::import::{
-    Import, Mode, Outcome, Progress, Recovery, Report, Request, Skip, folder_id, shown,
+    Group as Pictures, Import, MediaKind, Mode, NO_HEIC, Outcome, Progress, Recovery, Report,
+    Request, Skip, SourceFile, folder_id, kind_by_name, open_source, shown,
 };
 use vernicia_core::item::LONG_PATH;
 
 use crate::ErrorMessage;
+use crate::work::{Step, number};
 
 /// The window action that opens the folder dialog.
 pub const IMPORT_FOLDER: &str = "import-folder";
@@ -34,17 +38,11 @@ pub const IMPORT_START: &str = "start";
 pub const IMPORT_CLOSE: &str = "close";
 /// The action *Import anyway* (LIB-017). Its parameter is the index of the report line (`u`).
 pub const IMPORT_ANYWAY: &str = "anyway";
+pub const IMPORT_CANCEL: &str = "cancel";
 
 /// Why copy and move are off for files in the library folder (IMP-050).
 const IN_PLACE: &str =
     "These files are in the library folder already, so vernicia cannot copy or move them.";
-
-/// The report shows at most this many lines, then one line with the count of the others.
-pub const LINES_MAX: usize = 200;
-
-/// The report looks up at most this many item names. The other items show as "a library photo".
-// ponytail: one details query for each name. A query for many ids at once comes when a report needs more names.
-pub const NAMES_MAX: usize = 200;
 
 /// A folder to import.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,26 +265,145 @@ impl Dialog {
     }
 }
 
+/// The groups of the report (IMP-041), in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    Duplicates,
+    Possible,
+    DeletedBefore,
+    NotImported,
+    /// What is not about a file that stayed out.
+    Notes,
+}
+
+impl Group {
+    const ALL: [Self; 5] = [
+        Self::Duplicates,
+        Self::Possible,
+        Self::DeletedBefore,
+        Self::NotImported,
+        Self::Notes,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Duplicates => "Duplicates",
+            Self::Possible => "Possible Duplicates",
+            Self::DeletedBefore => "Deleted Before",
+            Self::NotImported => "Not Imported",
+            Self::Notes => "Notes",
+        }
+    }
+}
+
+/// A picture that the report can show and open.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Picture {
+    /// A file at the source, below the folder `dir` with the id `dir_id` ([`open_source`]).
+    Source {
+        dir: PathBuf,
+        dir_id: (u64, u64),
+        rel: PathBuf,
+        file: Option<SourceFile>,
+    },
+    /// An item of the library.
+    Item(i64),
+}
+
+impl Picture {
+    /// The path of a source file, for the screen.
+    pub fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Source { dir, rel, .. } => Some(dir.join(rel)),
+            Self::Item(_) => None,
+        }
+    }
+
+    /// The open of a source file, on a worker thread. `None` for an item of the library.
+    pub fn opener(
+        &self,
+    ) -> Option<impl FnOnce() -> Result<(File, SourceFile), Error> + Send + 'static> {
+        let Self::Source {
+            dir,
+            dir_id,
+            rel,
+            file,
+        } = self.clone()
+        else {
+            return None;
+        };
+        Some(move || open_source(&dir, dir_id, &rel, file.as_ref()))
+    }
+}
+
+/// A place for a picture in a line of the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    /// What a click opens. `None`: vernicia cannot show the file.
+    pub picture: Option<Picture>,
+    /// The icon in the place of the picture. `None`: the picture shows.
+    pub icon: Option<&'static str>,
+    /// The text below, when two pictures are side by side.
+    pub label: Option<&'static str>,
+    /// The name of the file.
+    pub name: String,
+}
+
+/// The icon of a file whose picture cannot show.
+pub const NO_PICTURE: &str = "image-missing-symbolic";
+/// The reason for a file that *Import anyway* did not find.
+const GONE: &str = "the file is not at its source";
+const VIDEO: &str = "video-x-generic-symbolic";
+
 /// One line of the report.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct Line {
+    /// The name of the file. Empty for a note.
+    pub title: String,
     pub text: String,
+    /// The folder of the file.
+    pub folder: String,
+    pub previews: Vec<Preview>,
     /// The request of *Import anyway*.
     request: Option<Request>,
 }
 
 impl Line {
-    fn new(text: String) -> Self {
-        Self {
-            text,
-            request: None,
-        }
-    }
-
     /// True when the line has the action *Import anyway*.
     pub fn has_anyway(&self) -> bool {
         self.request.is_some()
     }
+}
+
+/// A row of the list of the report.
+#[derive(Debug, Clone)]
+pub enum Row {
+    /// The heading of a group, with the count of its lines.
+    Head(Group, usize),
+    /// A line. The flags tell the first one and the last one of a group.
+    Line(Box<Line>, [bool; 2]),
+}
+
+/// What a row shows: the number of the import, and the index in one of its lists. The texts come when the row shows, because a
+/// report can have very many rows.
+#[derive(Debug, Clone, Copy)]
+enum Key {
+    Head(Group, usize),
+    Stopped(usize),
+    Entry(usize, usize),
+    Possible(usize, usize),
+    NotDone(usize, usize),
+    Part(usize, usize),
+    Note(usize, usize),
+    New(usize, usize),
+}
+
+/// An item of the library that the report names.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Known {
+    pub name: String,
+    pub video: bool,
+    pub file: Option<FileRef>,
 }
 
 /// One finished import: its source folder, its mode and its report.
@@ -296,6 +413,25 @@ struct Done {
     source_id: (u64, u64),
     mode: Mode,
     report: Report,
+    /// The entries with a result of *Import anyway*, each with the item that its file looks like.
+    again: HashMap<usize, Option<i64>>,
+}
+
+/// A request that runs or waits.
+#[derive(Debug)]
+struct Job {
+    request: Request,
+    /// The import and the entry of the line whose *Import anyway* this is.
+    line: Option<(usize, usize)>,
+}
+
+impl From<Request> for Job {
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            line: None,
+        }
+    }
 }
 
 /// The state of the import.
@@ -310,11 +446,14 @@ pub struct Importer {
     proposed: Vec<Folder>,
     /// The sources that came before a library opened (IMP-001), for example the files of the command line.
     waiting: Option<Sources>,
-    queue: VecDeque<Request>,
-    running: Option<Request>,
+    queue: VecDeque<Job>,
+    running: Option<Job>,
     done: Vec<Done>,
-    names: HashMap<i64, String>,
-    lines: Vec<Line>,
+    items: HashMap<i64, Known>,
+    rows: Vec<Key>,
+    missed: Option<ErrorMessage>,
+    /// EVT-030: the group of the pictures of the import that runs or that the report shows. `None`: they go into no group.
+    group: Option<Pictures>,
 }
 
 impl Importer {
@@ -407,6 +546,7 @@ impl Importer {
         }
         let mode = self.mode;
         self.rebuild = false;
+        self.group = Some(Pictures::new());
         self.queue = self
             .proposed
             .drain(..)
@@ -414,10 +554,11 @@ impl Importer {
                 only: f.only,
                 ..Request::new(f.dir, f.id, mode)
             })
+            .map(Job::from)
             .collect();
         self.done.clear();
-        self.names.clear();
-        self.lines.clear();
+        self.items.clear();
+        self.rows.clear();
         self.dialog = Dialog::Hidden;
     }
 
@@ -427,11 +568,16 @@ impl Importer {
     pub fn adopt(&mut self, dir: PathBuf, id: (u64, u64)) {
         if !self.busy() {
             self.done.clear();
-            self.names.clear();
-            self.lines.clear();
+            self.items.clear();
+            self.rows.clear();
+            self.group = None;
         }
         self.rebuild = true;
-        self.queue.push_back(Request::new(dir, id, Mode::Adopt));
+        let request = Request {
+            group: None,
+            ..Request::new(dir, id, Mode::Adopt)
+        };
+        self.queue.push_back(request.into());
     }
 
     /// Closes the dialog. A proposal that did not start goes.
@@ -448,41 +594,40 @@ impl Importer {
             return None;
         }
         self.running = self.queue.pop_front();
-        self.running.clone()
+        let job = self.running.as_mut()?;
+        // The import before this one can have made the group.
+        job.request.group = job.request.group.and(self.group);
+        Some(job.request.clone())
     }
 
-    /// The label of the progress line (IMP-040) and the done and total counts. The total is `None` until the walk of
-    /// the source ends: the line pulses.
-    pub fn progress(&self, p: &Progress) -> (String, u64, Option<u64>) {
+    /// The name of the import, its source with the count left (IMP-040), and the steps. The total is `None` until the walk of the
+    /// source ends.
+    pub fn progress(&self, p: &Progress) -> Step {
         let source = self
             .running
             .as_ref()
-            .map(|r| shown(r.source.as_os_str().as_bytes()))
+            .map(|j| shown(j.request.source.as_os_str().as_bytes()))
             .unwrap_or_default();
-        let what = match self.running.as_ref().map(|r| r.mode) {
-            Some(Mode::Adopt) if self.rebuild => format!("New database of {source}"),
-            Some(Mode::Adopt) => format!("Adding {source} to the library"),
-            _ => format!("Import from {source}"),
+        let name = match self.running.as_ref().map(|j| j.request.mode) {
+            Some(Mode::Adopt) if self.rebuild => "Making a new database",
+            Some(Mode::Adopt) => "Adding to the library",
+            _ => "Importing",
         };
-        if p.total == 0 && !p.finished {
-            return (format!("{what}: looking for files"), 0, None);
+        let walks = p.total == 0 && !p.finished;
+        Step {
+            name: name.into(),
+            detail: match walks {
+                true => format!("{source}: looking for files"),
+                false => format!("{source}: {} left", number(p.left() as u64)),
+            },
+            steps: (p.done() as u64, (!walks).then_some(p.total as u64)),
         }
-        (
-            format!(
-                "{what}: {} of {} files done, {} left",
-                p.done(),
-                p.total,
-                p.left()
-            ),
-            p.done() as u64,
-            Some(p.total as u64),
-        )
     }
 
-    /// One tick of the timer of the running import `h`. `cancel`: the owner pressed Cancel in the status line
-    /// (IMP-013). Then the import stops, and the requests that wait go. Returns the progress line
+    /// One tick of the timer of the running import `h`. `cancel`: the owner pressed Cancel in the list of the current work
+    /// (IMP-013). Then the import stops, and the requests that wait go. Returns the progress
     /// ([`Importer::progress`]), or `None` when the import ended: its report comes from `Import::wait`.
-    pub fn tick(&mut self, cancel: bool, h: &Import) -> Option<(String, u64, Option<u64>)> {
+    pub fn tick(&mut self, cancel: bool, h: &Import) -> Option<Step> {
         if cancel {
             h.cancel();
             self.cancel();
@@ -490,63 +635,185 @@ impl Importer {
         (!h.is_finished()).then(|| self.progress(&h.progress()))
     }
 
-    /// The running import ended with `report`. `names` gives the file name of the items of the report
-    /// ([`names`]). After the last request, the dialog shows the report. The report has at most [`LINES_MAX`] lines
-    /// and a line with the count of the others: only these lines get their text.
-    pub fn finished(&mut self, report: Report, names: HashMap<i64, String>) {
-        let Some(req) = self.running.take() else {
-            return;
+    /// The running import ended with `report`. `items` has the items of the report ([`items`]). After the last request, the
+    /// dialog shows the report. Returns `true` when the rows of the report stay, because this was an *Import anyway*: then the
+    /// content of a row can be new, and new notes are at the end.
+    pub fn finished(&mut self, report: Report, items: HashMap<i64, Known>) -> bool {
+        let Some(Job { request: req, line }) = self.running.take() else {
+            return false;
         };
-        self.names.extend(names);
+        self.items.extend(items);
+        if req.group.is_some() {
+            // An import that did not start gives no group.
+            self.group = report.group.or(self.group);
+        }
+        if let Some((d, i)) = line {
+            self.finished_again(d, i, report);
+            return true;
+        }
         self.done.push(Done {
             source: req.source,
             source_id: req.source_id,
             mode: req.mode,
             report,
+            again: HashMap::new(),
         });
         if self.queue.is_empty() {
-            let mut lines = Vec::new();
-            let mut more = 0;
-            for d in &self.done {
-                self.lines_of(d, &mut |line| match lines.len() < LINES_MAX {
-                    true => lines.push(line()),
-                    false => more += 1,
-                });
-            }
-            if more > 0 {
-                lines.push(Line::new(format!(
-                    "And {more} more {}.",
-                    if more == 1 { "line" } else { "lines" }
-                )));
-            }
-            self.lines = lines;
+            self.rows = self.list();
             self.dialog = Dialog::Report;
         }
+        false
+    }
+
+    /// The *Import anyway* of the entry `i` of the import `d` ended with `r`. The line stays at its place with the new outcome.
+    fn finished_again(&mut self, d: usize, i: usize, mut r: Report) {
+        if let Some(last) = self.done.last_mut() {
+            last.report.rebuild_open = r.rebuild_open;
+        }
+        let Some(done) = self.done.get_mut(d) else {
+            return;
+        };
+        let Some(entry) = done.report.entries.get_mut(i) else {
+            return;
+        };
+        // A note about the whole library is in the report one time.
+        r.notes.retain(|n| !done.report.notes.contains(n));
+        let new = r.entries.iter().position(|e| e.path == entry.path);
+        let new = match (new.map(|n| r.entries.swap_remove(n)), r.stopped.take()) {
+            (Some(e), stopped) => {
+                r.notes
+                    .extend(stopped.map(|why| format!("The import stopped: {why}.")));
+                e
+            }
+            (None, Some(why)) => vernicia_core::import::Entry {
+                outcome: Outcome::Failed(why),
+                ..entry.clone()
+            },
+            // The line has its action again.
+            (None, None) if r.cancelled => return,
+            // Core found no file at the path.
+            (None, None) => vernicia_core::import::Entry {
+                outcome: Outcome::Failed(GONE.into()),
+                ..entry.clone()
+            },
+        };
+        let old = std::mem::replace(entry, new);
+        let imported = matches!(entry.outcome, Outcome::Imported { .. });
+        let moved = group(&entry.outcome) != group(&old.outcome);
+        let like = match old.outcome {
+            _ if !r.possible.is_empty() => Some(r.possible[0].1),
+            Outcome::NearDuplicate { item } => Some(item),
+            _ => None,
+        };
+        done.report.possible.append(&mut r.possible);
+        done.again.insert(i, like);
+        let row = |k: &Key| matches!(*k, Key::Entry(a, b) if (a, b) == (d, i));
+        if let (true, Some(row)) = (moved, self.rows.iter().position(row)) {
+            let head = self.rows[..row].iter_mut().rev().find_map(|k| match k {
+                Key::Head(_, n) => Some(n),
+                _ => None,
+            });
+            if let Some(n) = head {
+                *n -= 1;
+            }
+        }
+        // *Notes* is the last group, so its new lines move no other row.
+        let old = [done.report.parts.len(), done.report.notes.len()];
+        done.report.parts.append(&mut r.parts);
+        done.report.notes.append(&mut r.notes);
+        let parts = (old[0]..done.report.parts.len()).map(|i| Key::Part(d, i));
+        let notes = (old[1]..done.report.notes.len()).map(|i| Key::Note(d, i));
+        let new: Vec<Key> = parts.chain(notes).collect();
+        let head = self.rows.iter_mut().find_map(|k| match k {
+            Key::Head(Group::Notes, n) => Some(n),
+            _ => None,
+        });
+        match head {
+            Some(n) => *n += new.len(),
+            None if new.is_empty() => {}
+            None => self.rows.push(Key::Head(Group::Notes, new.len())),
+        }
+        self.rows.extend(new);
+        if self.dialog == Dialog::Hidden && !imported {
+            let line = self.line(Key::Entry(d, i));
+            self.missed = line.map(|l| ErrorMessage {
+                what: format!("{}: {}", l.title, l.text),
+                action: String::new(),
+            });
+        }
+    }
+
+    /// The message about a file that *Import anyway* did not import, when the user closed the report before the end.
+    pub fn take_missed(&mut self) -> Option<ErrorMessage> {
+        self.missed.take()
+    }
+
+    /// The rows of the report: the groups with their lines. A group with no line has no heading.
+    fn list(&self) -> Vec<Key> {
+        let mut groups: [Vec<Key>; 5] = Default::default();
+        let mut add = |g: Group, key| groups[g as usize].push(key);
+        for (d, done) in self.done.iter().enumerate() {
+            let r = &done.report;
+            if r.stopped.is_some() {
+                add(Group::Notes, Key::Stopped(d));
+            }
+            for (i, e) in r.entries.iter().enumerate() {
+                if let Some(group) = group(&e.outcome) {
+                    add(group, Key::Entry(d, i));
+                }
+            }
+            (0..r.possible.len()).for_each(|i| add(Group::Possible, Key::Possible(d, i)));
+            (0..r.not_done.len()).for_each(|i| add(Group::NotImported, Key::NotDone(d, i)));
+            (0..r.parts.len()).for_each(|i| add(Group::Notes, Key::Part(d, i)));
+            (0..r.notes.len()).for_each(|i| add(Group::Notes, Key::Note(d, i)));
+            // A first adopt adds each file: a list of the new files is of use only next to files that had their record.
+            if r.entries.iter().any(|e| e.outcome == Outcome::Recorded) {
+                for (i, e) in r.entries.iter().enumerate() {
+                    if matches!(e.outcome, Outcome::Imported { .. }) {
+                        add(Group::Notes, Key::New(d, i));
+                    }
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        for (group, keys) in Group::ALL.into_iter().zip(groups) {
+            if !keys.is_empty() {
+                rows.push(Key::Head(group, keys.len()));
+                rows.extend(keys);
+            }
+        }
+        rows
     }
 
     /// The owner cancelled (IMP-013): the requests that wait go. The running import stops, and its report comes
     /// with [`Importer::finished`]. The adopt of a new database stays: it is not a part of the import that the owner sees
     /// now, and the library is not complete without it.
     pub fn cancel(&mut self) {
-        self.queue.retain(|r| self.rebuild && r.mode == Mode::Adopt);
+        self.queue
+            .retain(|j| self.rebuild && j.request.mode == Mode::Adopt);
     }
 
-    /// The action *Import anyway* of report line `index` (LIB-017): it imports that one file. Returns `false` when
-    /// the line has no such action or an import runs.
+    /// The action *Import anyway* of the report row `index` (LIB-017): it imports that one file. The report stays (IMP-041). The
+    /// file waits when another one runs. Returns `false` when the line has no such action.
     pub fn anyway(&mut self, index: usize) -> bool {
-        if self.busy() {
-            return false;
-        }
-        let Some(req) = self.lines.get(index).and_then(|l| l.request.clone()) else {
+        let Some(&key @ Key::Entry(d, i)) = self.rows.get(index) else {
             return false;
         };
-        self.rebuild = false;
-        self.queue.push_back(req);
-        self.done.clear();
-        self.names.clear();
-        self.lines.clear();
-        self.dialog = Dialog::Hidden;
+        let Some(request) = self.line(key).and_then(|l| l.request) else {
+            return false;
+        };
+        if !self.busy() {
+            self.rebuild = false;
+        }
+        let line = Some((d, i));
+        self.queue.push_back(Job { request, line });
         true
+    }
+
+    /// True while the *Import anyway* of the entry `i` of the import `d` runs or waits.
+    fn waits(&self, d: usize, i: usize) -> bool {
+        let mut jobs = self.running.iter().chain(&self.queue);
+        jobs.any(|j| j.line == Some((d, i)))
     }
 
     /// The counts of IMP-040 of each import since the start, in one line.
@@ -586,7 +853,7 @@ impl Importer {
             );
         }
         if cancelled {
-            s += " You cancelled the import: each file that is not done stays at its source.";
+            s += " You cancelled the import.";
         }
         if adopt_cancelled {
             s += " You cancelled the import. No file changed. To add the files that are not done, import the folder \
@@ -599,125 +866,285 @@ impl Importer {
         s
     }
 
-    /// The lines of the report: each file that the import did not add, each possible duplicate, each damaged video
-    /// part, each note. Adopt in place gives no line for a file that had its record, and lists the new files at the
-    /// end.
-    pub fn lines(&self) -> &[Line] {
-        &self.lines
+    /// The count of the rows of the report.
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The row `index` of the report.
+    pub fn row(&self, index: usize) -> Option<Row> {
+        let key = *self.rows.get(index)?;
+        if let Key::Head(group, n) = key {
+            return Some(Row::Head(group, n));
+        }
+        let head = |i: Option<usize>| {
+            let key = i.and_then(|i| self.rows.get(i));
+            matches!(key, None | Some(Key::Head(..)))
+        };
+        let ends = [head(index.checked_sub(1)), head(Some(index + 1))];
+        Some(Row::Line(Box::new(self.line(key)?), ends))
+    }
+
+    /// The item `id` of the library, when the report names it.
+    pub fn item(&self, id: i64) -> Option<&Known> {
+        self.items.get(&id)
     }
 
     fn name(&self, item: Option<i64>) -> String {
-        item.and_then(|i| self.names.get(&i).cloned())
-            .unwrap_or_else(|| "a library photo".into())
+        let name = item.and_then(|i| self.items.get(&i)).map(|k| &k.name);
+        let name = name.filter(|n| !n.is_empty()).cloned();
+        name.unwrap_or_else(|| "a library photo".into())
     }
 
-    /// Gives each line of `d` to `add`, as a function that makes the line.
-    fn lines_of(&self, d: &Done, add: &mut dyn FnMut(&dyn Fn() -> Line)) {
-        let path = |rel: &Path| shown(d.source.join(rel).as_os_str().as_bytes());
-        // The source of an adopt in place is the library.
-        let stays = match d.mode {
-            Mode::Adopt => "stays where it is",
-            Mode::Copy | Mode::Move => "stays at its source",
+    fn line(&self, key: Key) -> Option<Line> {
+        let (Key::Stopped(d)
+        | Key::Entry(d, _)
+        | Key::Possible(d, _)
+        | Key::NotDone(d, _)
+        | Key::Part(d, _)
+        | Key::Note(d, _)
+        | Key::New(d, _)) = key
+        else {
+            return None;
         };
-        if let Some(why) = &d.report.stopped {
-            add(&|| {
-                Line::new(format!(
-                    "The import stopped: {why}. Each file that is not done {stays}. Correct the \
-                     cause, then import again."
-                ))
-            });
-        }
-        for e in &d.report.entries {
-            let p = || path(&e.path);
-            let anyway = |text: String| Line {
+        let waits = matches!(key, Key::Entry(d, i) if self.waits(d, i));
+        let d = self.done.get(d)?;
+        let r = &d.report;
+        // Only a move takes files away, so only there the place of a skipped file is news.
+        let stays = match d.mode {
+            Mode::Copy | Mode::Adopt => "",
+            Mode::Move => " It stays at its source.",
+        };
+        let text = |text: String| Line {
+            text,
+            ..Line::default()
+        };
+        // A line about the file `rel`, with no picture.
+        let about = |rel: &Path, text: String| {
+            let path = d.source.join(rel);
+            let folder = path.parent().unwrap_or(Path::new(""));
+            Line {
+                title: file_name(rel),
                 text,
-                request: Some(Request::import_anyway(
-                    &d.source,
-                    d.source_id,
-                    d.mode,
-                    &e.path,
-                )),
+                folder: shown(folder.as_os_str().as_bytes()),
+                ..Line::default()
+            }
+        };
+        let source = |rel: &Path, file: Option<SourceFile>| Preview {
+            picture: Some(Picture::Source {
+                dir: d.source.clone(),
+                dir_id: d.source_id,
+                rel: rel.to_owned(),
+                file,
+            }),
+            icon: is_video(rel).then_some(VIDEO),
+            label: None,
+            name: file_name(rel),
+        };
+        let item = |id: i64| Preview {
+            picture: Some(Picture::Item(id)),
+            icon: self.items.get(&id).filter(|k| k.video).map(|_| VIDEO),
+            label: None,
+            name: self.name(Some(id)),
+        };
+        let pair = |this: Preview, item: Preview| {
+            let this = Preview {
+                label: Some("This file"),
+                ..this
             };
-            match &e.outcome {
-                Outcome::Imported { .. } | Outcome::Recorded => {}
-                Outcome::Duplicate { item } => add(&|| {
-                    Line::new(format!(
-                        "{}: the same file as {}. It {stays}.",
-                        p(),
-                        self.name(*item)
-                    ))
-                }),
-                Outcome::Waits => add(&|| {
-                    Line::new(format!(
-                        "{}: the same file waits in the library folder. vernicia checks it the next time that the \
-                         library opens. Keep your file until then.",
-                        p()
-                    ))
-                }),
-                Outcome::NearDuplicate { item } => add(&|| {
-                    anyway(format!(
-                        "{}: the same picture as {}, with other bytes. It {stays}.",
-                        p(),
-                        self.name(Some(*item))
-                    ))
-                }),
-                Outcome::DeletedBefore => add(&|| {
-                    anyway(format!(
-                        "{}: imported before and then deleted from the library. It {stays}.",
-                        p()
-                    ))
-                }),
-                Outcome::Skipped(why) => {
-                    add(&|| Line::new(format!("{}: skipped, {}", p(), skip_text(why, stays))))
+            let item = Preview {
+                label: Some("In the library"),
+                ..item
+            };
+            vec![this, item]
+        };
+        Some(match key {
+            Key::Head(..) => return None,
+            Key::Stopped(_) => text(format!(
+                "The import stopped: {}. Correct the cause, then import again.",
+                r.stopped.as_ref()?
+            )),
+            Key::Entry(_, i) => {
+                let e = r.entries.get(i)?;
+                let this = source(&e.path, e.file);
+                let request = || {
+                    Some(Request {
+                        file: e.file,
+                        group: r.group,
+                        ..Request::import_anyway(&d.source, d.source_id, d.mode, &e.path)
+                    })
+                };
+                let mut line = match &e.outcome {
+                    Outcome::Imported { item: new } => {
+                        let mut text = "Imported. It is in the library now.".to_string();
+                        let previews = match *d.again.get(&i)? {
+                            Some(id) => {
+                                text += &format!(" It looks like {}.", self.name(Some(id)));
+                                pair(item(*new), item(id))
+                            }
+                            None => vec![item(*new)],
+                        };
+                        Line {
+                            previews,
+                            ..about(&e.path, text)
+                        }
+                    }
+                    Outcome::Recorded => return None,
+                    Outcome::Duplicate { item } => {
+                        let name = self.name(*item);
+                        let text = match d.mode {
+                            // The file is in the library folder itself.
+                            Mode::Adopt => format!("Skipped, the same file as {name}."),
+                            _ if name == file_name(&e.path) => {
+                                format!("Skipped, already in the library.{stays}")
+                            }
+                            _ => format!("Skipped, already in the library as {name}.{stays}"),
+                        };
+                        Line {
+                            previews: vec![this],
+                            ..about(&e.path, text)
+                        }
+                    }
+                    Outcome::Waits => Line {
+                        previews: vec![this],
+                        ..about(
+                            &e.path,
+                            "The same file waits in the library folder. vernicia checks it the next time that the \
+                             library opens. Keep your file until then."
+                                .into(),
+                        )
+                    },
+                    Outcome::NearDuplicate { item: id } => Line {
+                        previews: pair(this, item(*id)),
+                        request: request(),
+                        ..about(
+                            &e.path,
+                            format!(
+                                "Skipped, the same picture as {}, with other bytes.{stays}",
+                                self.name(Some(*id))
+                            ),
+                        )
+                    },
+                    Outcome::DeletedBefore => Line {
+                        previews: vec![this],
+                        request: request(),
+                        ..about(
+                            &e.path,
+                            format!("Skipped, imported before and then deleted from the library.{stays}"),
+                        )
+                    },
+                    Outcome::Skipped(why) => {
+                        let icon = skip_icon(why);
+                        Line {
+                            previews: vec![Preview {
+                                picture: this.picture.filter(|_| icon.is_none()),
+                                icon: icon.or(this.icon),
+                                ..this
+                            }],
+                            ..about(&e.path, format!("Skipped, {}", skip_text(why, stays)))
+                        }
+                    }
+                    Outcome::Failed(why) if why == GONE => Line {
+                        previews: vec![this],
+                        ..about(
+                            &e.path,
+                            format!(
+                                "Not imported: {GONE} now. Connect the drive that holds it, then import it again."
+                            ),
+                        )
+                    },
+                    Outcome::Failed(why) => Line {
+                        previews: vec![this],
+                        ..about(
+                            &e.path,
+                            format!(
+                                "Not imported: {why}.{stays} Check that the file can be read and that the \
+                                 library folder has free space, then import it again."
+                            ),
+                        )
+                    },
+                };
+                if waits {
+                    line.text = "vernicia imports this file now.".into();
+                    line.request = None;
                 }
-                Outcome::Failed(why) => add(&|| {
-                    Line::new(format!(
-                        "{}: not imported: {why}. It {stays}. Check that the file can be read and \
-                         that the library folder has free space, then import it again.",
-                        p()
-                    ))
-                }),
+                line
             }
-        }
-        for (rel, item) in &d.report.possible {
-            add(&|| {
-                Line::new(format!(
-                    "{}: imported, a possible duplicate of {}. Compare the two photos.",
-                    path(rel),
-                    self.name(Some(*item))
-                ))
-            });
-        }
-        for (rel, why) in &d.report.parts {
-            add(&|| {
-                Line::new(format!(
-                    "{}: imported as a normal photo. Its video part is damaged: {why}.",
-                    path(rel)
-                ))
-            });
-        }
-        for rel in &d.report.not_done {
-            add(&|| Line::new(format!("{}: not done, it {stays}.", path(rel))));
-        }
-        for n in &d.report.notes {
-            add(&|| Line::new(n.clone()));
-        }
-        // A first adopt adds each file: a list of the new files is of use only next to files that had their record.
-        if d.report
-            .entries
-            .iter()
-            .any(|e| e.outcome == Outcome::Recorded)
-        {
-            for e in &d.report.entries {
-                if matches!(e.outcome, Outcome::Imported { .. }) {
-                    add(&|| Line::new(format!("{}: new in the library.", path(&e.path))));
+            Key::Possible(_, i) => {
+                let (rel, id) = r.possible.get(i)?;
+                // The file is in the library now, and a move deleted its source.
+                let new = r.entries.iter().find_map(|e| match e.outcome {
+                    Outcome::Imported { item } if e.path == *rel => Some(item),
+                    _ => None,
+                });
+                let this = new.map_or_else(|| source(rel, None), item);
+                Line {
+                    previews: pair(this, item(*id)),
+                    ..about(
+                        rel,
+                        format!(
+                            "Imported. It looks like {}. Compare the two photos.",
+                            self.name(Some(*id))
+                        ),
+                    )
                 }
             }
+            Key::NotDone(_, i) => {
+                let rel = r.not_done.get(i)?;
+                Line {
+                    previews: vec![source(rel, None)],
+                    ..about(rel, format!("Not done.{stays}"))
+                }
+            }
+            Key::Part(_, i) => {
+                let (rel, why) = r.parts.get(i)?;
+                about(
+                    rel,
+                    format!("Imported as a normal photo. Its video part is damaged: {why}."),
+                )
+            }
+            Key::Note(_, i) => text(r.notes.get(i)?.clone()),
+            Key::New(_, i) => about(&r.entries.get(i)?.path, "New in the library.".into()),
+        })
+    }
+}
+
+/// The group of a file with this outcome.
+fn group(o: &Outcome) -> Option<Group> {
+    match o {
+        Outcome::Imported { .. } | Outcome::Recorded => None,
+        Outcome::Duplicate { .. } | Outcome::Waits | Outcome::NearDuplicate { .. } => {
+            Some(Group::Duplicates)
+        }
+        Outcome::DeletedBefore => Some(Group::DeletedBefore),
+        Outcome::Skipped(_) | Outcome::Failed(_) => Some(Group::NotImported),
+    }
+}
+
+fn file_name(rel: &Path) -> String {
+    shown(rel.file_name().unwrap_or_default().as_bytes())
+}
+
+pub fn is_video(rel: &Path) -> bool {
+    let kind = rel.file_name().and_then(kind_by_name);
+    kind == Some(MediaKind::Video)
+}
+
+/// The icon of a file that the import did not read as a picture. `None`: the picture of the file can show.
+fn skip_icon(s: &Skip) -> Option<&'static str> {
+    match s {
+        Skip::NoAnswer | Skip::Open | Skip::OutsideLayout | Skip::Changed | Skip::InLibrary => None,
+        Skip::Hidden => Some("view-conceal-symbolic"),
+        Skip::LaterVideo => Some(VIDEO),
+        Skip::TooDeep | Skip::LibraryFolder => Some("folder-symbolic"),
+        Skip::Unsupported | Skip::Sidecar | Skip::LargeSidecar => Some("text-x-generic-symbolic"),
+        Skip::Empty | Skip::Symlink | Skip::NotRegular | Skip::Unreadable(_) | Skip::NoHeic => {
+            Some(NO_PICTURE)
         }
     }
 }
 
-/// Why the import skipped a file, for the report. `stays` tells where the file is, for example "stays at its source".
+/// Why the import skipped a file, for the report. `stays`: the sentence about the place of the file, or empty.
 fn skip_text(s: &Skip, stays: &str) -> String {
     match s {
         Skip::Hidden => "a hidden file or folder.".into(),
@@ -731,9 +1158,17 @@ fn skip_text(s: &Skip, stays: &str) -> String {
             )
         }
         Skip::Unsupported => "vernicia cannot read this file type.".into(),
-        Skip::NoAnswer => {
-            format!("vernicia could not check this file now. It {stays}. Import it again.")
+        Skip::NoHeic => format!("{NO_HEIC}.{stays}"),
+        Skip::LaterVideo => {
+            "vernicia cannot read this video format yet. It reads MP4, MOV and 3GP videos.".into()
         }
+        Skip::NoAnswer => {
+            format!("vernicia could not check this file now.{stays} Import it again.")
+        }
+        Skip::Open => format!(
+            "another program writes this file or a file that belongs to it now, or it wrote it some seconds ago.{stays} Import it \
+             again when it is ready."
+        ),
         Skip::Sidecar => "an XMP sidecar with no photo.".into(),
         Skip::LargeSidecar => {
             "the XMP sidecar is larger than 16 MiB. Its photo imports without it.".into()
@@ -751,14 +1186,21 @@ fn skip_text(s: &Skip, stays: &str) -> String {
     }
 }
 
-/// The items that the report names: the match of each duplicate and of each possible duplicate.
+/// The items that the report names: the match of each duplicate, and the two items of each possible duplicate. Also the new item of
+/// a report with one file: after *Import anyway*, its line shows it.
 pub fn item_ids(r: &Report) -> Vec<i64> {
+    let possible: HashSet<&Path> = r.possible.iter().map(|p| p.0.as_path()).collect();
     let mut ids: Vec<i64> = r
         .entries
         .iter()
         .filter_map(|e| match e.outcome {
             Outcome::Duplicate { item } => item,
             Outcome::NearDuplicate { item } => Some(item),
+            Outcome::Imported { item }
+                if r.entries.len() == 1 || possible.contains(e.path.as_path()) =>
+            {
+                Some(item)
+            }
             _ => None,
         })
         .chain(r.possible.iter().map(|p| p.1))
@@ -768,19 +1210,20 @@ pub fn item_ids(r: &Report) -> Vec<i64> {
     ids
 }
 
-/// The file names of the items `ids`, at most [`NAMES_MAX`], as the screen shows them (`item::screen_text`). Call
-/// it on a worker thread.
-pub fn names(db: &Db, ids: &[i64]) -> HashMap<i64, String> {
-    let Ok(r) = db.reader() else {
-        return HashMap::new();
+/// The items `ids` with their names as the screen shows them (`item::screen_text`). Call it on a worker thread.
+pub fn items(db: &Db, ids: &[i64]) -> HashMap<i64, Known> {
+    let rows = db.reader().and_then(|r| vernicia_core::grid::rows(&r, ids));
+    let known = |row: vernicia_core::grid::Row| {
+        let name = row.file.as_ref().and_then(|f| f.rel_path.file_name());
+        let name = name.and_then(|n| vernicia_core::item::screen_text(&n.to_string_lossy(), 256));
+        let known = Known {
+            name: name.unwrap_or_default(),
+            video: row.video,
+            file: row.file,
+        };
+        (row.id, known)
     };
-    ids.iter()
-        .take(NAMES_MAX)
-        .filter_map(|&id| {
-            let d = vernicia_core::item::details(&r, id).ok()??;
-            Some((id, vernicia_core::item::screen_text(&d.name, 256)?))
-        })
-        .collect()
+    rows.unwrap_or_default().into_iter().map(known).collect()
 }
 
 #[cfg(test)]
@@ -793,7 +1236,34 @@ mod tests {
             path: path.into(),
             outcome,
             sidecars: Vec::new(),
+            file: None,
         }
+    }
+
+    fn known(name: &str) -> Known {
+        Known {
+            name: name.into(),
+            ..Known::default()
+        }
+    }
+
+    /// The rows of the report as texts: `# title count` for a heading.
+    fn rows(i: &Importer) -> Vec<String> {
+        (0..i.rows())
+            .map(|n| match i.row(n).unwrap() {
+                Row::Head(g, n) => format!("# {} {n}", g.title()),
+                Row::Line(l, _) if l.title.is_empty() => l.text,
+                Row::Line(l, _) => format!("{}/{}: {}", l.folder, l.title, l.text),
+            })
+            .collect()
+    }
+
+    fn line(i: &Importer, title: &str) -> Line {
+        let line = |n| match i.row(n) {
+            Some(Row::Line(l, _)) if l.title == title => Some(*l),
+            _ => None,
+        };
+        (0..i.rows()).find_map(line).unwrap()
     }
 
     fn folders(folders: &[&str]) -> Sources {
@@ -858,7 +1328,7 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// LIB-048: the adopt after a lost database shows no dialog before its report. The progress line names the new
+    /// LIB-048: the adopt after a lost database shows no dialog before its report. The current work names the new
     /// database. A file that has its record gives a count and no line. The new files come after the files
     /// that need a look. The summary says that the next start goes on only when core tells that the rebuild is open.
     /// Control: a report with files outside the layout only does not say so.
@@ -869,8 +1339,9 @@ mod tests {
         assert_eq!(i.dialog(), Dialog::Hidden);
         let r = i.next_request().unwrap();
         assert_eq!((r.mode, r.source_id, r.only), (Mode::Adopt, (1, 2), None));
-        let (line, _, _) = i.progress(&Progress::default());
-        assert_eq!(line, "New database of /lib: looking for files");
+        let step = i.progress(&Progress::default());
+        assert_eq!(step.name, "Making a new database");
+        assert_eq!(step.detail, "/lib: looking for files");
         let entries = vec![
             entry("2024/05/01/a.jpg", Outcome::Recorded),
             entry("2024/05/02/a.jpg", Outcome::Duplicate { item: Some(1) }),
@@ -881,15 +1352,17 @@ mod tests {
             entries,
             ..Report::default()
         };
-        i.finished(report.clone(), HashMap::from([(1, "a.jpg".into())]));
+        i.finished(report.clone(), HashMap::from([(1, known("a.jpg"))]));
         assert_eq!(i.dialog(), Dialog::Report);
-        let lines: Vec<&str> = i.lines().iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
-            lines,
+            rows(&i),
             [
-                "/lib/2024/05/02/a.jpg: the same file as a.jpg. It stays where it is.",
-                "/lib/x/c.jpg: skipped, the file is not in a YYYY/MM/DD folder or in the folder undated.",
-                "/lib/2024/05/01/b.jpg: new in the library.",
+                "# Duplicates 1",
+                "/lib/2024/05/02/a.jpg: Skipped, the same file as a.jpg.",
+                "# Not Imported 1",
+                "/lib/x/c.jpg: Skipped, the file is not in a YYYY/MM/DD folder or in the folder undated.",
+                "# Notes 1",
+                "/lib/2024/05/01/b.jpg: New in the library.",
             ]
         );
         assert_eq!(
@@ -962,8 +1435,8 @@ mod tests {
             i.start();
             let want = if inside { Mode::Adopt } else { Mode::Copy };
             assert_eq!(i.next_request().unwrap().mode, want, "{paths:?}");
-            let line = i.progress(&Progress::default()).0;
-            assert_eq!(line.starts_with("Adding /"), inside, "{line}");
+            let name = i.progress(&Progress::default()).name;
+            assert_eq!(name.starts_with("Adding "), inside, "{name}");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -980,10 +1453,52 @@ mod tests {
         };
         i.finished(report, HashMap::new());
         assert_eq!(
-            i.lines()[0].text,
-            "/lib/2024/05/01/a.jpg: skipped, its content is not the content that vernicia recorded. vernicia did not \
+            rows(&i)[1],
+            "/lib/2024/05/01/a.jpg: Skipped, its content is not the content that vernicia recorded. vernicia did not \
              change the record or the file."
         );
+    }
+
+    /// EVT-030: all folders of one import have one group, also when a later one makes it, and *Import anyway* adds to the group of
+    /// its report. The next import gets a new group, and the adopt of a library gets none.
+    #[test]
+    fn one_import_has_one_group() {
+        let mut i = Importer::default();
+        running(&mut i, &["/a", "/b", "/c"]);
+        let first = i.next_request().unwrap().group.expect("a group");
+        let end = |i: &mut Importer, group| {
+            let report = Report {
+                entries: vec![entry("re.jpg", Outcome::NearDuplicate { item: 1 })],
+                group,
+                ..Report::default()
+            };
+            i.finished(report, HashMap::new());
+        };
+        // The first folder has no new picture, and the second one makes the group.
+        end(&mut i, Some(first));
+        assert_eq!(i.next_request().unwrap().group, Some(first));
+        let made = Pictures {
+            id: Some(7),
+            ..first
+        };
+        end(&mut i, Some(made));
+        assert_eq!(i.next_request().unwrap().group, Some(made));
+        // An import that did not start keeps the group.
+        i.finished(Report::default(), HashMap::new());
+        let line = i.rows.iter().position(|k| matches!(k, Key::Entry(..)));
+        assert!(i.anyway(line.unwrap()));
+        assert_eq!(i.next_request().unwrap().group, Some(made));
+        end(&mut i, Some(made));
+
+        i.adopt("/lib".into(), (1, 2));
+        assert_eq!(i.next_request().unwrap().group, None);
+        end(&mut i, None);
+        assert!(i.anyway(1));
+        assert_eq!(i.next_request().unwrap().group, None);
+        end(&mut i, None);
+        i.close();
+        running(&mut i, &["/d"]);
+        assert_eq!(i.next_request().unwrap().group.unwrap().id, None);
     }
 
     /// IMP-050: the owner changes to a new library in a dated folder while an import runs. The cancel of that import drops
@@ -991,9 +1506,11 @@ mod tests {
     #[test]
     fn a_cancel_keeps_the_adopt_of_a_new_library() {
         let mut i = Importer::default();
-        i.queue.push_back(Request::new("/src", (1, 1), Mode::Copy));
+        i.queue
+            .push_back(Request::new("/src", (1, 1), Mode::Copy).into());
         assert_eq!(i.next_request().unwrap().mode, Mode::Copy);
-        i.queue.push_back(Request::new("/src2", (1, 3), Mode::Copy));
+        i.queue
+            .push_back(Request::new("/src2", (1, 3), Mode::Copy).into());
         i.adopt("/lib".into(), (1, 2));
         i.cancel();
         let r = Report {
@@ -1017,7 +1534,7 @@ mod tests {
         i.finished(r, HashMap::new());
         assert!(!i.busy() && i.dialog() == Dialog::Report);
         let s = i.summary();
-        assert!(s.contains("You cancelled the import:"), "{s}");
+        assert!(s.contains("You cancelled the import."), "{s}");
         assert!(
             s.contains("At the next start, vernicia offers to continue."),
             "{s}"
@@ -1039,10 +1556,7 @@ mod tests {
                 ..Report::default()
             };
             i.finished(report, HashMap::new());
-            assert_eq!(
-                i.lines()[0].text,
-                "/lib/2024/05/01/a.jpg: not done, it stays where it is."
-            );
+            assert_eq!(rows(&i)[1], "/lib/2024/05/01/a.jpg: Not done.");
             let s = i.summary();
             let text = "You cancelled the import. No file changed. To add the files that are not done, import the \
                         folder again.";
@@ -1067,14 +1581,14 @@ mod tests {
             ..Report::default()
         };
         i.finished(report, HashMap::new());
-        let lines: Vec<&str> = i.lines().iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
-            lines,
+            rows(&i),
             [
-                "/src/cut.jpg: imported as a normal photo. Its video part is damaged: no <b>moov</b> box."
+                "# Notes 1",
+                "/src/cut.jpg: Imported as a normal photo. Its video part is damaged: no <b>moov</b> box."
             ]
         );
-        assert!(!i.lines()[0].has_anyway());
+        assert!(!line(&i, "cut.jpg").has_anyway());
         assert!(i.summary().starts_with("Imported: 2."), "{}", i.summary());
     }
 
@@ -1133,16 +1647,20 @@ mod tests {
         );
     }
 
-    /// IMP-040: the progress line has the count done and the count left. Before the walk ends, it pulses.
+    /// IMP-040: the progress has the count done and the count left. Before the walk ends, it has no total.
     #[test]
-    fn the_progress_line_has_done_and_left() {
+    fn the_progress_has_done_and_left() {
         let mut i = Importer::default();
         running(&mut i, &["/src"]);
         i.next_request().unwrap();
-        let (t, done, total) = i.progress(&Progress::default());
+        let step = |detail: &str, steps| Step {
+            name: "Importing".into(),
+            detail: detail.into(),
+            steps,
+        };
         assert_eq!(
-            (t.as_str(), done, total),
-            ("Import from /src: looking for files", 0, None)
+            i.progress(&Progress::default()),
+            step("/src: looking for files", (0, None))
         );
         let p = Progress {
             total: 10,
@@ -1153,11 +1671,7 @@ mod tests {
             },
             finished: false,
         };
-        let (t, done, total) = i.progress(&p);
-        assert_eq!(
-            (t.as_str(), done, total),
-            ("Import from /src: 4 of 10 files done, 6 left", 4, Some(10))
-        );
+        assert_eq!(i.progress(&p), step("/src: 6 left", (4, Some(10))));
     }
 
     /// IMP-040 and LIB-017: the report has the counts, a line with a cause for each file that the import did not
@@ -1177,6 +1691,8 @@ mod tests {
                 entry("gone.jpg", Outcome::DeletedBefore),
                 entry("notes.txt", Outcome::Skipped(Skip::Unsupported)),
                 entry("wait.jpg", Outcome::Skipped(Skip::NoAnswer)),
+                entry("half.jpg", Outcome::Skipped(Skip::Open)),
+                entry("a.heic", Outcome::Skipped(Skip::NoHeic)),
                 entry("bad.jpg", Outcome::Failed("disk error".into())),
             ],
             possible: vec![("undated.jpg".into(), 7)],
@@ -1186,68 +1702,48 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(item_ids(&report), [1, 7]);
-        i.finished(report, HashMap::from([(1, "a.jpg".to_string())]));
+        i.finished(report, HashMap::from([(1, known("a.jpg"))]));
         assert_eq!(i.dialog(), Dialog::Report);
         assert_eq!(
             i.summary(),
-            "Imported: 1. Duplicates: 3. Deleted before: 1. Skipped: 2. Failed: 1. Not done: 1. Possible \
-             duplicates: 1 (also in the imported count). You cancelled the import: each file that is not done \
-             stays at its source."
+            "Imported: 1. Duplicates: 3. Deleted before: 1. Skipped: 4. Failed: 1. Not done: 1. Possible \
+             duplicates: 1 (also in the imported count). You cancelled the import."
         );
-        let texts: Vec<(&str, bool)> = i
-            .lines()
-            .iter()
-            .map(|l| (l.text.as_str(), l.has_anyway()))
-            .collect();
         assert_eq!(
-            texts,
+            rows(&i),
             [
-                (
-                    "/src/same.jpg: the same file as a.jpg. It stays at its source.",
-                    false
-                ),
-                (
-                    "/src/twin.jpg: the same file waits in the library folder. vernicia checks it the next time that the \
-                     library opens. Keep your file until then.",
-                    false
-                ),
-                (
-                    "/src/re.jpg: the same picture as a.jpg, with other bytes. It stays at its source.",
-                    true
-                ),
-                (
-                    "/src/gone.jpg: imported before and then deleted from the library. It stays at its source.",
-                    true
-                ),
-                (
-                    "/src/notes.txt: skipped, vernicia cannot read this file type.",
-                    false
-                ),
-                (
-                    "/src/wait.jpg: skipped, vernicia could not check this file now. It stays at its source. Import it \
-                     again.",
-                    false
-                ),
-                (
-                    "/src/bad.jpg: not imported: disk error. It stays at its source. Check that the file can be \
-                     read and that the library folder has free space, then import it again.",
-                    false
-                ),
-                (
-                    "/src/undated.jpg: imported, a possible duplicate of a library photo. Compare the two photos.",
-                    false
-                ),
-                ("/src/late.jpg: not done, it stays at its source.", false),
-                ("a note", false),
+                "# Duplicates 3",
+                "/src/same.jpg: Skipped, already in the library as a.jpg.",
+                "/src/twin.jpg: The same file waits in the library folder. vernicia checks it the next time that the \
+                 library opens. Keep your file until then.",
+                "/src/re.jpg: Skipped, the same picture as a.jpg, with other bytes.",
+                "# Possible Duplicates 1",
+                "/src/undated.jpg: Imported. It looks like a library photo. Compare the two photos.",
+                "# Deleted Before 1",
+                "/src/gone.jpg: Skipped, imported before and then deleted from the library.",
+                "# Not Imported 6",
+                "/src/notes.txt: Skipped, vernicia cannot read this file type.",
+                "/src/wait.jpg: Skipped, vernicia could not check this file now. Import it \
+                 again.",
+                "/src/half.jpg: Skipped, another program writes this file or a file that belongs to it now, or it wrote it some \
+                 seconds ago. Import it again when it is ready.",
+                "/src/a.heic: Skipped, this build of vernicia has no HEIC support.",
+                "/src/bad.jpg: Not imported: disk error. Check that the file can be read and \
+                 that the library folder has free space, then import it again.",
+                "/src/late.jpg: Not done.",
+                "# Notes 1",
+                "a note",
             ]
         );
+        let anyway = |n: &usize| matches!(i.row(*n), Some(Row::Line(l, _)) if l.has_anyway());
+        assert_eq!((0..i.rows()).filter(anyway).collect::<Vec<_>>(), [3, 7]);
         assert!(
-            !i.anyway(0),
+            !i.anyway(1),
             "a duplicate with the same bytes has no action"
         );
-        assert!(!i.anyway(1), "a file that waits has no action");
-        assert!(i.anyway(3));
-        assert_eq!(i.dialog(), Dialog::Hidden);
+        assert!(!i.anyway(2), "a file that waits has no action");
+        assert!(!i.anyway(0), "a heading has no action");
+        assert!(i.anyway(7));
         let r = i.next_request().unwrap();
         assert_eq!(
             (r.source, r.mode, r.only, r.anyway),
@@ -1258,7 +1754,146 @@ mod tests {
                 true
             )
         );
-        assert!(!i.anyway(1), "no second action while an import runs");
+        assert!(!i.anyway(7), "no second import of a file that imports");
+    }
+
+    /// A copy leaves each source where it is, so only the report of a move tells where a skipped file is.
+    #[test]
+    fn only_a_move_tells_where_a_skipped_file_is() {
+        for (mode, stays) in [(Mode::Copy, ""), (Mode::Move, " It stays at its source.")] {
+            let mut i = Importer::default();
+            i.queue.push_back(Request::new("/src", (1, 1), mode).into());
+            i.next_request().unwrap();
+            let same = || Outcome::Duplicate { item: Some(1) };
+            let report = Report {
+                entries: vec![entry("a.jpg", same()), entry("b.jpg", same())],
+                ..Report::default()
+            };
+            i.finished(report, HashMap::from([(1, known("a.jpg"))]));
+            let want = [
+                "# Duplicates 2".into(),
+                format!("/src/a.jpg: Skipped, already in the library.{stays}"),
+                format!("/src/b.jpg: Skipped, already in the library as a.jpg.{stays}"),
+            ];
+            assert_eq!(rows(&i), want);
+        }
+    }
+
+    /// IMP-041: after *Import anyway*, the report stays open, and the line shows the result at its place. The counts of its group and
+    /// of the report are correct. A second one waits for the first.
+    #[test]
+    fn import_anyway_keeps_the_report() {
+        let mut i = Importer::default();
+        running(&mut i, &["/src"]);
+        i.next_request().unwrap();
+        let report = Report {
+            entries: vec![
+                entry("near.jpg", Outcome::NearDuplicate { item: 1 }),
+                entry("near2.jpg", Outcome::NearDuplicate { item: 1 }),
+                entry("gone.jpg", Outcome::DeletedBefore),
+                entry("gone2.jpg", Outcome::DeletedBefore),
+            ],
+            notes: vec!["Known.".into()],
+            ..Report::default()
+        };
+        i.finished(report, HashMap::from([(1, known("a.jpg"))]));
+        assert_eq!(i.dialog(), Dialog::Report);
+        let near = "/src/near.jpg: Skipped, the same picture as a.jpg, with other bytes.";
+        let near2 = near.replace("near", "near2");
+        let gone = "/src/gone.jpg: Skipped, imported before and then deleted from the library.";
+        let gone2 = gone.replace("gone", "gone2");
+        let before = [
+            "# Duplicates 2",
+            near,
+            &near2,
+            "# Deleted Before 2",
+            gone,
+            &gone2,
+            "# Notes 1",
+            "Known.",
+        ];
+        assert_eq!(rows(&i), before);
+
+        assert!(i.anyway(1) && i.anyway(4) && i.anyway(5));
+        assert_eq!(i.dialog(), Dialog::Report);
+        let now = |name: &str| format!("/src/{name}: vernicia imports this file now.");
+        let waits = [
+            "# Duplicates 2",
+            &now("near.jpg"),
+            &near2,
+            "# Deleted Before 2",
+            &now("gone.jpg"),
+            &now("gone2.jpg"),
+            "# Notes 1",
+            "Known.",
+        ];
+        assert_eq!(rows(&i), waits);
+        assert!(!line(&i, "near.jpg").has_anyway() && line(&i, "near2.jpg").has_anyway());
+
+        let only = |i: &mut Importer| i.next_request().unwrap().only.unwrap();
+        assert_eq!(only(&mut i), [PathBuf::from("near.jpg")]);
+        assert!(i.next_request().is_none(), "one import at a time");
+        let report = Report {
+            entries: vec![entry("near.jpg", Outcome::Imported { item: 9 })],
+            possible: vec![("near.jpg".into(), 1)],
+            notes: vec!["Known.".into(), "A note.".into()],
+            ..Report::default()
+        };
+        assert_eq!(item_ids(&report), [1, 9]);
+        assert!(i.finished(report, HashMap::from([(9, known("near.jpg"))])));
+        let imported = "/src/near.jpg: Imported. It is in the library now. It looks like a.jpg.";
+        assert_eq!(rows(&i)[..2], ["# Duplicates 1", imported]);
+        assert_eq!(i.take_missed(), None);
+        assert_eq!(rows(&i)[6..], ["# Notes 2", "Known.", "A note."]);
+        let l = line(&i, "near.jpg");
+        let shown: Vec<_> = l.previews.iter().map(|p| p.picture.clone()).collect();
+        assert_eq!(shown, [Some(Picture::Item(9)), Some(Picture::Item(1))]);
+        assert!(!l.has_anyway());
+
+        // The user closed the report. It stays closed, and a message tells about a file that is not in the library.
+        assert_eq!(only(&mut i), [PathBuf::from("gone.jpg")]);
+        i.close();
+        let report = Report {
+            stopped: Some("the disk is full".into()),
+            ..Report::default()
+        };
+        assert!(i.finished(report, HashMap::new()));
+        assert_eq!(i.dialog(), Dialog::Hidden);
+        let missed = i.take_missed().unwrap().what;
+        assert!(missed.starts_with("gone.jpg: Not imported: the disk is full."));
+        let failed = "/src/gone.jpg: Not imported: the disk is full. Check that the file can be read \
+                      and that the library folder has free space, then import it again.";
+        assert_eq!(rows(&i)[3..5], ["# Deleted Before 1", failed]);
+        assert!(!line(&i, "gone.jpg").has_anyway());
+
+        // A cancel gives the action back, also to a line that waits.
+        assert_eq!(only(&mut i), [PathBuf::from("gone2.jpg")]);
+        assert!(i.anyway(2));
+        i.cancel();
+        assert!(line(&i, "near2.jpg").has_anyway());
+        let cancelled = Report {
+            cancelled: true,
+            ..Report::default()
+        };
+        assert!(i.finished(cancelled, HashMap::new()));
+        assert_eq!(rows(&i)[5], gone2);
+        assert!(line(&i, "gone2.jpg").has_anyway() && !i.busy());
+        assert_eq!(
+            i.summary(),
+            "Imported: 1. Duplicates: 1. Deleted before: 1. Skipped: 0. Failed: 1. Possible duplicates: 1 (also in \
+             the imported count)."
+        );
+
+        // Core gives no entry for a file that is gone. The line tells it.
+        assert!(i.anyway(2));
+        assert_eq!(only(&mut i), [PathBuf::from("near2.jpg")]);
+        i.finished(Report::default(), HashMap::new());
+        assert_eq!(
+            rows(&i)[2],
+            "/src/near2.jpg: Not imported: the file is not at its source now. Connect the drive that holds it, then \
+             import it again."
+        );
+        assert!(!line(&i, "near2.jpg").has_anyway());
     }
 
     /// IMP-001: the sources that come before a library opens (the files of the command line at the start) wait in the
@@ -1283,34 +1918,122 @@ mod tests {
         );
     }
 
-    /// IMP-040: the report has at most `LINES_MAX` lines and a line with the count of the others. Only these lines get
-    /// a text, so a report of many files stays cheap on the UI thread.
+    /// IMP-041: the groups are in their order, each with its count, and a group with no entry does not show. The two pictures of a
+    /// possible duplicate are items of the library, because a move deleted the source. Each other entry shows its source file.
     #[test]
-    fn the_report_has_at_most_200_lines() {
+    fn the_report_has_groups_with_pictures() {
+        let mut i = Importer::default();
+        running(&mut i, &["/src"]);
+        i.next_request().unwrap();
+        let report = Report {
+            entries: vec![
+                entry(".hidden", Outcome::Skipped(Skip::Hidden)),
+                entry("new.jpg", Outcome::Imported { item: 7 }),
+                entry("d/near.jpg", Outcome::NearDuplicate { item: 1 }),
+                entry("gone.jpg", Outcome::DeletedBefore),
+                entry("same.jpg", Outcome::Duplicate { item: Some(1) }),
+                entry("open.jpg", Outcome::Skipped(Skip::Open)),
+                entry("cut.jpg", Outcome::Failed("the file is damaged".into())),
+                entry("b.mkv", Outcome::Skipped(Skip::LaterVideo)),
+                entry("clip.mp4", Outcome::Duplicate { item: None }),
+            ],
+            possible: vec![("new.jpg".into(), 2)],
+            not_done: vec!["late.jpg".into()],
+            notes: vec!["a note".into()],
+            ..Report::default()
+        };
+        assert_eq!(item_ids(&report), [1, 2, 7]);
+        let items = HashMap::from([
+            (1, known("a.jpg")),
+            (2, known("b.jpg")),
+            (7, known("new.jpg")),
+        ]);
+        i.finished(report, items);
+        let rows = rows(&i);
+        let heads: Vec<&String> = rows.iter().filter(|r| r.starts_with('#')).collect();
+        assert_eq!(
+            heads,
+            [
+                "# Duplicates 3",
+                "# Possible Duplicates 1",
+                "# Deleted Before 1",
+                "# Not Imported 5",
+                "# Notes 1"
+            ]
+        );
+        let source = |rel: &str| Picture::Source {
+            dir: "/src".into(),
+            dir_id: folder_id(Path::new("/src")),
+            rel: rel.into(),
+            file: None,
+        };
+        type Seen = (Option<Picture>, Option<&'static str>, Option<&'static str>);
+        let seen = |title: &str| -> Vec<Seen> {
+            let previews = line(&i, title).previews.into_iter();
+            previews.map(|p| (p.picture, p.icon, p.label)).collect()
+        };
+        let (this, library) = (Some("This file"), Some("In the library"));
+        let near = [
+            (Some(source("d/near.jpg")), None, this),
+            (Some(Picture::Item(1)), None, library),
+        ];
+        assert_eq!(seen("near.jpg"), near);
+        let new = [
+            (Some(Picture::Item(7)), None, this),
+            (Some(Picture::Item(2)), None, library),
+        ];
+        assert_eq!(seen("new.jpg"), new);
+        for rel in ["gone.jpg", "same.jpg", "open.jpg", "cut.jpg", "late.jpg"] {
+            assert_eq!(seen(rel), [(Some(source(rel)), None, None)], "{rel}");
+        }
+        assert_eq!(
+            seen("clip.mp4"),
+            [(Some(source("clip.mp4")), Some(VIDEO), None)]
+        );
+        assert_eq!(seen("b.mkv"), [(None, Some(VIDEO), None)]);
+        assert_eq!(
+            seen(".hidden"),
+            [(None, Some("view-conceal-symbolic"), None)]
+        );
+        assert_eq!(line(&i, "near.jpg").folder, "/src/d");
+        assert!(line(&i, "near.jpg").has_anyway() && line(&i, "gone.jpg").has_anyway());
+        assert!(!line(&i, "same.jpg").has_anyway());
+        assert!(rows[1..4].contains(
+            &"/src/d/near.jpg: Skipped, the same picture as a.jpg, with other bytes.".into()
+        ));
+        // The card of a group has round corners at its first and its last line.
+        let ends = |n| match i.row(n) {
+            Some(Row::Line(_, ends)) => ends,
+            _ => panic!("no line {n}"),
+        };
+        assert_eq!(
+            [ends(1), ends(2), ends(3)],
+            [[true, false], [false; 2], [false, true]]
+        );
+        assert_eq!(ends(5), [true, true]);
+        assert!(i.row(i.rows()).is_none());
+    }
+
+    /// IMP-041: the report has a row for each entry of a large import, and a text only for a row that shows.
+    #[test]
+    fn the_report_has_a_row_for_each_entry() {
         let mut i = Importer::default();
         running(&mut i, &["/src"]);
         i.next_request().unwrap();
         let entries = (0..100_000)
             .map(|n| entry(&format!("{n}.txt"), Outcome::Skipped(Skip::Unsupported)))
             .collect();
-        i.finished(
-            Report {
-                entries,
-                notes: vec!["a note".into()],
-                ..Report::default()
-            },
-            HashMap::new(),
-        );
-        assert_eq!(i.lines().len(), LINES_MAX + 1);
-        assert_eq!(
-            i.lines()[LINES_MAX - 1].text,
-            "/src/199.txt: skipped, vernicia cannot read this file type."
-        );
-        assert_eq!(i.lines()[LINES_MAX].text, "And 99801 more lines.");
-        assert!(
-            i.summary()
-                .starts_with("Imported: 0. Duplicates: 0. Deleted before: 0. Skipped: 100000.")
-        );
+        let report = Report {
+            entries,
+            ..Report::default()
+        };
+        i.finished(report, HashMap::new());
+        assert_eq!(i.rows(), 100_001);
+        let Some(Row::Line(l, ends)) = i.row(100_000) else {
+            panic!("no last line");
+        };
+        assert_eq!((l.title.as_str(), ends), ("99999.txt", [false, true]));
+        assert_eq!(l.text, "Skipped, vernicia cannot read this file type.");
     }
 
     /// A `Media` whose probe waits until the test drops the sender of `go`.
@@ -1330,7 +2053,7 @@ mod tests {
         }
     }
 
-    /// IMP-013: a tick with the cancel of the status line stops the running import and drops the request that waits.
+    /// IMP-013: a tick with the cancel of the user stops the running import and drops the request that waits.
     /// The probe of the first file waits until the cancel is set, so the import cannot end before the cancel. The
     /// report then says that the owner cancelled, and no other request runs.
     #[test]
@@ -1361,11 +2084,11 @@ mod tests {
             Arc::new(vernicia_core::pool::Pool::new(std::num::NonZero::new(2).unwrap()).unwrap());
         let h = vernicia_core::import::start(Arc::clone(&db), pool, media, req, None).unwrap();
         reached.recv().unwrap();
-        let (label, _, total) = i
+        let step = i
             .tick(false, &h)
             .expect("the probe waits, so the import runs");
-        assert!(label.starts_with(&format!("Import from {a}: ")), "{label}");
-        assert_eq!(total, Some(20));
+        assert!(step.detail.starts_with(&format!("{a}: ")), "{step:?}");
+        assert_eq!(step.steps.1, Some(20));
         assert!(i.tick(true, &h).is_some(), "the probe still waits");
         drop(go);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -1383,9 +2106,7 @@ mod tests {
             "the request of b runs"
         );
         assert!(
-            i.summary().ends_with(
-                "You cancelled the import: each file that is not done stays at its source."
-            ),
+            i.summary().ends_with("You cancelled the import."),
             "{}",
             i.summary()
         );
@@ -1450,7 +2171,7 @@ mod tests {
                 if swap == "before anyway" {
                     swap_now();
                 }
-                assert!(i.anyway(0));
+                assert!(i.anyway(1));
                 check(&run(i.next_request().unwrap()), swap != "none");
                 drop(db);
                 std::fs::remove_dir_all(&d).unwrap();

@@ -47,7 +47,7 @@ fn add(c: &Connection, path: &[u8], ts: i64) -> i64 {
     item
 }
 
-/// A second version (seq 1) of `item` with the file `path`.
+/// One more version of `item` with the file `path`.
 fn add_version(c: &Connection, item: i64, path: &[u8]) {
     c.execute(
         "INSERT INTO file (rel_path, name, size, mtime, sha256, format) VALUES (?1, 'v', 1, 0, ?2, 'jpeg')",
@@ -55,7 +55,7 @@ fn add_version(c: &Connection, item: i64, path: &[u8]) {
     )
     .unwrap();
     c.execute(
-        "INSERT INTO version (item_id, seq, file_id, created_ts) VALUES (?1, 1, ?2, 0)",
+        "INSERT INTO version (item_id, seq, file_id, created_ts) VALUES (?1, (SELECT max(seq) + 1 FROM version WHERE item_id = ?1), ?2, 0)",
         [item, c.last_insert_rowid()],
     )
     .unwrap();
@@ -119,6 +119,39 @@ fn entries_are_newest_first_with_the_burst_cover_only() {
     );
 }
 
+/// VIEW-017: the new pictures are the cells of the grid with the orange dot, in the grid order. The cover stands for its burst.
+#[test]
+fn the_new_pictures_are_the_cells_with_the_orange_dot() {
+    let lib = library("unseen");
+    let db = open(&lib);
+    write(&db, |c| {
+        for (i, ts) in [100, 300, 200, 200, 400, 500, 250, 251].iter().enumerate() {
+            add(c, format!("{i}.jpg").as_bytes(), *ts);
+        }
+        let set = |sql: &str| c.execute_batch(sql).unwrap();
+        // 5 is in the trash, 6 is hidden, 7 is the cover of 8, and somebody looked at 2.
+        set(
+            "UPDATE item SET unseen = 1 WHERE id <> 2; UPDATE item SET trashed_at = 1 WHERE id = 5;",
+        );
+        set("UPDATE item SET hidden = 1 WHERE id = 6; INSERT INTO burst (cover_id) VALUES (7);");
+        set("UPDATE item SET burst_id = 1 WHERE id IN (7, 8);");
+    });
+    let new = || {
+        let r = db.reader().unwrap();
+        let all = grid::entries(&r).unwrap();
+        let new = grid::unseen(&r).unwrap();
+        assert!(new.iter().all(|n| all.contains(n)));
+        let ids: Vec<i64> = new.iter().map(|e| e.id).collect();
+        let dots = grid::rows(&r, &all.iter().map(|e| e.id).collect::<Vec<_>>()).unwrap();
+        let dots = dots.iter().filter(|r| r.unseen).map(|r| r.id);
+        assert_eq!(ids, dots.collect::<Vec<_>>());
+        ids
+    };
+    assert_eq!(new(), [7, 3, 4, 1]);
+    write(&db, |c| grid::look(c, &[(7, None), (3, None)]).unwrap());
+    assert_eq!(new(), [4, 1]);
+}
+
 /// The grid order reads the partial index `item_grid` alone, with no table row: the list of 500,000 items needs no
 /// full table read. Control: the same query without the burst condition cannot use the index.
 #[test]
@@ -149,7 +182,7 @@ fn entries_read_the_grid_index_only() {
 fn rows_have_the_marks_and_the_file() {
     let lib = library("rows");
     let db = open(&lib);
-    let (plain, stacked, cover, f2) = write(&db, |c| {
+    let (plain, stacked, cover, f2, pair, alone) = write(&db, |c| {
         let plain = add(c, b"2024/05/01/a.jpg", 100);
         let stacked = add(c, b"2024/05/01/b.jpg", 101);
         add_version(c, stacked, b"2024/05/01/b_modified.jpg");
@@ -164,9 +197,26 @@ fn rows_have_the_marks_and_the_file() {
             [set, cover, f2, f3],
         )
         .unwrap();
-        (plain, stacked, cover, f2)
+        c.execute("UPDATE item SET unseen = 1 WHERE id = ?1", [cover])
+            .unwrap();
+        c.execute("UPDATE item SET changed = 1 WHERE id = ?1", [stacked])
+            .unwrap();
+        // A pair of a RAW file and a JPEG with an edited version, and a RAW file alone.
+        let pair = add(c, b"2024/05/01/d.jpg", 105);
+        add_version(c, pair, b"2024/05/01/d.dng");
+        add_version(c, pair, b"2024/05/01/d_modified.jpg");
+        let alone = add(c, b"2024/05/01/e.dng", 106);
+        c.execute(
+            "UPDATE file SET format = 'raw' WHERE rel_path LIKE '%.dng'",
+            [],
+        )
+        .unwrap();
+        (plain, stacked, cover, f2, pair, alone)
     });
     let r = db.reader().unwrap();
+    let raws = grid::rows(&r, &[plain, stacked, pair, alone]).unwrap();
+    let raws: Vec<_> = raws.iter().map(|r| (r.versions, r.raw)).collect();
+    assert_eq!(raws, [(1, false), (2, false), (2, true), (0, true)]);
     let rows = grid::rows(&r, &[cover, 999_999, stacked, plain]).unwrap();
     assert_eq!(
         rows.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -175,6 +225,8 @@ fn rows_have_the_marks_and_the_file() {
     assert_eq!((rows[0].versions, rows[0].frames), (1, 3));
     assert_eq!((rows[1].versions, rows[1].frames), (2, 0));
     assert_eq!((rows[2].versions, rows[2].frames), (1, 0));
+    let dots: Vec<_> = rows.iter().map(|r| (r.unseen, r.changed)).collect();
+    assert_eq!(dots, [(true, false), (false, true), (false, false)]);
     let f = rows[2].file.as_ref().unwrap();
     assert_eq!(f.rel_path, Path::new("2024/05/01/a.jpg"));
     assert_eq!((f.size, f.mtime_ns, f.sha256), (7, 9, [plain as u8; 32]));
@@ -359,7 +411,7 @@ fn item_open_refuses_each_unsafe_file() {
     use std::os::unix::fs::MetadataExt;
     use vernicia_core::db::Kind;
     use vernicia_core::grid::FileRef;
-    use vernicia_core::item::open as open_item;
+    use vernicia_core::item::{location, open as open_item};
     let lib = library("item-open");
     fs::create_dir(lib.join("real")).unwrap();
     fs::write(lib.join("real/a.jpg"), b"photo").unwrap();
@@ -428,4 +480,128 @@ fn item_open_refuses_each_unsafe_file() {
         .collect();
     assert_eq!(wrong, Vec::<&str>::new(), "not refused");
     assert_eq!(kind(file("real/none.jpg")), Kind::Io, "a missing file");
+
+    // `location` has the same checks of the path, and it follows a library folder with a new name.
+    let place = |f: FileRef| location(root.as_fd(), &f).map_err(|e| e.kind);
+    let real = lib.canonicalize().unwrap();
+    assert_eq!(place(file("real/a.jpg")), Ok(real.join("real/a.jpg")));
+    for bad in ["link/a.jpg", "s.jpg", "real/../real/a.jpg"] {
+        assert_eq!(place(file(bad)), Err(Kind::Unsafe), "{bad}");
+    }
+    let out = like("../grid-item-open-outside.jpg", &outside);
+    assert_eq!(place(out), Err(Kind::Unsafe));
+    assert_eq!(place(file("real/none.jpg")), Err(Kind::Io));
+    let moved = library("item-open-moved");
+    fs::rename(&lib, &moved).unwrap();
+    let moved = moved.canonicalize().unwrap();
+    assert_eq!(place(file("real/a.jpg")), Ok(moved.join("real/a.jpg")));
+}
+
+/// A file that another program changed after the import has its location. Control: `open` refuses each change. A symlink,
+/// a FIFO and a folder in its place have no location.
+#[test]
+fn a_changed_file_has_its_location() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    use vernicia_core::db::Kind;
+    use vernicia_core::grid::FileRef;
+    use vernicia_core::item::{location, open as open_item};
+    let lib = library("item-changed").canonicalize().unwrap();
+    let path = lib.join("a.jpg");
+    fs::write(&path, b"photo").unwrap();
+    let m = fs::metadata(&path).unwrap();
+    let file = FileRef {
+        rel_path: "a.jpg".into(),
+        sha256: [0; 32],
+        size: 5,
+        mtime_ns: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+    };
+    let root = fs::File::open(&lib).unwrap();
+    let opens = || open_item(root.as_fd(), &file).map(drop).map_err(|e| e.kind);
+    let place = || location(root.as_fd(), &file).map_err(|e| e.kind);
+    let time = |t| {
+        let f = fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(t).unwrap();
+    };
+    let before = m.modified().unwrap();
+    assert_eq!((opens(), place()), (Ok(()), Ok(path.clone())));
+
+    time(before + std::time::Duration::from_secs(9));
+    assert_eq!((opens(), place()), (Err(Kind::Unsafe), Ok(path.clone())));
+    fs::write(&path, b"longer photo").unwrap();
+    time(before);
+    assert_eq!((opens(), place()), (Err(Kind::Unsafe), Ok(path.clone())));
+    let new = lib.join("new.jpg");
+    fs::write(&new, b"another photo").unwrap();
+    fs::rename(&new, &path).unwrap();
+    assert_eq!((opens(), place()), (Err(Kind::Unsafe), Ok(path.clone())));
+
+    let other = lib.join("other.jpg");
+    fs::rename(&path, &other).unwrap();
+    assert_eq!(place(), Err(Kind::Io), "a missing file");
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert_eq!(place(), Err(Kind::Unsafe), "a symlink");
+    fs::remove_file(&path).unwrap();
+    let fifo = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(fifo.unwrap().success());
+    assert_eq!(place(), Err(Kind::Unsafe), "a FIFO");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(place(), Err(Kind::Unsafe), "a folder");
+}
+
+/// VIEW-032: a series has its frames in the order of the capture, with no frame of the trash and no hidden one. The versions
+/// have no RAW file, and the current one stands for the item. Another version gives its own file. Control: a photo with
+/// neither has no set, and a version of another item gives no file.
+#[test]
+fn the_sets_of_an_item() {
+    use vernicia_core::item::{self, Pic};
+    let lib = library("sets");
+    let db = open(&lib);
+    let ids = write(&db, |c| {
+        let ids = [500, 300, 400, 100, 200].map(|ts| add(c, format!("{ts}.jpg").as_bytes(), ts));
+        c.execute("INSERT INTO burst (cover_id) VALUES (?1)", [ids[0]])
+            .unwrap();
+        c.execute("UPDATE item SET burst_id = 1 WHERE id < ?1 + 5", [ids[0]])
+            .unwrap();
+        c.execute("UPDATE item SET trashed_at = 1 WHERE id = ?1", [ids[3]])
+            .unwrap();
+        c.execute("UPDATE item SET hidden = 1 WHERE id = ?1", [ids[4]])
+            .unwrap();
+        for path in [&b"edit.jpg"[..], b"raw.dng", b"last.jpg"] {
+            add_version(c, ids[0], path);
+        }
+        c.execute_batch(
+            "UPDATE file SET format = 'raw' WHERE rel_path = CAST('raw.dng' AS BLOB); \
+             UPDATE item SET width = 4, height = 3; \
+             UPDATE item SET current_version_id = (SELECT v.id FROM version v JOIN file f ON f.id = v.file_id \
+             WHERE f.rel_path = CAST('edit.jpg' AS BLOB)) WHERE burst_frame = 0 AND burst_id = 1",
+        )
+        .unwrap();
+        let single = add(c, b"single.jpg", 9);
+        [ids[0], ids[1], ids[2], single]
+    });
+    let r = db.reader().unwrap();
+    let read = |pic: Pic| {
+        let mut d = item::details(&r, pic).unwrap().unwrap();
+        item::sets(&r, &mut d).unwrap();
+        d
+    };
+    let path = |f: &Option<grid::FileRef>| f.as_ref().unwrap().rel_path.display().to_string();
+    let d = read(ids[0].into());
+    let series: Vec<i64> = d.series.iter().map(|p| p.pic.item).collect();
+    assert_eq!(series, [ids[1], ids[2], ids[0]]);
+    let edits: Vec<_> = d.edits.iter().map(|p| path(&p.file)).collect();
+    assert_eq!(edits, ["500.jpg", "edit.jpg", "last.jpg"]);
+    assert_eq!(d.edits[1].pic, Pic::from(ids[0]));
+    assert_eq!((path(&d.file), d.width), ("edit.jpg".into(), Some(4)));
+    let other = read(d.edits[2].pic);
+    assert_eq!((path(&other.file), other.width), ("last.jpg".into(), None));
+    let single = read(ids[3].into());
+    assert!(single.series.is_empty() && single.edits.is_empty());
+    let wrong = Pic {
+        item: ids[3],
+        version: d.edits[2].pic.version,
+    };
+    assert_eq!(read(wrong).file, None);
 }

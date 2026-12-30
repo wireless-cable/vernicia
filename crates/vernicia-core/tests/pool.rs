@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use vernicia_core::pool::{Class, Pool, worker_count};
 
-const CLASSES: [Class; 5] = [
+const CLASSES: [Class; 6] = [
     Class::VisibleThumbnail,
+    Class::Neighbour,
     Class::Import,
     Class::StoredPreview,
     Class::Preload,
@@ -270,6 +271,38 @@ fn a_pool_needs_a_helper() {
     assert!(Pool::<CountingHelper>::with_helpers(Vec::new()).is_err());
 }
 
+/// A source that hangs in its open holds no thumbnail, and its helper job runs after the open. An open with no file runs no
+/// helper job. The drop of the pool ends while an open runs in it.
+#[test]
+fn a_hung_open_stops_no_thumbnail() {
+    for n in [1, 2, 4] {
+        let pool = Pool::with_helpers(helpers(n)).expect("pool");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        for i in 0..2 * n + 2 {
+            let (g, tx) = (Arc::clone(&gate), tx.clone());
+            let open = move || {
+                drop(g.1.wait_while(g.0.lock().unwrap(), |go| !*go).unwrap());
+                (i > 0).then_some(i)
+            };
+            pool.submit_after(Class::VisibleThumbnail, open, move |_, i| {
+                tx.send(i).unwrap();
+            });
+        }
+        let other = tx.clone();
+        pool.submit_with(Class::VisibleThumbnail, move |_| other.send(100).unwrap());
+        assert_eq!(rx.recv_timeout(LIMIT), Ok(100), "n {n}");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let mut done: Vec<_> = (0..2 * n + 1)
+            .map(|_| rx.recv_timeout(LIMIT).expect("a job after its open"))
+            .collect();
+        done.sort();
+        assert_eq!(done, (1..2 * n + 2).collect::<Vec<_>>());
+        drop(pool);
+    }
+}
+
 /// A helper job of a higher class overtakes the queued helper jobs of lower classes, and each job gets the helper of
 /// its thread.
 #[test]
@@ -287,6 +320,7 @@ fn helper_jobs_run_by_class() {
         (Class::Ai, "ai"),
         (Class::Preload, "preload"),
         (Class::Import, "import"),
+        (Class::Neighbour, "neighbour"),
         (Class::StoredPreview, "preview"),
         (Class::VisibleThumbnail, "thumb"),
     ] {
@@ -296,13 +330,14 @@ fn helper_jobs_run_by_class() {
         });
     }
     gate_tx.send(()).unwrap();
-    let got: Vec<_> = (0..5)
+    let got: Vec<_> = (0..6)
         .map(|_| rx.recv_timeout(LIMIT).expect("job ran"))
         .collect();
     assert_eq!(
         got,
         [
             ("thumb", 0),
+            ("neighbour", 0),
             ("import", 0),
             ("preview", 0),
             ("preload", 0),

@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
@@ -26,9 +27,16 @@ pub type Error = crate::error::Error<Kind>;
 fn sql(e: rusqlite::Error) -> Error {
     let kind = match e.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => Kind::Corrupt,
+        _ if is_symlink(&e) => Kind::Unsafe,
         _ => Kind::Sqlite,
     };
     Error::new(kind, e.to_string())
+}
+
+/// SQLite found a symlink in the path of a file.
+fn is_symlink(e: &rusqlite::Error) -> bool {
+    e.sqlite_error()
+        .is_some_and(|e| e.extended_code.get() == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK)
 }
 
 pub(crate) fn io(path: &Path, e: Errno) -> Error {
@@ -48,10 +56,11 @@ pub fn mtime_ns(st: &rustix::fs::Stat) -> i64 {
         .saturating_add(st.st_mtime_nsec as i64)
 }
 
-/// No `SQLITE_OPEN_NOFOLLOW`: SQLite opens each file through the folder link `/proc/self/fd/<fd>`, and that flag
-/// refuses each symlink. [`open_pinned`] does the symlink check.
-const SQLITE_FLAGS: OpenFlags =
-    OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+/// `NOFOLLOW` refuses a symlink in each part of a path, so each path comes from [`real_path`]. SQLite uses the flags of
+/// the connection also for the new file of a `VACUUM INTO`.
+const SQLITE_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_WRITE
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 
 /// The lowest SQLite version: 3.55 has the protection against a hostile super-journal name. The bundled SQLite of
 /// rusqlite gives it; a system SQLite can be older.
@@ -148,23 +157,20 @@ pub(crate) fn same_file(
     }
 }
 
-/// Opens `name` in the folder `dir` with SQLite, through the path `/proc/self/fd/<dir>/<name>`. SQLite resolves the
-/// folder link to the path that `dir` has now, and it makes the paths of the `-wal` and `-shm` files from it. Thus a
-/// rename of the folder after the open does not change the files of a new connection. SQLite also follows a
-/// symlink at `name`, so the connection is refused when its file path is not `<path of dir>/<name>`. Fails when
-/// `/proc` is not mounted.
+/// Opens `name` in the folder `dir` with SQLite, through the path that `dir` has now. SQLite makes the paths of the
+/// `-wal` and `-shm` files from it. Thus a rename of the folder after the open does not change the files of a new
+/// connection. The connection is refused when `name` is a symlink, and when its file path is not `<path of dir>/<name>`.
+/// Fails when `/proc` is not mounted.
 pub(crate) fn open_pinned(dir: &OwnedFd, name: &str, shown: &Path) -> Result<Connection, Error> {
-    let link = proc_link(Path::new("/proc"), dir, shown)?;
-    let conn = Connection::open_with_flags(link.join(name), SQLITE_FLAGS).map_err(sql)?;
+    let path = real_path(dir, shown)?.join(name);
+    let conn = Connection::open_with_flags(path, SQLITE_FLAGS).map_err(sql)?;
     // PRAGMA database_list reads no page, so a hot journal of a wrong file is not rolled back.
     let opened: Vec<u8> = conn
         .query_row("PRAGMA database_list", [], |r| {
             Ok(r.get_ref(2)?.as_bytes()?.to_vec())
         })
         .map_err(sql)?;
-    let want = std::fs::read_link(&link)
-        .map_err(|e| Error::new(Kind::Io, format!("{}: {e}", link.display())))?
-        .join(name);
+    let want = real_path(dir, shown)?.join(name);
     if opened != want.as_os_str().as_bytes() {
         return Err(Error::new(
             Kind::Unsafe,
@@ -176,6 +182,26 @@ pub(crate) fn open_pinned(dir: &OwnedFd, name: &str, shown: &Path) -> Result<Con
         ));
     }
     Ok(conn)
+}
+
+/// Writes the pages in use of `conn` to the empty file `name` in `dir`. When `conn` is from [`open_pinned`], SQLite follows
+/// no symlink that another program puts at `name`. The inner result is the one of SQLite.
+pub(crate) fn vacuum_into(
+    conn: &Connection,
+    dir: &OwnedFd,
+    name: &str,
+    shown: &Path,
+) -> Result<rusqlite::Result<()>, Error> {
+    let target = real_path(dir, shown)?.join(name);
+    // A path does not have to be UTF-8.
+    let target = ValueRef::Text(target.as_os_str().as_bytes());
+    Ok(conn.execute("VACUUM INTO ?1", [target]).map(drop))
+}
+
+/// The path that the open folder or file `dir` has now. It has no symlink.
+pub(crate) fn real_path(dir: impl AsFd, shown: &Path) -> Result<PathBuf, Error> {
+    let link = proc_link(Path::new("/proc"), &dir, shown)?;
+    std::fs::read_link(&link).map_err(|e| Error::new(Kind::Io, format!("{}: {e}", link.display())))
 }
 
 /// The link `<proc>/self/fd/<dir>`. Fails when it does not give the folder `dir`, for example when `/proc` is not

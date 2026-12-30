@@ -14,6 +14,10 @@
 //!
 //! `<name>#<n>` stops at the time number `n` that the process comes to the failpoint. `<name>` alone is `<name>#1`.
 //!
+//! `hang:<name>` stops only the thread that comes to the failpoint, until the end of the process. It shows a disk that
+//! gives no answer in the middle of a work. `slow:<name>` stops this thread for some seconds, so that a test can act
+//! in the middle of a work.
+//!
 //! The process reads both once, at the first failpoint. Before the abort, it becomes not dumpable, so the abort
 //! writes no core dump.
 
@@ -42,10 +46,26 @@ pub fn arg(name: &str) -> String {
 
 #[doc(hidden)]
 pub fn hit(name: &str) {
-    let hits = |(n, at, times): &(String, u32, AtomicU32)| {
-        n == name && times.fetch_add(1, Ordering::Relaxed) + 1 == *at
+    let hits = |prefix: &'static str| {
+        let all = active()
+            .iter()
+            .filter(move |(n, ..)| n.strip_prefix(prefix) == Some(name));
+        // Each one counts, also after a hit.
+        all.filter(|(_, at, times)| times.fetch_add(1, Ordering::Relaxed) + 1 == *at)
+            .count()
+            > 0
     };
-    if active().iter().any(hits) {
+    if hits("slow:") {
+        eprintln!("failpoint {name}: slow");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+    }
+    if hits("hang:") {
+        eprintln!("failpoint {name}: hang");
+        loop {
+            std::thread::park();
+        }
+    }
+    if hits("") {
         eprintln!("failpoint {name}: abort");
         let _ =
             rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);

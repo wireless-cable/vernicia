@@ -35,6 +35,7 @@ fn main() {
         ("fires_by_env", fires_by_env),
         ("fires_by_arg", fires_by_arg),
         ("fires_at_its_time", fires_at_its_time),
+        ("hangs", hangs),
         ("other_name_passes", other_name_passes),
         ("name_in_binary_only_with_it", name_in_binary_only_with_it),
     ];
@@ -103,6 +104,29 @@ fn fires_at_its_time() -> TestResult {
     let second = format!("{}#2", probe_name());
     expect_pass(&child(Some(&second), &[]))?;
     expect_fire(&child(Some(&second), &[TWICE.into()]))
+}
+
+/// `hang:<name>` stops the child at the failpoint. Without `it`: a normal exit.
+fn hangs() -> TestResult {
+    use std::io::Read;
+    let name = format!("hang:{}", probe_name());
+    if !cfg!(feature = "it") {
+        return expect_pass(&child(Some(&name), &[]));
+    }
+    let mut c = Command::new(std::env::current_exe().unwrap())
+        .arg("child")
+        .env(ENV, name)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let want = format!("failpoint {}: hang\n", probe_name());
+    let mut text = vec![0; want.len()];
+    let read = c.stderr.take().unwrap().read_exact(&mut text);
+    let runs = c.try_wait().unwrap().is_none();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let hangs = read.is_ok() && text == want.as_bytes() && runs;
+    hangs.then_some(()).ok_or_else(|| "no hang".into())
 }
 
 /// The control of the tests above: the same child passes when no name or another name is active.

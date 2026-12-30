@@ -26,7 +26,7 @@ use super::{
     Blob, Digest, Error, Hasher, Key, Kind, OTHER_BYTES, Part, StoreId, Stored, Vault,
     check_cancel, err, names, open_dir, read_some, std_io, sync_dir,
 };
-use crate::import::{ctime_ns, file_id, open_dirs, open_file, shown, split};
+use crate::import::{ctime_ns, file_id, is_written, open_dirs, open_file, shown, split};
 use crate::pinned::mtime_ns;
 
 /// An error of a file system call on the library file `rel`. The text names the file for the user.
@@ -245,8 +245,8 @@ impl Copied {
     }
 }
 
-/// The only delete of a plain file. `false`: the name has no file, another file or other bytes now, and nothing goes. An
-/// error also means that the file stays.
+/// The only delete of a plain file. `false`: the name has no file, another file or other bytes now, or a program can still
+/// write to the file, and nothing goes. An error also means that the file stays.
 pub(super) fn delete_plain(
     lib: BorrowedFd<'_>,
     vault: &Vault,
@@ -268,10 +268,22 @@ pub(super) fn delete_plain(
         Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
         Err(e) => return Err(at(&p.rel, e)),
     };
+    // Before the compare: the compare then finds each write of a program that closed the file before the lease.
+    let file = open_file(lib, &p.rel, None);
+    if let Ok((f, _)) = &file
+        && is_written(f).map_err(|e| at(&p.rel, e))?
+    {
+        return Ok(false);
+    }
     match rustix::fs::statat(&dir, last, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) if p.seen.same(&st) => {}
         Ok(_) | Err(Errno::NOENT) => return Ok(false),
         Err(e) => return Err(at(&p.rel, e)),
+    }
+    // The file is the one of the proof, but nobody knows if a program still writes to it.
+    let (_, st) = file.map_err(|e| at(&p.rel, e))?;
+    if !p.seen.same(&st) {
+        return Ok(false);
     }
     rustix::fs::unlinkat(&dir, last, AtFlags::empty()).map_err(|e| at(&p.rel, e))?;
     super::trace("unlink", dir.as_fd(), last.as_encoded_bytes());

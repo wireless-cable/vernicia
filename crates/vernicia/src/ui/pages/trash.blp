@@ -1,0 +1,171 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The page of the trash (LIB-051). The glue shows the child of `stack` for its state. PAGE_LOOK in src/main.rs gives the
+// title and the icon. The captions of the cells are in trash-marks.blp, and the dialogs in trash-dialogs.blp.
+Box page {
+  orientation: vertical;
+
+  accessibility {
+    label: _("Trash page");
+  }
+
+  // The commands belong to the group `trash` of this page (`vm::trash::GROUP`), so the session bus has none of them.
+  Box bar {
+    styles [
+      "status-line",
+    ]
+
+    Label selection_label {
+      xalign: 0;
+      hexpand: true;
+      ellipsize: end;
+    }
+
+    Button {
+      label: _("Restore");
+      action-name: "trash.restore";
+    }
+
+    Button {
+      label: _("Import");
+      action-name: "trash.import";
+    }
+
+    Button {
+      label: _("Delete…");
+      action-name: "trash.delete";
+    }
+
+    Button {
+      label: _("Empty Trash…");
+      action-name: "trash.empty";
+    }
+  }
+
+  Stack stack {
+    vexpand: true;
+
+    StackPage {
+      name: "empty";
+
+      child: Adw.StatusPage {
+        icon-name: "user-trash-symbolic";
+        title: _("The Trash Is Empty");
+        description: _("Deleted pictures and videos come here. They stay until you restore them or delete them for good.");
+      };
+    }
+
+    StackPage {
+      name: "loading";
+
+      child: Adw.StatusPage {
+        title: _("Reading the Trash…");
+      };
+    }
+
+    StackPage {
+      name: "failed";
+
+      child: Adw.StatusPage {
+        icon-name: "dialog-warning-symbolic";
+        title: _("vernicia Could Not Read the Trash");
+        description: _("The message at the top of the window has the reason. Open this page again for a new try.");
+      };
+    }
+
+    StackPage {
+      name: "grid";
+
+      child: ScrolledWindow grid_scroll {
+        hscrollbar-policy: never;
+
+        child: $VerniciaGridArea grid_area {
+          grid: GridView grid_view {
+            max-columns: 1;
+            enable-rubberband: true;
+            tab-behavior: item;
+
+            styles [
+              "library-grid",
+            ]
+
+            accessibility {
+              label: _("Deleted photos and videos, the newest delete first");
+            }
+          };
+
+          styles [
+            "view",
+          ]
+        };
+      };
+    }
+
+    // The viewer of the library page comes here while this page shows an entry.
+    StackPage {
+      name: "viewer";
+
+      child: Adw.Bin viewer {};
+    }
+  }
+}
+
+// The menu on the entries, as the one on the pictures in the grid (VIEW-015).
+menu trash_menu {
+  section {
+    item {
+      label: _("Open");
+      action: "grid.open";
+    }
+
+    item {
+      label: _("Open File Location");
+      action: "win.open-location";
+    }
+  }
+
+  section {
+    item {
+      label: _("Restore");
+      action: "trash.restore";
+    }
+
+    item {
+      label: _("Import");
+      action: "trash.import";
+    }
+
+    item {
+      label: _("Delete…");
+      action: "trash.delete";
+    }
+  }
+}
+
+// The menu on the picture of an entry in the viewer.
+menu trash_viewer_menu {
+  section {
+    item {
+      label: _("Open File Location");
+      action: "win.open-location";
+    }
+  }
+
+  section {
+    item {
+      label: _("Restore");
+      action: "trash.restore";
+    }
+
+    item {
+      label: _("Import");
+      action: "trash.import";
+    }
+
+    item {
+      label: _("Delete…");
+      action: "trash.delete";
+    }
+  }
+}

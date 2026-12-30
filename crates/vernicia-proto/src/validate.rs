@@ -10,7 +10,7 @@ pub enum Error {
     Seq,
     /// `bufs` does not have one length for each output buffer of the request.
     BufCount,
-    /// The payload kind does not belong to the request.
+    /// The payload kind does not belong to the request, or a probe has the wrong kind of file.
     WrongPayload,
     /// The helper answered `Hello` with an error.
     HelloRefused,
@@ -19,6 +19,8 @@ pub enum Error {
     MissingLayer(Layer),
     /// The Landlock ABI of `Hello` is below `MIN_LANDLOCK_ABI`.
     LandlockAbi(u8),
+    /// The helper has this count of threads, and the main process asked for another one.
+    Threads(u8),
     /// A width or a height is 0, or the area is more than `MAX_PIXELS`.
     Dims,
     /// The output buffer length is not width x height x bytes per pixel.
@@ -33,6 +35,8 @@ pub enum Error {
     TextChar,
     /// The capture time or its UTC offset is out of range.
     CaptureTime,
+    /// The length of a video is above `MAX_DURATION_MS`.
+    Duration,
     /// An exposure time, f-number or focal length is out of its range.
     Ratio,
     Iso,
@@ -126,6 +130,12 @@ fn payload(op: &Op, payload: &Payload, role: Role, bufs: &[SealedLen]) -> Result
                     .all(|s| id_ok(s)),
                 Error::Id,
             )?;
+            if let Some(v) = &p.video {
+                ensure(v.duration_ms.is_none_or(duration_ok), Error::Duration)?;
+                ensure(v.utc.is_none_or(time_ok), Error::CaptureTime)?;
+                ensure(v.codec.as_deref().is_none_or(id_ok), Error::Id)?;
+                ensure(!p.raw, Error::WrongPayload)?;
+            }
             [&p.make, &p.model, &p.lens]
                 .into_iter()
                 .flatten()
@@ -230,8 +240,16 @@ fn offset_ok(o: i16) -> bool {
     (MIN_UTC_OFFSET..=MAX_UTC_OFFSET).contains(&o)
 }
 
+fn time_ok(t: i64) -> bool {
+    (MIN_CAPTURE_TIME..=MAX_CAPTURE_TIME).contains(&t)
+}
+
 fn capture_ok(t: CaptureTime) -> bool {
-    (MIN_CAPTURE_TIME..=MAX_CAPTURE_TIME).contains(&t.local) && t.offset.is_none_or(offset_ok)
+    time_ok(t.local) && t.offset.is_none_or(offset_ok)
+}
+
+fn duration_ok(ms: u64) -> bool {
+    ms <= MAX_DURATION_MS
 }
 
 /// A range check on a NaN is false, so NaN fails here too.
@@ -271,6 +289,11 @@ impl ProbeInfo {
         self.seq_no = self.seq_no.filter(|&n| seq_ok(n));
         for s in [&mut self.burst_id, &mut self.body_serial] {
             *s = s.take().filter(|s| id_ok(s));
+        }
+        if let Some(v) = &mut self.video {
+            v.duration_ms = v.duration_ms.filter(|&ms| duration_ok(ms));
+            v.utc = v.utc.filter(|&t| time_ok(t));
+            v.codec = v.codec.take().filter(|s| id_ok(s));
         }
         for s in [&mut self.make, &mut self.model, &mut self.lens] {
             *s = s.take().and_then(|mut s| {

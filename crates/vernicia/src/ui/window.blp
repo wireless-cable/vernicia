@@ -6,15 +6,73 @@ Adw.ApplicationWindow window {
   title: _("vernicia");
   default-width: 960;
   default-height: 640;
+  // A window with a breakpoint does not take its smallest size from the widgets.
+  width-request: 620;
+  height-request: 480;
+
+  // The names of the pages do not fit: only the icons show. Each one has its name as the tooltip and for a screen reader.
+  Adw.Breakpoint {
+    condition ("max-width: 860sp")
+
+    setters {
+      switcher.visible: false;
+      icon_switcher.visible: true;
+    }
+  }
 
   content: Adw.ToastOverlay toast_overlay {
   child: Box {
     orientation: vertical;
 
+    // It goes while the viewer is on the full screen, and `status_bar` too. An error message stays.
+    Box bars {
+    orientation: vertical;
+
     Adw.HeaderBar header {
-      title-widget: Adw.ViewSwitcher switcher {
-        stack: stack;
-        policy: wide;
+      title-widget: Box main_bar {
+        spacing: 3;
+
+        Adw.ViewSwitcher switcher {
+          stack: stack;
+          policy: wide;
+        }
+
+        Adw.InlineViewSwitcher icon_switcher {
+          stack: stack;
+          display-mode: icons;
+          visible: false;
+
+          styles [
+            "flat",
+          ]
+        }
+
+        // It looks like a page switch, but it opens the settings of the view below the bar.
+        ToggleButton {
+          action-name: "win.view-settings";
+          focus-on-click: false;
+
+          styles [
+            "flat",
+          ]
+
+          child: Box {
+            spacing: 6;
+
+            Image {
+              icon-name: "view-reveal-symbolic";
+              accessible-role: presentation;
+            }
+
+            Label {
+              label: _("View");
+            }
+          };
+
+          accessibility {
+            label: _("View");
+          }
+        }
       };
 
       [end]
@@ -27,6 +85,166 @@ Adw.ApplicationWindow window {
           label: _("Main menu");
         }
       }
+    }
+
+    // The settings of the view (SET-007). The row of the library is in `library_row`: only one of the two shows.
+    Revealer view_revealer {
+      transition-type: none;
+
+      // The order of the choices is the one of the lists in `vernicia_core::settings`. A setting that does not fit goes with
+      // its name into the next line.
+      child: Adw.WrapBox {
+        align: 0.5;
+        child-spacing: 24;
+        line-spacing: 6;
+
+        styles [
+          "view-settings",
+        ]
+
+        Box {
+          spacing: 8;
+
+          Label grid_view_label {
+            label: _("Rows");
+          }
+
+          Adw.ToggleGroup grid_view {
+            accessibility {
+              labelled-by: grid_view_label;
+            }
+
+            Adw.Toggle {
+              label: _("Continuous");
+            }
+
+            Adw.Toggle {
+              label: _("By Month");
+            }
+
+            Adw.Toggle {
+              label: _("By Date");
+            }
+          }
+        }
+
+        Box {
+          spacing: 8;
+
+          Label ruler_style_label {
+            label: _("Date Ruler");
+          }
+
+          Adw.ToggleGroup ruler_style {
+            accessibility {
+              labelled-by: ruler_style_label;
+            }
+
+            Adw.Toggle {
+              label: _("Ruler");
+            }
+
+            Adw.Toggle {
+              label: _("Calendar");
+            }
+
+            Adw.Toggle {
+              label: _("Timeline");
+            }
+
+            Adw.Toggle {
+              label: _("Month Bands");
+            }
+          }
+        }
+
+        Box {
+          spacing: 8;
+
+          Label transition_label {
+            label: _("Picture Change");
+          }
+
+          Adw.ToggleGroup transition {
+            accessibility {
+              labelled-by: transition_label;
+            }
+
+            Adw.Toggle {
+              label: _("Slide");
+            }
+
+            Adw.Toggle {
+              label: _("Fade");
+            }
+          }
+        }
+
+        Box {
+          spacing: 8;
+
+          Label transition_ms_label {
+            label: _("Speed");
+          }
+
+          Adw.ToggleGroup transition_ms {
+            accessibility {
+              labelled-by: transition_ms_label;
+            }
+
+            Adw.Toggle {
+              label: _("Fast");
+            }
+
+            Adw.Toggle {
+              label: _("Normal");
+            }
+
+            Adw.Toggle {
+              label: _("Slow");
+            }
+
+            Adw.Toggle {
+              label: _("Off");
+            }
+          }
+        }
+
+        Box {
+          spacing: 8;
+
+          Label indicators_label {
+            label: _("Indicators");
+          }
+
+          Adw.ToggleGroup indicators {
+            accessibility {
+              labelled-by: indicators_label;
+            }
+
+            Adw.Toggle {
+              label: _("On");
+            }
+
+            Adw.Toggle {
+              label: _("Off");
+            }
+          }
+        }
+      };
+    }
+
+    // It shows only over the locked view.
+    Label locked_warning {
+      visible: false;
+      wrap: true;
+      xalign: 0;
+
+      styles [
+        "error-line",
+      ]
+    }
+
     }
 
     Revealer error_revealer {
@@ -75,61 +293,142 @@ Adw.ApplicationWindow window {
       };
     }
 
-    // It shows only over the locked view.
-    Label locked_warning {
-      visible: false;
-      wrap: true;
-      xalign: 0;
+    // src/fullscreen.rs adds its controls. They are below an error message, so they do not cover its button.
+    Overlay window_overlay {
+      // The row of the library slides out at the top.
+      overflow: hidden;
 
-      styles [
-        "error-line",
-      ]
-    }
-
-    Adw.ViewStack stack {
-      vexpand: true;
-    }
-
-    Revealer status_revealer {
-      child: Box {
-        styles [
-          "status-line",
-        ]
-
-        // The label can have a long path before the counts.
-        Label status_label {
-          ellipsize: middle;
-        }
-
-        ProgressBar status_progress {
-          hexpand: true;
-          valign: center;
-
-          accessibility {
-            labelled-by: status_label;
-          }
-        }
-
-        // A child label, as in the button above.
-        Button {
-          action-name: "win.cancel";
-
-          styles [
-            "text-button",
-          ]
-
-          child: Label {
-            label: _("Cancel");
-          };
-
-          accessibility {
-            label: _("Cancel the operation");
-          }
-        }
+      child: Adw.ViewStack stack {
+        vexpand: true;
       };
     }
+
+    // It has the same height with and without a work, so the page above it never moves.
+    Box status_bar {
+      styles [
+        "status-line",
+        "status-bar",
+      ]
+
+      // It shows with the grid of the library.
+      Label selection_label {
+        xalign: 0;
+        ellipsize: end;
+      }
+
+      // The glue adds the slider of the zoom (VIEW-030) and the one of the size (VIEW-018) at the end. Only one shows.
+      Box status_end {
+        hexpand: true;
+        halign: end;
+        spacing: 12;
+
+        // The current work (UI-008). It shows only while a work runs. The list is in work.blp.
+        MenuButton work {
+          visible: false;
+          direction: up;
+          always-show-arrow: true;
+          tooltip-text: _("Current Work");
+
+          styles [
+            "flat",
+            "work",
+          ]
+
+          accessibility {
+            label: _("Current Work");
+          }
+
+          child: Box {
+            spacing: 8;
+
+            Label work_text {
+              ellipsize: end;
+
+              styles [
+                "numeric",
+              ]
+            }
+
+            Adw.Spinner work_spinner {
+              accessibility {
+                label: _("Progress of the current work");
+              }
+            }
+
+            DrawingArea work_ring {
+              accessible-role: progress_bar;
+              valign: center;
+
+              styles [
+                "work-ring",
+              ]
+
+              accessibility {
+                label: _("Progress of the current work");
+              }
+            }
+          };
+        }
+      }
+    }
   };
   };
+}
+
+// The order and the filter of the grid (VIEW-017). src/library_row.rs puts it over the top of the page of the library.
+CenterBox library_row {
+  styles [
+    "view-settings",
+  ]
+
+  [center]
+  Adw.WrapBox {
+    align: 0.5;
+    child-spacing: 24;
+    line-spacing: 6;
+
+    Adw.ToggleGroup library_filter {
+      accessibility {
+        label: _("Filter");
+      }
+
+      Adw.Toggle {
+        label: _("All");
+      }
+
+      Adw.Toggle {
+        label: _("New");
+      }
+    }
+
+    Adw.ToggleGroup library_order {
+      accessibility {
+        label: _("Order");
+      }
+
+      Adw.Toggle {
+        label: _("Oldest");
+      }
+
+      Adw.Toggle {
+        label: _("Newest");
+      }
+    }
+  }
+
+  // At the end, so the choices stay in the center.
+  [end]
+  Button library_clear {
+    label: _("Clear Filter");
+    focus-on-click: false;
+    action-name: "win.clear-filter";
+    valign: center;
+    visible: false;
+
+    styles [
+      "suggested-action",
+    ]
+  }
 }
 
 menu main_menu {
@@ -138,10 +437,14 @@ menu main_menu {
       label: _("Import a Folder…");
       action: "win.import-folder";
     }
+  }
 
+  // Only with the program sjurygg.
+  section {
     item {
-      label: _("Change Library Folder…");
-      action: "win.choose-library";
+      label: _("Cast to Device");
+      action: "win.cast";
+      hidden-when: "action-missing";
     }
   }
 

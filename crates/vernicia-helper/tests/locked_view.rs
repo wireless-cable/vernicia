@@ -20,7 +20,7 @@ use vernicia_core::{grid, item};
 use vernicia_platform::helper::{HelperProc, LogFactory, PrivateHelper};
 use vernicia_platform::outbuf::{InputBuf, SealError};
 use vernicia_proto::{Role, Size};
-use vernicia_testkit::library::{SIZE, Shot, make};
+use vernicia_testkit::library::{NoMedia, SIZE, Shot, make};
 
 struct Slot(HelperProc);
 
@@ -70,7 +70,7 @@ fn view(name: &str) -> (PathBuf, View, FileRef) {
         let c = db.reader().unwrap();
         grid::entries(&c).unwrap().iter().map(|e| e.id).collect()
     };
-    let r = moves::lock(&db, &thumbs, &key.opened, &ids, &Stop::default());
+    let r = moves::lock(&db, &thumbs, &NoMedia, &key.opened, &ids, &Stop::default());
     assert_eq!(r.done.len(), 1, "{r:?}");
     let (view, found) = View::open(&db, key.opened.key, Arc::default()).unwrap();
     assert!(found.complete && found.items == 1);

@@ -1,6 +1,7 @@
-//! The settings dialog (SET-007) and the save of the settings. A change applies at once and goes into the settings file.
+//! The settings dialog (SET-001), the settings of the view below the main bar (SET-007) and the save of the settings. A
+//! change applies at once and goes into the settings file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -9,14 +10,17 @@ use gtk4 as gtk;
 use libadwaita as adw;
 use vernicia_core::log::{Level, log};
 use vernicia_core::settings::{
-    self, GRID_VIEWS, GridView, RULER_STYLES, Settings, TRANSITION_MS, TRANSITIONS,
+    self, GRID_VIEWS, GridView, OBJECT_DESIGNS, RULER_STYLES, SLIDESHOW_SECONDS, Settings,
+    TRANSITION_MS, TRANSITIONS,
 };
 use vernicia_viewmodel as vm;
 use vernicia_viewmodel::library as lib;
 use vernicia_viewmodel::ruler::Kind;
 
 use crate::close::Work;
-use crate::{App, RESOURCES, object, report_view_soon, set_actions, show};
+use crate::{
+    App, RESOURCES, focus_photos, library_row, object, report_view_soon, set_actions, show,
+};
 
 /// The state of the worker thread that saves the settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,23 +92,36 @@ pub fn save(app: &Rc<App>) {
 
 /// Shows the settings that have a part in the look of the window.
 pub fn apply(app: &Rc<App>) {
-    let (style, view) = {
+    let (style, view, indicators) = {
         let s = app.settings.borrow();
-        (s.ruler_style, s.grid_view)
+        (s.ruler_style, s.grid_view, s.indicators)
     };
-    let area = &app.ui.grid_area;
-    area.ruler().set_style(style);
-    area.set_split(match view {
-        GridView::Continuous => None,
-        GridView::ByMonth => Some(Kind::Month),
-        GridView::ByDate => Some(Kind::Day),
-    });
-    area.queue_draw();
+    for m in [
+        app.open.borrow().clone(),
+        app.events.model(),
+        app.trash.model(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        m.set_indicators(indicators);
+    }
+    for area in [&app.ui.pane.area, &app.events.pane.area] {
+        area.ruler().set_style(style);
+        area.set_split(match view {
+            GridView::Continuous => None,
+            GridView::ByMonth => Some(Kind::Month),
+            GridView::ByDate => Some(Kind::Day),
+        });
+        area.queue_draw();
+    }
+    crate::events::show_design(app);
     // The new view can have the same scroll position.
     report_view_soon(app);
 }
 
-pub fn bind(app: &Rc<App>) {
+/// `b` is the builder of `window.blp`.
+pub fn bind(app: &Rc<App>, b: &gtk::Builder) {
     let a = Rc::downgrade(app);
     let open = gio::ActionEntry::builder(vm::PREFERENCES)
         .activate(move |_: &adw::ApplicationWindow, _, _| {
@@ -113,18 +130,148 @@ pub fn bind(app: &Rc<App>) {
             }
         })
         .build();
-    app.ui.window.add_action_entries([open]);
+    let a = Rc::downgrade(app);
+    let view = gio::ActionEntry::builder(vm::VIEW_SETTINGS)
+        .state(false.to_variant())
+        .activate(|_: &adw::ApplicationWindow, action, _| {
+            let on = action.state().and_then(|s| s.get()) == Some(true);
+            action.change_state(&(!on).to_variant());
+        })
+        // The session bus can set the state too, also while the action is off.
+        .change_state(move |_, action, state| {
+            let (app, on) = (a.upgrade(), state.and_then(|s| s.get::<bool>()));
+            if let (Some(app), Some(on)) = (app, on)
+                && (action.is_enabled() || !on)
+            {
+                // SET-007: an open photo stays, also on another page.
+                if on && !crate::has_photo(&app) {
+                    app.ui.stack.set_visible_child_name(vm::PAGES[0]);
+                }
+                let left = !on && view_has_focus(&app);
+                action.set_state(&on.to_variant());
+                set_actions(&app);
+                // Without this, GTK gives the focus to the row of the library, which comes in their place.
+                let page = app.ui.stack.visible_child_name();
+                if left && (crate::has_photo(&app) || page.is_some_and(|p| p == vm::PAGES[0])) {
+                    focus_photos(&app);
+                }
+            }
+        })
+        .build();
+    app.ui.window.add_action_entries([open, view]);
+    bind_view(app, b.clone());
 }
 
+/// Closes the settings of the view.
+pub fn close_view(app: &App) {
+    if view_is_open(app) {
+        let window = &app.ui.window;
+        window.change_action_state(vm::VIEW_SETTINGS, &false.to_variant());
+    }
+}
+
+/// True while the settings of the view are open.
+pub fn view_is_open(app: &App) -> bool {
+    let state = app.ui.window.action_state(vm::VIEW_SETTINGS);
+    state.and_then(|s| s.get()) == Some(true)
+}
+
+/// The settings of the view or the row of the library has the keyboard focus: the keys belong to it and not to the photos.
+pub fn view_has_focus(app: &App) -> bool {
+    let focus = gtk::prelude::RootExt::focus(&app.ui.window);
+    focus.is_some_and(|f| f.is_ancestor(&app.ui.view_revealer)) || library_row::has_focus(app)
+}
+
+/// The choices of *Indicators*.
+const INDICATORS: [bool; 2] = [true, false];
+
 /// The place of the value `v` in a list of choices.
-fn place<T: PartialEq>(all: impl IntoIterator<Item = T>, v: &T) -> u32 {
+pub fn place<T: PartialEq>(all: impl IntoIterator<Item = T>, v: &T) -> u32 {
     let at = all.into_iter().position(|x| x == *v);
     at.unwrap_or_default() as u32
 }
 
+/// After a click on a choice of `group`, the keys stay with the photos.
+pub fn keep_focus(group: &adw::ToggleGroup) {
+    for w in std::iter::successors(group.first_child(), |w| w.next_sibling()) {
+        w.set_focus_on_click(false);
+    }
+}
+
+/// Shows the settings of the view and connects each choice.
+fn bind_view(app: &Rc<App>, b: gtk::Builder) {
+    let s = app.settings.borrow().clone();
+    type Set = fn(&mut Settings, usize);
+    let groups: [(adw::ToggleGroup, u32, Set); 5] = [
+        (
+            object(&b, "grid_view"),
+            place(GRID_VIEWS.map(|c| c.1), &s.grid_view),
+            |s, i| s.grid_view = GRID_VIEWS[i].1,
+        ),
+        (
+            object(&b, "ruler_style"),
+            place(RULER_STYLES.map(|c| c.1), &s.ruler_style),
+            |s, i| s.ruler_style = RULER_STYLES[i].1,
+        ),
+        (
+            object(&b, "transition"),
+            place(TRANSITIONS.map(|c| c.1), &s.transition),
+            |s, i| s.transition = TRANSITIONS[i].1,
+        ),
+        (
+            object(&b, "transition_ms"),
+            place(TRANSITION_MS, &s.transition_ms),
+            |s, i| s.transition_ms = TRANSITION_MS[i],
+        ),
+        (
+            object(&b, "indicators"),
+            place(INDICATORS, &s.indicators),
+            |s, i| s.indicators = INDICATORS[i],
+        ),
+    ];
+    for (group, active, set) in groups {
+        group.set_active(active);
+        keep_focus(&group);
+        let app = Rc::downgrade(app);
+        group.connect_active_notify(move |group| {
+            let Some(app) = app.upgrade() else { return };
+            let i = group.active();
+            // With no choice, libadwaita gives a number that is not in the list.
+            if i < group.n_toggles() {
+                set(&mut app.settings.borrow_mut(), i as usize);
+                apply(&app);
+                save(&app);
+            }
+        });
+    }
+    let (a, before) = (Rc::downgrade(app), Cell::new(false));
+    app.ui.window.connect_focus_widget_notify(move |_| {
+        if let Some(app) = a.upgrade() {
+            let now = view_has_focus(&app);
+            if before.replace(now) != now {
+                set_actions(&app);
+            }
+        }
+    });
+}
+
 /// True while the settings dialog is over the main window.
 pub fn is_open(app: &App) -> bool {
-    app.preferences.upgrade().is_some_and(|d| d.is_visible())
+    app.preferences.upgrade().is_some()
+}
+
+/// Closes the settings dialog when it is open.
+pub fn close(app: &App) {
+    if let Some(d) = app.preferences.upgrade() {
+        d.close();
+    }
+}
+
+/// Shows the open library in the settings dialog. A library can open while the dialog is there.
+pub fn show_folder(app: &App) {
+    if let Some(row) = app.library_folder.upgrade() {
+        row.set_subtitle(&app.library.borrow().folder_text());
+    }
 }
 
 fn show_dialog(app: &Rc<App>) {
@@ -132,86 +279,105 @@ fn show_dialog(app: &Rc<App>) {
         return;
     }
     let pb = gtk::Builder::from_resource(&format!("{RESOURCES}/preferences.ui"));
-    let dialog: adw::PreferencesWindow = object(&pb, "dialog");
-    dialog.set_transient_for(Some(&app.ui.window));
-    let s = app.settings.borrow().clone();
-    type Set = fn(&mut Settings, usize);
-    let rows: [(adw::ComboRow, u32, Set); 4] = [
-        (
-            object(&pb, "ruler_style"),
-            place(RULER_STYLES.map(|c| c.1), &s.ruler_style),
-            |s, i| s.ruler_style = RULER_STYLES[i].1,
-        ),
-        (
-            object(&pb, "grid_view"),
-            place(GRID_VIEWS.map(|c| c.1), &s.grid_view),
-            |s, i| s.grid_view = GRID_VIEWS[i].1,
-        ),
-        (
-            object(&pb, "transition"),
-            place(TRANSITIONS.map(|c| c.1), &s.transition),
-            |s, i| s.transition = TRANSITIONS[i].1,
-        ),
-        (
-            object(&pb, "transition_ms"),
-            place(TRANSITION_MS, &s.transition_ms),
-            |s, i| s.transition_ms = TRANSITION_MS[i],
-        ),
-    ];
-    for (row, selected, set) in rows {
-        row.set_selected(selected);
-        let app = Rc::downgrade(app);
-        row.connect_selected_notify(move |row| {
-            let Some(app) = app.upgrade() else { return };
-            let i = row.selected();
-            // With no choice, GTK gives a number that is not in the list.
-            if i < row.model().map_or(0, |m| m.n_items()) {
-                set(&mut app.settings.borrow_mut(), i as usize);
-                apply(&app);
-                save(&app);
-            }
-        });
-    }
+    let dialog: adw::PreferencesDialog = object(&pb, "dialog");
+    let folder: adw::ActionRow = object(&pb, "library_folder");
+    let seconds: adw::SpinRow = object(&pb, "slideshow_seconds");
+    let (least, most) = SLIDESHOW_SECONDS.into_inner();
+    seconds.set_range(least.into(), most.into());
+    seconds.adjustment().set_step_increment(1.0);
+    seconds.adjustment().set_page_increment(5.0);
+    seconds.set_value(app.settings.borrow().slideshow_seconds.into());
     let a = Rc::downgrade(app);
-    let changed = move |_: &adw::PreferencesWindow| {
+    seconds.connect_value_notify(move |row| {
         if let Some(app) = a.upgrade() {
+            app.settings.borrow_mut().slideshow_seconds = row.value().round() as u32;
+            save(&app);
+        }
+    });
+    let design: adw::ComboRow = object(&pb, "object_design");
+    let now = app.settings.borrow().object_design;
+    design.set_selected(place(OBJECT_DESIGNS.map(|c| c.1), &now));
+    let a = Rc::downgrade(app);
+    design.connect_selected_notify(move |row| {
+        let new = OBJECT_DESIGNS.get(row.selected() as usize);
+        if let (Some(app), Some(&(_, new))) = (a.upgrade(), new) {
+            app.settings.borrow_mut().object_design = new;
+            crate::events::show_design(&app);
+            save(&app);
+        }
+    });
+    let a = Rc::downgrade(app);
+    dialog.connect_closed(move |_| {
+        if let Some(app) = a.upgrade() {
+            app.preferences.set(None);
             set_actions(&app);
         }
-    };
-    dialog.connect_map(changed.clone());
-    // GTK destroys the window with no notify of `visible`.
-    dialog.connect_unmap(changed);
+    });
     app.preferences.set(Some(&dialog));
-    dialog.present();
+    app.library_folder.set(Some(&folder));
+    show_folder(app);
+    dialog.present(Some(&app.ui.window));
+    set_actions(app);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// SET-008: each name of a design is at the place of its value.
+    #[test]
+    fn the_settings_dialog_has_each_design() {
+        use vernicia_core::settings::ObjectDesign as D;
+        let blp = include_str!("ui/preferences.blp");
+        let list = blp
+            .split("strings [")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        let texts: Vec<_> = list
+            .split("_(\"")
+            .skip(1)
+            .map(|t| t.split('"').next().unwrap())
+            .collect();
+        let want = OBJECT_DESIGNS.map(|c| match c.1 {
+            D::Tiles => "Tiles",
+            D::OneLarge => "One Large and Three Small",
+            D::Stack => "Stack",
+            D::Fan => "Fan",
+            D::Strip => "Strip",
+            D::Folder => "Folder",
+        });
+        assert_eq!(texts, want);
+    }
+
     /// Each choice of the template is the value at the same place in the settings.
     #[test]
-    fn the_dialog_has_each_choice() {
-        use vernicia_core::settings::{RulerStyle as R, Transition as T};
-        let blp = include_str!("ui/preferences.blp");
+    fn the_view_settings_have_each_choice() {
+        use vernicia_core::settings::{GRID_ORDERS, GridOrder, RulerStyle as R, Transition as T};
+        let blp = include_str!("ui/window.blp");
         let lists: Vec<Vec<&str>> = blp
-            .split("strings [")
+            .split("Adw.ToggleGroup ")
             .skip(1)
             .map(|l| {
-                let texts = l[..l.find(']').unwrap()].split("_(\"").skip(1);
+                // The row of the library is after the settings, and it has another indentation.
+                let end = l.find("\n          }\n").or_else(|| l.find("\n    }\n"));
+                let l = &l[..end.unwrap()];
+                let texts = l.split("label: _(\"").skip(1);
                 texts.map(|t| &t[..t.find('"').unwrap()]).collect()
             })
             .collect();
+        let views = GRID_VIEWS.map(|c| match c.1 {
+            GridView::Continuous => "Continuous",
+            GridView::ByMonth => "By Month",
+            GridView::ByDate => "By Date",
+        });
         let styles = RULER_STYLES.map(|c| match c.1 {
             R::Ruler => "Ruler",
             R::Calendar => "Calendar",
             R::Timeline => "Timeline",
             R::MonthBands => "Month Bands",
-        });
-        let views = GRID_VIEWS.map(|c| match c.1 {
-            GridView::Continuous => "Continuous",
-            GridView::ByMonth => "Separated by Month",
-            GridView::ByDate => "Separated by Date",
         });
         let transitions = TRANSITIONS.map(|c| match c.1 {
             T::Slide => "Slide",
@@ -219,11 +385,28 @@ mod tests {
         });
         let times = TRANSITION_MS.map(|ms| match ms {
             0 => "Off",
-            120 => "Fast (120 ms)",
-            180 => "Normal (180 ms)",
-            250 => "Slow (250 ms)",
+            120 => "Fast",
+            180 => "Normal",
+            250 => "Slow",
             _ => "",
         });
-        assert_eq!(lists, [&styles[..], &views, &transitions, &times]);
+        let indicators = INDICATORS.map(|on| if on { "On" } else { "Off" });
+        // The row of the library has the name of each group in the group.
+        let filter = ["Filter", "All", "New"];
+        let orders = GRID_ORDERS.map(|o| match o.1 {
+            GridOrder::Oldest => "Oldest",
+            GridOrder::Newest => "Newest",
+        });
+        let orders = ["Order", orders[0], orders[1]];
+        let all = [
+            &views[..],
+            &styles,
+            &transitions,
+            &times,
+            &indicators,
+            &filter,
+            &orders,
+        ];
+        assert_eq!(lists, all);
     }
 }

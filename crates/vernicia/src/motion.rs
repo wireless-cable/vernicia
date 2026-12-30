@@ -1,4 +1,4 @@
-//! The transitions of the viewer (VIEW-024, VIEW-025): one widget over the library page, which draws them.
+//! The transitions of the viewer (VIEW-024, VIEW-025): one widget over the pages, which draws them.
 //!
 //! The page behind it changes at once, so the keys and the pointer never wait. During a transition, the widget draws
 //! the pictures over the new page, and the picture of the viewer itself is not visible. It uses only textures that
@@ -14,6 +14,7 @@ use libadwaita as adw;
 use vernicia_core::settings::Transition;
 
 use crate::area::GridArea;
+use crate::sharp::Sharp;
 use crate::thumb;
 
 /// The part of the width that a picture moves when it slides.
@@ -71,6 +72,8 @@ mod imp {
         /// new paintable would be empty.
         pub page: OnceCell<gtk::WidgetPaintable>,
         pub picture: OnceCell<gtk::Picture>,
+        /// The buttons over the picture. They stay over the moving picture too.
+        pub buttons: OnceCell<Vec<gtk::WidgetPaintable>>,
         pub(super) run: RefCell<Option<Run>>,
         pub ended: OnceCell<Box<dyn Fn()>>,
         /// The place of the moving picture in the last frame.
@@ -98,6 +101,22 @@ mod imp {
             let w = self.obj();
             let all = graphene::Rect::new(0.0, 0.0, w.width() as f32, w.height() as f32);
             snapshot.push_clip(&all);
+            let part = match run.way {
+                Way::Open(_) => t,
+                Way::Close(..) => 0.0,
+                Way::Change(..) => 1.0,
+            };
+            let buttons = self.buttons.get().into_iter().flatten();
+            // On the full screen, they do not show.
+            let placed = buttons.filter_map(|b| {
+                let button = b.widget().filter(|b| b.is_mapped())?;
+                Some((b, w.place_of(&button)?))
+            });
+            let buttons: Vec<_> = placed.filter(|_| part > 0.0).collect();
+            // The buttons let the page shine through. Without this, the ones of the page make them darker.
+            for (_, place) in &buttons {
+                snapshot.append_color(&w.color(), place);
+            }
             match &run.way {
                 Way::Change(kind, to) => {
                     let view = run.before.view.unwrap_or(all);
@@ -145,6 +164,14 @@ mod imp {
                     }
                 }
             }
+            snapshot.push_opacity(part.into());
+            for (button, place) in buttons {
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(place.x(), place.y()));
+                button.snapshot(snapshot, place.width().into(), place.height().into());
+                snapshot.restore();
+            }
+            snapshot.pop();
             snapshot.pop();
         }
     }
@@ -184,12 +211,20 @@ impl Motion {
             .build()
     }
 
-    /// `page` is the page behind this widget, with the same place, and `picture` is the picture of the viewer in it.
-    /// `ended` runs after each transition.
-    pub fn bind(&self, page: &gtk::Widget, picture: &gtk::Picture, ended: impl Fn() + 'static) {
+    /// `page` is the page behind this widget, with the same place, and `picture` is the picture of the viewer in it, under
+    /// `buttons`. `ended` runs after each transition.
+    pub fn bind(
+        &self,
+        page: &gtk::Widget,
+        picture: &gtk::Picture,
+        buttons: &[gtk::Widget],
+        ended: impl Fn() + 'static,
+    ) {
         let imp = self.imp();
         let _ = imp.page.set(gtk::WidgetPaintable::new(Some(page)));
         let _ = imp.picture.set(picture.clone());
+        let buttons = buttons.iter().map(|b| gtk::WidgetPaintable::new(Some(b)));
+        let _ = imp.buttons.set(buttons.collect());
         let _ = imp.ended.set(Box::new(ended));
     }
 
@@ -202,7 +237,8 @@ impl Motion {
         let picture = self.imp().picture.get()?;
         let image = picture.paintable()?;
         let place = contain(&self.place_of(picture)?, &image);
-        Some((image, place))
+        let sharp = image.downcast_ref::<Sharp>().map(|s| s.place(&place));
+        Some((image, sharp.unwrap_or(place)))
     }
 
     /// The place of the picture of the item at `pos` in the grid.
@@ -250,6 +286,11 @@ impl Motion {
                 w.finish();
             }
         });
+        // A picture below the fit has its own small place here, and it fills that one.
+        let old = before.picture.as_ref();
+        if let Some(old) = old.and_then(|p| p.0.downcast_ref::<Sharp>()) {
+            old.set_part(1.0);
+        }
         self.hide_picture(true);
         let run = Run {
             way,
@@ -306,6 +347,18 @@ impl Motion {
             s.to_node().is_some()
         };
         run.as_ref().is_some_and(node)
+    }
+
+    /// Stops the time of the running transition (`on`), or lets it go on. Thus a slow machine does not end it too early.
+    #[cfg(all(test, feature = "uitest"))]
+    pub fn hold(&self, on: bool) {
+        let run = self.imp().run.borrow();
+        let animation = &run.as_ref().expect("a transition").animation;
+        if on {
+            animation.pause();
+        } else {
+            animation.resume();
+        }
     }
 
     /// The place of the moving picture in the last frame, `None` with no transition.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # The distro builds of REQ-PKG-004: builds the workspace and runs the UT and IT tiers on other Linux systems.
-# Usage: tools/build-distro.sh [--fresh] debian13|ubuntu2604|fedora|arch|flatpak|all
+# Usage: tools/build-distro.sh [--fresh] [--keep] debian13|ubuntu2604|fedora|arch|flatpak|all
 #
 # The script builds the commit HEAD: `git archive HEAD` copies the source into the build folder. A change that is not
 # committed is not in the build. On the host, `cargo vendor` with a private cargo home downloads the crates into the
@@ -18,6 +18,10 @@
 # --fresh builds without the layer cache of Podman (podman build --no-cache), without the cargo build output of the
 # last container run (it removes target/ of the target folder) and without the build cache of flatpak-builder
 # (--disable-cache). The milestone gate uses it.
+#
+# Each run removes what it made and downloaded: the images of its targets with their layers, also the ones of an older
+# run, the sources, the crates, the cargo output, the SDK and the caches. The base images and the logs stay. --keep
+# leaves everything for a next run without --fresh. It needs up to 30 GB.
 #
 # The build folder is $VERNICIA_DISTRO_DIR, else target/distro in the worktree. Each target writes log.txt and
 # versions.txt there. The script prints one line for each target: pass, or fail and the step that failed. The exit
@@ -68,13 +72,62 @@ prepare() {
     return "$prepared"
 }
 
-usage() { echo "usage: $0 [--fresh] debian13|ubuntu2604|fedora|arch|flatpak|all" >&2; exit 2; }
-fresh=
-[ "${1:-}" = --fresh ] && { fresh=1; shift; }
+usage() { echo "usage: $0 [--fresh] [--keep] debian13|ubuntu2604|fedora|arch|flatpak|all" >&2; exit 2; }
+fresh= keep=
+while :; do
+    case ${1:-} in
+        --fresh) fresh=1 ;;
+        --keep) keep=1 ;;
+        *) break ;;
+    esac
+    shift
+done
 [ $# -eq 1 ] || usage
 
 # cgroupfs: Podman makes no systemd scope, so it needs no session bus and no system bus.
 pod() { podman --cgroup-manager=cgroupfs "$@"; }
+# The label of each image and each layer that this script builds. Its value is the target.
+label=io.github.wireless_cable.vernicia.build
+
+# Removes the images of the target $1 with their layers. The label finds them, so no image of another project goes. No
+# force: an image that a container uses stays.
+drop_images() {
+    for i in $(pod images -a -q --no-trunc --filter "label=$label=$1" | sort -u); do
+        # The removal of an image can also remove its layers, and then the next one is not there.
+        if pod image exists "$i"; then pod rmi "$i" >/dev/null 2>&1; fi
+    done
+    [ -z "$(pod images -a -q --filter "label=$label=$1")" ] || echo "$1: images are left (podman images -a)" >&2
+}
+
+# Removes what the target $1 made and downloaded. log.txt, versions.txt and the manifest stay.
+drop_target() {
+    if [ -n "$keep" ]; then
+        # The new image took the name of the old one. The old one has no use.
+        for i in $(pod images -q --filter dangling=true --filter "label=$label=$1"); do pod rmi "$i" >/dev/null; done
+        return 0
+    fi
+    for x in src home cargo-home target user cache data state build repo; do rm -rf "${build:?}/$1/$x"; done
+    [ "$1" = flatpak ] || drop_images "$1"
+}
+
+# At the end of the script, also after a signal: the target that runs, and the folders that the targets share.
+running=
+drop_all() {
+    [ -z "$keep" ] || return 0
+    [ -z "$running" ] || drop_target "$running"
+    rm -rf "${build:?}/src" "$build/vendor" "$build/src.tar" "$build/cargo-home" "$home"
+}
+trap drop_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Builds one target and removes its output.
+run() {
+    running=$1
+    case $1 in flatpak) flatpak_target ;; *) container "$1" ;; esac
+    drop_target "$1"
+    running=
+}
 
 status=0
 result() {
@@ -122,7 +175,7 @@ container() {
     }
     start=$(date +%s)
     if ! pod build ${fresh:+--no-cache} ${base:+--build-arg BASE="$base"} --build-arg RUST_VERSION="$rust" \
-        -t "$img" -f "packaging/$file.Containerfile" packaging >>"$log" 2>&1; then
+        --label "$label=$t" --layer-label "$label=$t" -t "$img" -f "packaging/$file.Containerfile" packaging >>"$log" 2>&1; then
         result "$t" "fail: image build ($log)"
         return
     fi
@@ -159,7 +212,7 @@ flatpak_target() {
     # The copy of the source with the vendored crates in vendor/. packaging/flatpak-cargo.toml points cargo to them.
     rm -rf "$dir/src" && cp -a "$build/src" "$dir/src" && cp -a "$build/vendor" "$dir/src/vendor" ||
         { result flatpak "fail: source copy ($log)"; return; }
-    sed -e "s/@APP_ID@/$app_id/" -e "s/@GNOME@/$gnome/" packaging/flatpak.yml >"$dir/$app_id.yml"
+    sed -e "s/@APP_ID@/$app_id/g" -e "s/@GNOME@/$gnome/" packaging/flatpak.yml >"$dir/$app_id.yml"
     # --disable-rofiles-fuse: the build needs no FUSE.
     if ! fp flatpak-builder --user --disable-rofiles-fuse ${fresh:+--disable-cache} --force-clean \
         --state-dir="$dir/state" --repo="$dir/repo" "$dir/build" "$dir/$app_id.yml" >>"$log" 2>&1; then
@@ -171,9 +224,8 @@ flatpak_target() {
 }
 
 case $1 in
-    debian13 | ubuntu2604 | fedora | arch) container "$1" ;;
-    flatpak) flatpak_target ;;
-    all) for t in debian13 ubuntu2604 fedora arch; do container "$t"; done; flatpak_target ;;
+    debian13 | ubuntu2604 | fedora | arch | flatpak) run "$1" ;;
+    all) for x in debian13 ubuntu2604 fedora arch flatpak; do run "$x"; done ;;
     *) usage ;;
 esac
 exit "$status"

@@ -1,4 +1,4 @@
-//! The library folder (LIB-001): the choice at the first start, the open, the change through the menu, and the
+//! The library folder (LIB-001): the choice at the first start, the open, the change through the preferences, and the
 //! error messages of a failed open (UI-007). Plain Rust: the glue runs [`open`] on a worker thread and reports the
 //! result to [`Library`].
 
@@ -18,8 +18,8 @@ use crate::ErrorMessage;
 
 /// The window action that opens the proposed folder at the first start.
 pub const USE_DEFAULT_LIBRARY: &str = "use-default-library";
-/// The window action that opens the folder dialog: the second choice at the first start, and the menu item that
-/// changes the library folder.
+/// The window action that opens the folder dialog: the second choice at the first start, and the button of
+/// the preferences.
 pub const CHOOSE_LIBRARY: &str = "choose-library";
 
 /// The action group of the page of a lost database (LIB-048), with the two actions below. The glue inserts it on that
@@ -33,11 +33,14 @@ pub const LOST_FINISH: &str = "finish";
 /// The action that declines the offer.
 pub const LOST_DECLINE: &str = "decline";
 
-/// The proposed library folder: `~/Pictures/vernicia` (LIB-001). `None` when `HOME` is not an absolute path.
-pub fn default_folder(home: Option<OsString>) -> Option<PathBuf> {
-    let home = PathBuf::from(home?);
-    home.is_absolute()
-        .then(|| home.join("Pictures").join("vernicia"))
+/// The proposed library folder: `vernicia` in the pictures folder of the desktop, else in `~/Pictures` (LIB-001). A desktop
+/// with no pictures folder gives the home folder in its place. `None` when no path is absolute.
+pub fn default_folder(pictures: Option<PathBuf>, home: Option<OsString>) -> Option<PathBuf> {
+    let home = home.map(PathBuf::from).filter(|h| h.is_absolute());
+    pictures
+        .filter(|p| p.is_absolute() && Some(p) != home.as_ref())
+        .or_else(|| Some(home?.join("Pictures")))
+        .map(|p| p.join("vernicia"))
 }
 
 /// `$XDG_CACHE_HOME/vernicia`, else `$HOME/.cache/vernicia` (VIEW-010). Empty and relative values are ignored, as
@@ -118,7 +121,7 @@ enum Why {
 pub struct Lost {
     folder: PathBuf,
     why: Why,
-    /// The folder of the trash, when it has an entry.
+    /// The own trash folder in the library, when it has a file.
     trash: Option<PathBuf>,
     /// The count of the files and folders that the earlier rebuild could not read, and the first of them.
     unread: Option<(usize, String)>,
@@ -131,7 +134,13 @@ impl Lost {
     fn new(folder: &Path, damaged: bool) -> Self {
         let dir = folder.join(db::DIR);
         let trash = dir.join(TRASH);
-        let used = std::fs::read_dir(&trash).is_ok_and(|mut d| d.next().is_some());
+        let used = std::fs::read_dir(&trash).is_ok_and(|d| {
+            d.flatten().any(|e| match e.file_name().to_str() {
+                Some("files") => std::fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some()),
+                Some("info") => false,
+                _ => true,
+            })
+        });
         Self {
             folder: folder.to_owned(),
             trash: used.then_some(trash),
@@ -444,6 +453,13 @@ impl Library {
         &self.page
     }
 
+    /// The text of the settings dialog for the library folder in use. It can have any character of a path, so it is no
+    /// markup.
+    pub fn folder_text(&self) -> String {
+        let folder = self.open.as_deref();
+        folder.map_or_else(|| "No library is open.".into(), shown_path)
+    }
+
     /// The owner chose `folder`. Returns `false`, and changes nothing, when an open runs. Else the open of `folder`
     /// starts. The old library stays open until the new open succeeds.
     pub fn choose(&mut self, folder: PathBuf) -> bool {
@@ -498,6 +514,17 @@ impl Library {
     }
 }
 
+/// The message for a folder that vernicia does not open, because another open or a work on locked pictures runs.
+pub fn not_now_error(folder: &Path) -> ErrorMessage {
+    ErrorMessage {
+        what: format!(
+            "vernicia did not open the folder {}. Another operation runs.",
+            shown_path(folder)
+        ),
+        action: "Wait for its end, then choose the folder again.".into(),
+    }
+}
+
 /// The message of a failed open (UI-007): what happened and what the owner can do.
 pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
     use db::Kind as K;
@@ -505,7 +532,7 @@ pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
     let (what, action): (String, &str) = match e.kind {
         K::NoLibrary => (
             format!("The library folder {f} is not available."),
-            "Connect the drive that holds it, or choose another library folder in the menu.",
+            "Connect the drive that holds it, or choose another library folder in the preferences.",
         ),
         K::Unsafe => (
             format!(
@@ -545,6 +572,10 @@ pub fn open_error(folder: &Path, e: &db::Error) -> ErrorMessage {
                 "The drive of the library folder {f} does not have enough free space. Thus vernicia could not open the library."
             ),
             "Make free space on this drive, then open the library again. vernicia did not change your photos.",
+        ),
+        K::NoVault => (
+            format!("vernicia cannot open the library in {f}: {}.", e.text),
+            "This vernicia was built without the locked pictures. Open the library with a normal build of vernicia, and answer its questions about locked pictures. When that work ended, this vernicia can open the library. vernicia did not change your photos.",
         ),
         _ => (
             format!("vernicia could not open the library in {f}: {}.", e.text),
@@ -654,12 +685,22 @@ mod tests {
 
     #[test]
     fn default_and_cache_folders() {
+        let folder = |pictures: Option<&str>, home: Option<&str>| {
+            let folder = default_folder(pictures.map(Into::into), home.map(Into::into));
+            folder.map(|p| p.into_os_string().into_string().unwrap())
+        };
+        let home = Some("/users/u");
+        let usual = Some("/users/u/Pictures/vernicia".into());
+        assert_eq!(folder(None, home), usual);
         assert_eq!(
-            default_folder(Some("/users/u".into())),
-            Some(PathBuf::from("/users/u/Pictures/vernicia"))
+            folder(Some("/users/u/圖片"), home),
+            Some("/users/u/圖片/vernicia".into())
         );
-        assert_eq!(default_folder(Some("rel".into())), None);
-        assert_eq!(default_folder(None), None);
+        for none in ["/users/u", "/users/u/", "rel", ""] {
+            assert_eq!(folder(Some(none), home), usual, "{none}");
+        }
+        assert_eq!(folder(None, Some("rel")), None);
+        assert_eq!(folder(None, None), None);
         assert_eq!(
             cache_folder(Some("/c".into()), Some("/users/u".into())),
             Some(PathBuf::from("/c/vernicia"))
@@ -704,7 +745,10 @@ mod tests {
         assert_eq!(saved.library_folder.as_deref(), Some(Path::new("/a")));
         assert_eq!(saved.cache_limit_mib, 7);
         assert_eq!(l.page(), &Page::Open("/a".into()));
+        assert_eq!(l.folder_text(), "/a");
         assert!(l.choose("/b".into()));
+        // The library before stays in use.
+        assert_eq!(l.folder_text(), "/a");
         l.failed();
         assert_eq!(l.page(), &Page::Open("/a".into()));
         assert!(l.choose("/a".into()));
@@ -855,7 +899,14 @@ mod tests {
             open_error(p, &err(db::Kind::Full)).what,
             make_error(p, &io).what,
             no_library_error(p).what,
+            not_now_error(p).what,
             shared_warning(p, 0o777).unwrap().what,
+            Library {
+                open: Some(p.into()),
+                page: Page::Choose,
+                saved: None,
+            }
+            .folder_text(),
         ] {
             assert!(text.contains("/l\\n\\u{202e}\\xff"), "{text:?}");
         }
@@ -892,6 +943,7 @@ mod tests {
             K::Busy,
             K::TrashId,
             K::Full,
+            K::NoVault,
         ] {
             let m = open_error(Path::new("/my/lib"), &err(kind));
             assert!(m.what.contains("/my/lib"), "{kind:?}: {m:?}");

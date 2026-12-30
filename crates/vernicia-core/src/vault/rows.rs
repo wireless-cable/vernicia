@@ -55,9 +55,10 @@ pub(super) const TABLES: [(&str, &str); 20] = [
     ),
     ("camera", "id = (SELECT camera_id FROM item WHERE id = ?1)"),
     ("lens", "id = (SELECT lens_id FROM item WHERE id = ?1)"),
+    // Also the old hashes of a file that another program changed.
     (
         "imported_hash",
-        "sha256 IN (SELECT sha256 FROM file WHERE id IN ({FILES}))",
+        "item_id = ?1 OR sha256 IN (SELECT sha256 FROM file WHERE id IN ({FILES}))",
     ),
 ];
 
@@ -159,13 +160,23 @@ pub(super) fn version_files(c: &Connection, item: i64) -> Result<Vec<FileRef>, E
     .map_err(sql)
 }
 
-/// VLT-002: [`delete_item`] for a lock. The hashes of the files of `item` go into `vault_clean`, and the journal row `op`
-/// goes.
-pub(super) fn delete(tx: &Connection, item: i64, op: i64) -> Result<(), Error> {
+/// The sha256 of each file of the item `?1`, also the ones before a change of another program ([`crate::changed`]).
+const HASHES: &str = "SELECT sha256 FROM file WHERE id IN (SELECT file_id FROM version WHERE item_id = ?1) \
+                      UNION SELECT sha256 FROM imported_hash WHERE item_id = ?1";
+
+pub(super) fn hashes(c: &Connection, item: i64) -> Result<Vec<[u8; 32]>, Error> {
+    let mut s = c.prepare_cached(HASHES).map_err(sql)?;
+    s.query_map([item], |r| r.get(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)
+}
+
+/// VLT-002: [`delete_item`] for a lock. The [`HASHES`] of `item` go into `vault_clean`, and the journal row `op` goes. The
+/// files `stay` get their message.
+pub(super) fn delete(tx: &Connection, item: i64, op: i64, stay: &[PathBuf]) -> Result<(), Error> {
     tx.execute(
-        &format!(
-            "INSERT OR IGNORE INTO vault_clean (sha256) SELECT sha256 FROM file WHERE id IN ({FILES})"
-        ),
+        &format!("INSERT OR IGNORE INTO vault_clean (sha256) {HASHES}"),
         [item],
     )
     .map_err(sql)?;
@@ -178,6 +189,19 @@ pub(super) fn delete(tx: &Connection, item: i64, op: i64) -> Result<(), Error> {
     .map_err(sql)?;
     // The caller calls `clear_places` after its last item. Until then, the row in `vault_clean` says that it is open.
     with_history(tx, || delete_item(tx, item))?;
+    end(tx, op, stay)
+}
+
+/// VLT-003: the journal row `op` goes, and each file of `stay` gets a row in `vault_stay`: the user must hear of it, also
+/// after a kill.
+pub(super) fn end(tx: &Connection, op: i64, stay: &[PathBuf]) -> Result<(), Error> {
+    for rel in stay {
+        tx.execute(
+            "INSERT INTO vault_stay (rel_path) VALUES (?1)",
+            [rel.as_os_str().as_bytes()],
+        )
+        .map_err(sql)?;
+    }
     tx.execute("DELETE FROM vault_op WHERE id = ?1", [op])
         .map(drop)
         .map_err(sql)
@@ -487,12 +511,23 @@ pub(super) fn restore(
             ("trashed_at", Sql::Null),
             ("burst_id", Sql::Null),
             ("burst_frame", Sql::Integer(0)),
+            ("unseen", Sql::Integer(0)),
+            ("changed", Sql::Integer(0)),
             ("event_id", of(&events, item, "event_id")),
             ("camera_id", of(&cameras, item, "camera_id")),
             ("lens_id", of(&lenses, item, "lens_id")),
         ],
     )?;
     let own = ("item_id", Sql::Integer(new));
+    let imported = |sha: &[u8; 32], first: i64| {
+        tx.execute(
+            "INSERT INTO imported_hash (sha256, first_import_ts, item_id) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (sha256) DO UPDATE SET item_id = excluded.item_id WHERE item_id IS NULL",
+            params![&sha[..], first, new],
+        )
+        .map(drop)
+        .map_err(sql)
+    };
     let mut files = HashMap::new();
     for row in all("file") {
         let h = home(row).ok_or_else(bad)?;
@@ -517,12 +552,17 @@ pub(super) fn restore(
             .find(|r| r.get("sha256").and_then(Value::to_bytes).as_deref() == Some(&h.sha256[..]))
             .and_then(|r| int(r, "first_import_ts"))
             .unwrap_or_else(db::now_ms);
-        tx.execute(
-            "INSERT INTO imported_hash (sha256, first_import_ts, item_id) VALUES (?1, ?2, ?3) \
-             ON CONFLICT (sha256) DO UPDATE SET item_id = excluded.item_id WHERE item_id IS NULL",
-            params![&h.sha256[..], first, new],
-        )
-        .map_err(sql)?;
+        imported(&h.sha256, first)?;
+    }
+    // The hashes from before a change of another program.
+    for row in all("imported_hash") {
+        let sha = row.get("sha256").and_then(Value::to_bytes);
+        let sha: [u8; 32] = sha.and_then(|s| s.try_into().ok()).ok_or_else(bad)?;
+        if !homes.iter().any(|h| h.sha256 == sha) {
+            tx.execute("DELETE FROM vault_clean WHERE sha256 = ?1", [&sha[..]])
+                .map_err(sql)?;
+            imported(&sha, int(row, "first_import_ts").ok_or_else(bad)?)?;
+        }
     }
     let mut current = None;
     for row in all("version") {

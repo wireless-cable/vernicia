@@ -2,7 +2,7 @@
 //!
 //! All slot files have the same length and work factor, a random name and the same times. No code deletes a slot file
 //! in `slots/`, and a new picture lock changes no byte of another slot file. Only a change of a password replaces one: the
-//! file that the old password opened ([`change_password`]).
+//! file that the old password opened (`change_password`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -28,7 +28,7 @@ use crate::db::{self, Db};
 use crate::import::file_id;
 use crate::log::{Level, log};
 use crate::pinned;
-use crate::thumbs::{Place, Thumbs};
+use crate::thumbs::{self, Place, Thumbs};
 
 /// The scrypt work factor of each slot file: 2^18, which is 256 MB of memory. Only the unit tests of this crate have
 /// a smaller one, with the same length of the slot file.
@@ -113,6 +113,8 @@ pub(super) fn encrypt_slot(password: SecretString, key: &Key) -> Result<Vec<u8>,
 
 /// `None` when the password does not open the slot file, or when the slot file holds no identity.
 pub(super) fn try_slot(bytes: &[u8], password: &SecretString) -> Option<Key> {
+    #[cfg(test)]
+    TRIES.set(TRIES.get() + 1);
     let mut identity = scrypt::Identity::new(password.clone());
     identity.set_max_work_factor(WORK);
     let mut stream = Decryptor::new_buffered(bytes)
@@ -200,15 +202,32 @@ pub(super) fn run_all<T: Sync, R: Send>(
     Ok(results.into_iter().map(|(_, r)| r).collect())
 }
 
+/// The count of cores and the free memory.
+fn computer() -> (usize, u64) {
+    #[cfg(test)]
+    if let Some(c) = COMPUTER.get() {
+        return c;
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    // When the free memory is not known, one try runs after the other.
+    (cpus, free_now().unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The result of [`computer`] in a test.
+    pub(super) static COMPUTER: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+    /// The tries that this thread did.
+    pub(super) static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`run_all`] with the count of threads for work that needs the memory of one try for each job.
 fn run_scrypt<T: Sync, R: Send>(
     jobs: &[T],
     cancel: &AtomicBool,
     f: impl Fn(&T) -> R + Sync,
 ) -> Result<Vec<R>, Error> {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-    // When the free memory is not known, one try runs after the other.
-    let free = free_now().unwrap_or(0);
+    let (cpus, free) = computer();
     run_all(jobs, at_once(jobs.len(), cpus, free), cancel, f)
 }
 
@@ -337,16 +356,20 @@ pub struct Added {
 /// VLT-013: replaces the slot file `old` of the picture lock `key` by one with the password `free`, in one step. No other
 /// file changes, but all slot files get the same time. `dotv` and `prepare` are as for [`new_lock`].
 ///
-/// A stop at any point leaves the complete old slot file or the complete new one. An error means that the old one is
-/// still there.
-pub fn change_password(
+/// When `old` is gone, or another program changed it, the new slot file gets a new name, and the value is false. Without
+/// it, the open view would have the last key of the pictures. The file at the old name stays: it can have a password that
+/// another computer set.
+///
+/// A stop at any point leaves the slot files as they were, or the complete new one in its place. The same is true for an
+/// error. `old` must be a slot file of `key`: only `View` calls this, and it has the two together.
+pub(super) fn change_password(
     dotv: BorrowedFd<'_>,
     key: &Key,
     old: &Slot,
     mut free: FreePassword,
     prepare: &dyn Fn() -> Result<(), Error>,
     cancel: &AtomicBool,
-) -> Result<Added, Error> {
+) -> Result<(Added, bool), Error> {
     let dotv = &dotv.try_clone_to_owned().map_err(|e| std_io(&e))?;
     // The slow work runs before the locks.
     let new = clean_stack(|| encrypt_slot(free.password.clone(), key))?;
@@ -359,22 +382,24 @@ pub fn change_password(
     free.try_new_slots(&vault, cancel)?;
     let tmp = vault.tmp()?;
     let temp = hex(&random::<16>()?);
-    let _file = write_file(&tmp, &temp, &new)?;
+    let file = write_file(&tmp, &temp, &new)?;
     failpoint!("vault-slot-after-write");
     check_opens(&new, &free.password, key)?;
     check_cancel(cancel)?;
     failpoint!("vault-slot-before-rename");
-    // Another program can have put the slot file of another password at this name.
-    if !vault.has_bytes(old) {
-        return err(
-            Kind::SlotGone,
-            "The file of this lock is gone, or another program changed it. The password is the same as before. Choose Lock \
-             Again. Then open the lock again.",
-        );
-    }
-    rustix::fs::renameat(&tmp, temp.as_str(), &vault.slots, old.0.as_str()).map_err(io)?;
+    let replaces = vault.has_bytes(old);
+    let (name, placed) = if replaces {
+        rustix::fs::renameat(&tmp, temp.as_str(), &vault.slots, old.0.as_str()).map_err(io)?;
+        (old.0.clone(), Ok(()))
+    } else {
+        vault.has_room()?;
+        let placed = place(&tmp, &temp, &vault.slots, &temp, &file)?;
+        (temp, placed)
+    };
     failpoint!("vault-slot-after-rename");
-    let sync = sync_dir(&vault.slots).and_then(|()| sync_dir(&tmp));
+    let sync = placed
+        .and_then(|()| sync_dir(&vault.slots))
+        .and_then(|()| sync_dir(&tmp));
     failpoint!("vault-slot-before-times");
     // The new file has a new time. The recovery sets the times again.
     if let Err(e) = vault.equal_times(true) {
@@ -383,10 +408,10 @@ pub fn change_password(
     }
     let opened = Opened {
         key: key.clone(),
-        slot: Slot(old.0.clone(), new),
+        slot: Slot(name, new),
         second: false,
     };
-    Ok(Added { opened, sync })
+    Ok((Added { opened, sync }, replaces))
 }
 
 /// Adds a slot file for `key` with the password `free`: a new picture lock, or a new password after a recovery key.
@@ -489,10 +514,22 @@ pub fn prepare_library(db: &Db, thumbs: &Thumbs, cancel: &Arc<AtomicBool>) -> Re
         );
     }
     check_cancel(cancel)?;
-    // The error of the cache names its folder.
     thumbs
         .renew_old(Place::new(db.library(), &library_id(db)?))
-        .map_err(|_| Error::new(Kind::Io, "vernicia cannot delete the old thumbnail cache"))
+        .map_err(|e| cache_error("vernicia cannot delete the old thumbnail cache", "", &e))
+}
+
+/// The error of a cache that keeps its files: `what` and `hint`. The user can repair an `Unsafe` cache, for example a
+/// symlink in place of a folder, so its error names the folder.
+pub(super) fn cache_error(what: &str, hint: &str, e: &thumbs::Error) -> Error {
+    let text = match e.kind {
+        thumbs::Kind::Unsafe => format!(
+            "{what} ({}). Make sure that this is a folder of your user and not a link. Then try again.",
+            e.text
+        ),
+        _ => format!("{what}{hint}"),
+    };
+    Error::new(Kind::Io, text)
 }
 
 /// The stored id of the library, which is in the keys of its thumbnails.
@@ -652,7 +689,7 @@ impl Vault {
         self.has_bytes(&opened.slot)
     }
 
-    fn has_bytes(&self, Slot(name, bytes): &Slot) -> bool {
+    pub(super) fn has_bytes(&self, Slot(name, bytes): &Slot) -> bool {
         let mut now = Vec::with_capacity(SLOT_LEN + 1);
         open_file(&self.slots, name).is_ok_and(|f| {
             f.take(SLOT_LEN as u64 + 1).read_to_end(&mut now).is_ok() && now == *bytes
@@ -689,6 +726,16 @@ impl Vault {
         sync_dir(&self.dir)
     }
 
+    fn has_room(&self) -> Result<(), Error> {
+        if self.slot_names()?.len() < SLOTS_MAX {
+            return Ok(());
+        }
+        err(
+            Kind::TooMany,
+            "This library has the largest possible number of locks.",
+        )
+    }
+
     /// Adds the one slot file of `named`. The caller holds the lock of the trash.
     fn add_slot(
         &self,
@@ -697,12 +744,7 @@ impl Vault {
         named: &BTreeMap<String, Vec<u8>>,
         cancel: &AtomicBool,
     ) -> Result<Result<(), Error>, Error> {
-        if self.slot_names()?.len() >= SLOTS_MAX {
-            return err(
-                Kind::TooMany,
-                "This library has the largest possible number of locks.",
-            );
-        }
+        self.has_room()?;
         free.try_new_slots(self, cancel)?;
         let tmp = self.tmp()?;
         let mut sync = Ok(());

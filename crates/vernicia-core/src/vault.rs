@@ -30,6 +30,7 @@ pub use age::secrecy::{ExposeSecret, SecretString};
 
 use crate::import::{file_id, place_file};
 use crate::pinned;
+use crate::previews::hex;
 
 pub mod clean;
 mod journal;
@@ -172,10 +173,6 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
         .and_then(|mut f| f.read_exact(&mut b))
         .map_err(|e| std_io(&e))?;
     Ok(b)
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Lower case hex only: each value has one text.
@@ -722,6 +719,17 @@ impl Vault {
         })?;
         let text = read_to_memory(file, key, meta::META_MAX, cancel)?;
         Ok((meta::Meta::parse(&text, id)?, text.len()))
+    }
+
+    /// True when `key` opens the header of the metadata file: the item belongs to its picture lock, also when the rest of the
+    /// file is damaged.
+    fn owns(&self, key: &Key, id: StoreId) -> bool {
+        let part = Part::Meta;
+        // `decrypt` looks at the cancel for the first time after it opened the header.
+        let after_header = AtomicBool::new(true);
+        self.open_blob(Blob { id, part })
+            .and_then(|f| decrypt(f, key, 0, &mut std::io::sink(), &after_header))
+            .is_err_and(|e| e.kind == Kind::Cancelled)
     }
 
     /// The ids of all items that have a metadata file, of each picture lock. The names are not checked further.

@@ -1,5 +1,5 @@
 //! The pairs and groups of the import: sidecars with their file (IMP-017), edited versions and exports with their
-//! original (IMP-018), and the frames of a burst (LIB-046).
+//! original (IMP-018), a RAW file with the JPEG of its shot (LIB-050), and the frames of a burst (LIB-046).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -11,18 +11,66 @@ use super::{SIDECAR_MAX, Skip, fsx};
 /// The folder of darktable exports (IMP-018, rule 2).
 pub(super) const EXPORTED: &str = "darktable_exported";
 
-pub(super) fn is_sidecar(rel: &Path) -> bool {
+pub(crate) fn is_sidecar(rel: &Path) -> bool {
     rel.extension()
         .is_some_and(|e| e.as_bytes().eq_ignore_ascii_case(b"xmp"))
 }
 
 /// The stem and the extension of a file name: `a.b.jpg` gives `a.b` and `jpg`. A name with no dot, or with only a
 /// leading dot, has no extension.
-pub(super) fn stem_ext(name: &[u8]) -> (&[u8], Option<&[u8]>) {
+pub(crate) fn stem_ext(name: &[u8]) -> (&[u8], Option<&[u8]>) {
     match name.iter().rposition(|c| *c == b'.') {
         Some(i) if i > 0 => (&name[..i], Some(&name[i + 1..])),
         _ => (name, None),
     }
+}
+
+/// True when `stem` is `base` with one number of [`fsx::numbered`] or more.
+pub(super) fn is_numbered(stem: &[u8], base: &[u8]) -> bool {
+    (stem.strip_prefix(base).and_then(|s| s.strip_prefix(b"-"))).is_some_and(|n| {
+        n.split(|c| *c == b'-')
+            .all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+    })
+}
+
+/// IMP-018: true for the stem of an edited version, also when the name got a number (LIB-013).
+pub(super) fn is_edit(stem: &[u8]) -> bool {
+    let text = stem.iter().rposition(|c| !c.is_ascii_digit() && *c != b'-');
+    text.is_some_and(|i| stem[..=i].ends_with(b"_modified"))
+}
+
+/// LIB-050: true when one of the two stems is the other one with a number.
+pub(super) fn one_is_numbered(a: &[u8], b: &[u8]) -> bool {
+    is_numbered(a, b) || is_numbered(b, a)
+}
+
+/// LIB-050: true when both files name their camera, and the two are different cameras. Each has the make and the model.
+/// A maker can write its name in different ways in a RAW file and in a JPEG, and also in the model. So only the letters
+/// and digits of the models count, and one model can have more text before it.
+pub(super) fn other_camera(a: [&str; 2], b: [&str; 2]) -> bool {
+    let plain = |s: &str| -> String {
+        let letters = s.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let [a, b] = [a.map(plain), b.map(plain)];
+    let named = a.iter().chain(&b).all(|s| !s.is_empty());
+    named && !(a[1].ends_with(&b[1]) || b[1].ends_with(&a[1]))
+}
+
+/// True for the name of a JPEG file.
+pub(super) fn is_jpeg_name(name: &OsStr) -> bool {
+    stem_ext(name.as_bytes())
+        .1
+        .is_some_and(|e| e.eq_ignore_ascii_case(b"jpg") || e.eq_ignore_ascii_case(b"jpeg"))
+}
+
+/// LIB-050: true when one of the files is a RAW file and the other one a JPEG. Each has its name and the answer of the
+/// probe: true for a RAW file.
+pub(super) fn raw_and_jpeg(a: (&OsStr, bool), b: (&OsStr, bool)) -> bool {
+    let is = |raw: (&OsStr, bool), jpeg: (&OsStr, bool)| {
+        raw.1 && !is_jpeg_name(raw.0) && !jpeg.1 && is_jpeg_name(jpeg.0)
+    };
+    is(a, b) || is(b, a)
 }
 
 /// A file of the walk with its sidecars (IMP-017). For an edited version or an export (IMP-018): the path of the
@@ -31,6 +79,9 @@ pub(super) struct Unit {
     pub f: fsx::Found,
     pub sides: Vec<fsx::Found>,
     pub of: Option<(PathBuf, bool)>,
+    /// LIB-050: the JPEG in the same folder whose name differs only in the extension. `None` for a JPEG, a video and a
+    /// version. The probe tells later whether this file is a RAW file.
+    pub jpeg: Option<PathBuf>,
 }
 
 /// What [`group`] gives: the units, the sidecars that stay at the source, and the version-like files with no original.
@@ -40,15 +91,17 @@ pub(super) struct Grouped {
     pub no_original: Vec<PathBuf>,
 }
 
-/// IMP-017: pairs each sidecar with its file. `<file>.xmp` is a sidecar of `<file>`, and `<stem>.xmp` is a sidecar
-/// of the first file `<stem>.<ext>` in the same folder. A sidecar with no file, or larger than [`SIDECAR_MAX`], stays
-/// at the source.
+/// IMP-017: pairs each sidecar with its file. `<file>.xmp` is a sidecar of `<file>`, and `<stem>.xmp` is a sidecar of
+/// the first file `<stem>.<ext>` in the same folder. When a RAW file and a JPEG have this stem, it is a sidecar of the
+/// RAW file (LIB-050): a RAW editor writes this name, and a JPEG holds its own XMP data. A sidecar with no file, or
+/// larger than [`SIDECAR_MAX`], stays at the source.
 ///
 /// IMP-018: finds the original of each edited version and export. Rule 1: `X_modified.<ext>` is a version of
 /// `X.<ext>` in the same folder (the extension in any case). Rule 2: `darktable_exported/<name>.<ext>` and
 /// `darktable_exported/<name>_NN.<ext>` are versions of the first file with the stem `<name>` in the folder that
-/// holds `darktable_exported`. A version of a version goes into the stack of the original. Rule 3 needs no code: a
-/// name such as `X_dng_shotwell.jpg` matches no rule, so it is an original.
+/// holds `darktable_exported`. A picture is no version of a video, and a video is none of a picture. A version of a
+/// version goes into the stack of the original. Rule 3 needs no code: a name such as `X_dng_shotwell.jpg` matches no
+/// rule, so it is an original.
 pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
     let (sides, media): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| is_sidecar(&f.rel));
     let by_rel: HashMap<&Path, usize> = media
@@ -64,6 +117,11 @@ pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
             .or_default()
             .push(i);
     }
+    let is_video = |i: usize| super::video_name(fsx::split(&media[i].rel).1);
+    // A camera can give a video the stem of a photo. The sidecar of this stem belongs to the photo.
+    for v in by_stem.values_mut() {
+        v.sort_by_key(|i| is_video(*i));
+    }
     let mut out = Grouped {
         units: Vec::new(),
         skipped: Vec::new(),
@@ -76,7 +134,16 @@ pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
         let file = by_rel
             .get(dir.join(OsStr::from_bytes(base)).as_path())
             .copied()
-            .or_else(|| by_stem.get(&(dir, base)).map(|v| v[0]));
+            .or_else(|| {
+                let v = by_stem.get(&(dir, base))?;
+                let name = |i: usize| fsx::split(&media[i].rel).1;
+                // The probe comes later, so here the extension tells a RAW file.
+                let raw = v.iter().find(|i| super::raw_extension(name(**i)));
+                match v.iter().any(|i| is_jpeg_name(name(*i))) {
+                    true => raw.or(v.first()).copied(),
+                    false => v.first().copied(),
+                }
+            });
         match file {
             _ if s.size > SIDECAR_MAX => out.skipped.push((s.rel, Skip::LargeSidecar)),
             Some(i) => side_of[i].push(s),
@@ -86,7 +153,8 @@ pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
     // The direct original of each file, then the original at the end of the chain.
     let direct: Vec<Option<(usize, bool)>> = media
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(i, f)| {
             let (dir, name) = fsx::split(&f.rel);
             let (stem, ext) = stem_ext(name.as_bytes());
             if dir.file_name() == Some(OsStr::new(EXPORTED)) {
@@ -94,8 +162,9 @@ pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
                 return [Some(stem), export_short(stem)]
                     .into_iter()
                     .flatten()
-                    .find_map(|s| by_stem.get(&(parent, s)))
-                    .map(|v| (v[0], true));
+                    .filter_map(|s| by_stem.get(&(parent, s)))
+                    .find_map(|v| v.iter().find(|j| is_video(**j) == is_video(i)))
+                    .map(|j| (*j, true));
             }
             let base = stem.strip_suffix(b"_modified")?;
             by_stem
@@ -128,10 +197,20 @@ pub(super) fn group(files: Vec<fsx::Found>) -> Grouped {
         if of.is_none() && looks_like_version(f) {
             out.no_original.push(f.rel.clone());
         }
+        let (dir, name) = fsx::split(&f.rel);
+        let jpeg = by_stem
+            .get(&(dir, stem_ext(name.as_bytes()).0))
+            .filter(|_| direct[i].is_none() && !is_jpeg_name(name) && !is_video(i))
+            .and_then(|v| {
+                let mut same = v.iter().filter(|j| direct[**j].is_none());
+                same.find(|j| is_jpeg_name(fsx::split(&media[**j].rel).1))
+            })
+            .map(|j| media[*j].rel.clone());
         out.units.push(Unit {
             f: f.clone(),
             sides,
             of: of.map(|(j, e)| (media[j].rel.clone(), e)),
+            jpeg,
         });
     }
     out
@@ -360,32 +439,38 @@ impl Shot {
         )
     }
 
-    /// LIB-046: `next` comes less than 1 s after `self`. The second of the capture time alone does not tell that:
-    /// both need the milliseconds, or the camera gives both a sequence number and the numbers differ. Then the two
-    /// must have the same second. Two files of the same second with neither are not a burst: they can be copies.
+    /// LIB-046: `next` comes less than half a second after `self`, or less than 1 s when the camera gives both a sequence
+    /// number and the numbers differ. The second of the capture time alone does not tell that: both need the
+    /// milliseconds. With the numbers and no milliseconds, the two must have the same second. Two files of the same
+    /// second with neither are not a burst: they can be copies.
     fn chains(&self, next: &Shot) -> bool {
         let (Some(a), Some(b)) = (self.ts, next.ts) else {
             return false;
         };
-        match (self.subsec, next.subsec, self.seq, next.seq) {
-            (Some(x), Some(y), ..) => {
+        match (self.subsec, next.subsec) {
+            (Some(x), Some(y)) => {
                 let ms = |s: i64, sub: u16| s.saturating_mul(1000).saturating_add(i64::from(sub));
-                (0..1000).contains(&ms(b, y).saturating_sub(ms(a, x)))
+                let limit = if self.is_numbered(next) { 1000 } else { 500 };
+                (0..limit).contains(&ms(b, y).saturating_sub(ms(a, x)))
             }
-            (.., Some(x), Some(y)) => x != y && a == b,
-            _ => false,
+            _ => self.is_numbered(next) && a == b,
         }
+    }
+
+    /// The camera gives both a sequence number, and the numbers differ.
+    fn is_numbered(&self, next: &Shot) -> bool {
+        matches!((self.seq, next.seq), (Some(a), Some(b)) if a != b)
     }
 }
 
 /// The most frames of one burst. A longer group is no burst: a time lapse or a forged burst identifier must not make
 /// a set that each trash and each import of a frame reads.
-pub(super) const BURST_MAX: usize = 1000;
+pub(crate) const BURST_MAX: usize = 1000;
 
 /// LIB-046: the bursts of `shots`, each in capture order, with 2 to [`BURST_MAX`] items. Items with the same burst
 /// identifier of the camera and the same make and model are one burst. The other items of one camera (make and model)
-/// form a chain when each comes less than 1 s after the one before ([`Shot::chains`]). An item with no model is in no
-/// burst.
+/// form a chain when each comes soon after the one before ([`Shot::chains`]). A hand can take two pictures as fast as that, so a
+/// chain with a frame that has no sequence number needs 3 frames. An item with no model is in no burst.
 pub(super) fn bursts(shots: Vec<Shot>) -> Vec<Vec<i64>> {
     let mut tagged: HashMap<(String, String, String), Vec<Shot>> = HashMap::new();
     let mut timed: HashMap<(String, String), Vec<Shot>> = HashMap::new();
@@ -406,16 +491,18 @@ pub(super) fn bursts(shots: Vec<Shot>) -> Vec<Vec<i64>> {
         g.sort_by_key(Shot::order);
         out.push(g);
     }
+    let is_burst = |c: &[Shot]| c.len() > 2 || c.windows(2).all(|w| w[0].is_numbered(&w[1]));
+    let mut end = |chain: Vec<Shot>| out.extend(Some(chain).filter(|c| is_burst(c)));
     for mut cam in timed.into_values() {
         cam.sort_by_key(Shot::order);
         let mut chain: Vec<Shot> = Vec::new();
         for s in cam {
             if chain.last().is_some_and(|l| !l.chains(&s)) {
-                out.push(std::mem::take(&mut chain));
+                end(std::mem::take(&mut chain));
             }
             chain.push(s);
         }
-        out.push(chain);
+        end(chain);
     }
     let mut out: Vec<Vec<i64>> = out
         .into_iter()
@@ -429,6 +516,38 @@ pub(super) fn bursts(shots: Vec<Shot>) -> Vec<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LIB-013: a name can get a number again. The controls: another text after the stem is no number.
+    #[test]
+    fn a_stem_can_have_two_numbers() {
+        for (stem, base) in [("X-1", "X"), ("X-1-1", "X"), ("X-1-1", "X-1")] {
+            assert!(is_numbered(stem.as_bytes(), base.as_bytes()), "{stem}");
+        }
+        for other in ["X", "X-", "X-1-", "X--1", "X-a", "X-1a", "X1", "Y-1"] {
+            assert!(!is_numbered(other.as_bytes(), b"X"), "{other}");
+        }
+    }
+
+    /// LIB-050: the name tells an edited version, also with a number. The controls: other names.
+    #[test]
+    fn an_edit_with_a_number_is_an_edit() {
+        assert!(is_edit(b"X_modified") && is_edit(b"X_modified-1") && is_edit(b"X_modified-1-2"));
+        assert!(
+            !is_edit(b"X") && !is_edit(b"X-1") && !is_edit(b"X_modified2b") && !is_edit(b"1-2")
+        );
+    }
+
+    /// LIB-050: the camera of a RAW file and of its JPEG. The controls: two models of one maker are two cameras.
+    #[test]
+    fn a_camera_has_more_than_one_spelling() {
+        let other = other_camera;
+        assert!(!other(["NIKON CORPORATION", "NIKON D90"], ["Nikon", "D90"]));
+        assert!(!other(["Canon", "EOS 5D"], ["Canon Inc.", "Canon EOS-5D"]));
+        assert!(!other(["", "D90"], ["Canon", "EOS 5D"]));
+        assert!(!other(["Canon", "EOS 5D"], ["Canon", " "]));
+        assert!(other(["Sony", "A7"], ["Sony", "A77"]));
+        assert!(other(["Sony", "A7"], ["Nikon", "D90"]));
+    }
 
     fn shot(
         item: i64,
@@ -501,13 +620,33 @@ mod tests {
             ])
             .is_empty()
         );
+        // Two frames, a gap of half a second and two files with the same number are no burst. Controls: a third frame, and two
+        // frames with a number each.
+        let two = || {
+            vec![
+                shot(1, t, Some(0), None, None),
+                shot(2, t, Some(100), None, None),
+            ]
+        };
+        assert!(bursts(two()).is_empty());
+        let third = |ms| [two(), vec![shot(3, t, Some(ms), None, None)]].concat();
+        assert!(bursts(third(600)).is_empty());
+        assert_eq!(bursts(third(599)), [vec![1, 2, 3]]);
+        let numbered = |a, b, ms| {
+            vec![
+                shot(1, t, Some(0), Some(a), None),
+                shot(2, t, Some(ms), Some(b), None),
+            ]
+        };
+        assert_eq!(bursts(numbered(1, 2, 900)), [vec![1, 2]]);
+        assert!(bursts(numbered(1, 1, 900)).is_empty());
+        assert!(bursts(numbered(1, 1, 100)).is_empty());
         // Another camera, or no model: no burst.
-        let mut other = shot(2, t, Some(100), None, None);
-        other.model = "D".into();
-        assert!(bursts(vec![shot(1, t, Some(0), None, None), other]).is_empty());
-        let mut none = shot(2, t, Some(100), None, None);
-        none.model = String::new();
-        assert!(bursts(vec![shot(1, t, Some(0), None, None), none]).is_empty());
+        for model in ["D", ""] {
+            let mut frames = third(200);
+            frames[1].model = model.into();
+            assert!(bursts(frames).is_empty(), "{model}");
+        }
         // At most BURST_MAX frames: a longer group is no burst.
         let tag = |n: i64| {
             (1..=n)

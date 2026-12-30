@@ -42,6 +42,10 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 pub const COUNT: u32 = 500_000;
 /// The count of different pictures. Each file has its own bytes, because it has its own metadata.
 const PICTURES: u64 = 64;
+/// The sides of a large photo in sides of its thumbnail: 6144 x 4608 pixels, 28 megapixels.
+const LARGE: u32 = 12;
+/// The count of different large pictures: a divisor of [`PICTURES`], and a multiple of 4 (see [`size`]).
+const LARGE_PICTURES: u64 = 8;
 /// 2005-01-01 as a day number since 1970-01-01, and the count of days up to 2024-12-31.
 const FIRST_DAY: i64 = 12_784;
 const DAYS: i64 = 7_305;
@@ -212,9 +216,10 @@ impl Shot {
     }
 
     /// The values that the helper reads from the file.
-    fn probe(&self) -> Probe {
+    fn probe(&self, scale: u32) -> Probe {
         let (make, model, lens, f, focal) = CAMERAS[self.camera];
         let (width, height) = size(self.picture());
+        let (width, height) = (width * scale, height * scale);
         let ratio = |(num, den)| Some(Ratio { num, den });
         Probe {
             kind: MediaKind::Photo,
@@ -235,10 +240,13 @@ impl Shot {
                 focal_length: ratio((focal, 10)),
                 iso: Some(self.iso().into()),
                 embedded_preview: None,
+                raw: false,
                 subsec_ms: Some(self.subsec),
                 burst_id: None,
                 seq_no: None,
+                single_shot: false,
                 body_serial: None,
+                video: None,
             },
             phash: Some(self.phash()),
             subsec_ms: Some(self.subsec),
@@ -265,8 +273,9 @@ fn size(picture: u64) -> (u32, u32) {
     }
 }
 
-/// A picture as the JPEG of the library file and the JPEG of the thumbnail.
-fn picture(k: u64) -> (Vec<u8>, Vec<u8>) {
+/// A picture as the JPEG of the library file, whose sides are `scale` times the ones of the thumbnail, and the JPEG of the
+/// thumbnail.
+fn picture(k: u64, scale: u32) -> (Vec<u8>, Vec<u8>) {
     let (w, h) = size(k);
     // The noise of the small scene becomes a soft texture. The texture and the qualities set the size on the disk: a
     // file has at most two blocks of 4 KiB.
@@ -277,8 +286,15 @@ fn picture(k: u64) -> (Vec<u8>, Vec<u8>) {
         p.0 = std::array::from_fn(|c| (u32::from(p.0[c]) * gain[c] / 256) as u8);
     }
     // 80 is the quality of the helper.
-    let jpeg = |quality| jpeg_of(&img, quality, &Exif::default());
-    (jpeg(12), jpeg(80))
+    let jpeg = |img: &RgbImage, quality| jpeg_of(img, quality, &Exif::default());
+    let file = match scale {
+        1 => jpeg(&img, 12),
+        _ => jpeg(
+            &resize(&img, w * scale, h * scale, FilterType::Triangle),
+            80,
+        ),
+    };
+    (file, jpeg(&img, 80))
 }
 
 /// `jpeg` with the metadata of `shot`, and a comment that no other file has.
@@ -301,6 +317,8 @@ struct Helper {
     shots: Vec<Shot>,
     by_inode: HashMap<u64, u32>,
     pictures: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The sides of a photo in sides of its thumbnail.
+    scale: u32,
 }
 
 impl Helper {
@@ -309,12 +327,16 @@ impl Helper {
         let i = self.by_inode.get(&inode).ok_or("not a file of the plan")?;
         Ok(&self.shots[*i as usize])
     }
+
+    fn picture(&self, shot: &Shot) -> &(Vec<u8>, Vec<u8>) {
+        &self.pictures[shot.picture() as usize % self.pictures.len()]
+    }
 }
 
 impl Media for Helper {
     fn probe(&self, file: &File) -> std::result::Result<Probe, ProbeError> {
         self.shot(file.metadata().map(|m| m.ino()))
-            .map(Shot::probe)
+            .map(|s| s.probe(self.scale))
             .map_err(ProbeError::Damaged)
     }
 }
@@ -333,7 +355,7 @@ impl Generator for Thumbnails {
             .map(|m| m.ino());
         let shot = helper.shot(inode).map_err(GenError::File)?;
         Ok(Thumb {
-            jpeg: helper.pictures[shot.picture() as usize].1.clone(),
+            jpeg: helper.picture(shot).1.clone(),
             phash: shot.phash().to_be_bytes(),
         })
     }
@@ -350,14 +372,14 @@ fn write_files(library: &Path, helper: &mut Helper) -> Result<()> {
             last = dir.to_owned();
         }
     }
-    let (shots, pictures) = (&helper.shots, &helper.pictures);
+    let (shots, all) = (&helper.shots, &*helper);
     let threads = system_cpus().get();
     let write = |t: usize| -> Result<Vec<(u64, u32)>> {
         let mut inodes = Vec::new();
         for (i, shot) in shots.iter().enumerate().skip(t).step_by(threads) {
             let path = library.join(shot.rel());
             let mut file = File::create_new(&path)?;
-            file.write_all(&file_bytes(&pictures[shot.picture() as usize].0, shot))
+            file.write_all(&file_bytes(&all.picture(shot).0, shot))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let time =
                 Duration::from_secs(shot.ts as u64) + Duration::from_millis(shot.subsec.into());
@@ -458,8 +480,12 @@ fn target(folder: &Path) -> Result<PathBuf> {
 }
 
 /// Makes a library of `count` photos and its thumbnail cache in `folder`. After an error, the folder keeps the files
-/// that it got.
-pub fn make(folder: &Path, count: u32) -> Result<()> {
+/// that it got. With `large`, each photo has 28 megapixels, for the measurement of the viewer.
+pub fn make(folder: &Path, count: u32, large: bool) -> Result<()> {
+    let (scale, pictures) = match large {
+        true => (LARGE, LARGE_PICTURES),
+        false => (1, PICTURES),
+    };
     let folder = target(folder)?;
     let (library, cache, state) = folders(&folder);
     for dir in [&library, &cache, &state] {
@@ -472,11 +498,14 @@ pub fn make(folder: &Path, count: u32) -> Result<()> {
         shots: plan(count),
         by_inode: HashMap::new(),
         pictures: std::thread::scope(|s| {
-            let jobs: Vec<_> = (0..PICTURES).map(|k| s.spawn(move || picture(k))).collect();
+            let jobs: Vec<_> = (0..pictures)
+                .map(|k| s.spawn(move || picture(k, scale)))
+                .collect();
             jobs.into_iter()
                 .map(|j| j.join().expect("a picture thread"))
                 .collect()
         }),
+        scale,
     };
     log(&format!("write {} files", helper.shots.len()));
     write_files(&library, &mut helper)?;

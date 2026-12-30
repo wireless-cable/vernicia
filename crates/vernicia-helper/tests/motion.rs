@@ -16,10 +16,12 @@ use vernicia_core::thumbs;
 use vernicia_core::vault::Key;
 use vernicia_core::vault::moves;
 use vernicia_core::vault::slots::{FreePassword, new_lock, prepare_library};
+use vernicia_core::vault::view::View;
 use vernicia_platform::helper::{DEADLINE, HelperProc, ProcError};
 use vernicia_proto::{Motion, Role};
 use vernicia_testkit::fixtures::{
-    Exif, Fixtures, damaged, jpeg_bytes, motion_jpeg, motion_xmp, mp4, png_bytes, samsung_trailer,
+    Exif, Fixtures, VideoSpec, damaged, jpeg_bytes, motion_jpeg, motion_xmp, mp4, png_bytes,
+    samsung_trailer, video_bytes,
 };
 
 fn slot(args: &[&str]) -> HelperProc {
@@ -68,9 +70,14 @@ impl vernicia_core::import::Media for Helper {
     fn probe(&self, file: &File) -> Result<Probe, ProbeError> {
         let mut h = self.0.lock().unwrap();
         let info = h.probe(file.as_fd()).unwrap().unwrap();
+        let video = info.video.is_some();
         let motion = motion(&mut h, file, DEADLINE).unwrap();
         Ok(Probe {
-            kind: MediaKind::Photo,
+            kind: if video {
+                MediaKind::Video
+            } else {
+                MediaKind::Photo
+            },
             format: "image".into(),
             phash: None,
             subsec_ms: None,
@@ -141,7 +148,7 @@ fn a_live_picture_goes_into_a_lock_and_back() {
         .unwrap()
         .opened;
     let stop = moves::Stop::default();
-    let m = moves::lock(&db, &cache, &opened, &[item], &stop);
+    let m = moves::lock(&db, &cache, &helper(), &opened, &[item], &stop);
     assert_eq!(m.done.len(), 1, "{m:?}");
     assert!(!lib.join(&rel).exists());
     assert!(row().is_err(), "no row");
@@ -151,6 +158,79 @@ fn a_live_picture_goes_into_a_lock_and_back() {
     assert_eq!((now, found), (rel.clone(), part));
     assert_eq!(fs::read(lib.join(rel)).unwrap(), bytes);
     let _ = fs::remove_dir_all(&root);
+}
+
+/// VLT-001, VLT-004, MED-031: a video goes into a picture lock and out again. It keeps its bytes, its kind and its length.
+/// The cache gets no request for a thumbnail, so it keeps no failed mark: a later version makes the thumbnail.
+#[test]
+fn a_video_goes_into_a_lock_and_back() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("video-lock");
+    let _ = fs::remove_dir_all(&root);
+    let (lib, src) = (root.join("lib"), root.join("src"));
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    let bytes = video_bytes(&VideoSpec::default());
+    fs::write(src.join("VID_20250412_152030.mp4"), &bytes).unwrap();
+    let db = Arc::new(Db::open_at(&lib, &root.join("state")).unwrap());
+    let helper = || Helper(slot(&[]).into());
+    let asked = Arc::new(AtomicBool::new(false));
+    let pool = Arc::new(Pool::with_helpers(vec![Asked(asked.clone())]).unwrap());
+    let cache = thumbs::Thumbs::open(&root.join("cache"), thumbs::DEFAULT_CAP, pool).unwrap();
+    cache.set_place(thumbs::Place::new(&lib, &db.library_id().unwrap()));
+    let jobs = Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap());
+    let req = import::Request::new(&src, import::folder_id(&src), import::Mode::Copy);
+    let r = import::start(db.clone(), jobs, Arc::new(helper()), req, None);
+    assert_eq!(r.unwrap().wait().counts().imported, 1);
+    let row = || {
+        let c = db.reader().unwrap();
+        c.query_row(
+            "SELECT i.id, CAST(f.rel_path AS TEXT), i.kind, i.duration, i.capture_ts FROM item i \
+             JOIN version v ON v.item_id = i.id JOIN file f ON f.id = v.file_id",
+            [],
+            |r| {
+                let values: (String, f64, i64) = (r.get(2)?, r.get(3)?, r.get(4)?);
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, values))
+            },
+        )
+    };
+    let (item, rel, values) = row().unwrap();
+    assert_eq!(rel, "2025/04/12/VID_20250412_152030.mp4");
+    assert_eq!(values, ("video".into(), 83.4, 1_744_471_230));
+    let dotv = File::open(lib.join(".vernicia")).unwrap();
+    let no = Arc::new(AtomicBool::new(false));
+    let free = FreePassword::check(None, String::from("the video password").into(), &no).unwrap();
+    let prepare = || prepare_library(&db, &cache, &no);
+    let opened = new_lock(dotv.as_fd(), &Key::generate(), free, &prepare, &no)
+        .unwrap()
+        .opened;
+    let stop = moves::Stop::default();
+    let m = moves::lock(&db, &cache, &helper(), &opened, &[item], &stop);
+    assert_eq!(m.done.len(), 1, "{m:?}");
+    assert!(!lib.join(&rel).exists());
+    assert!(row().is_err(), "no row");
+    // The locked view has the kind and the length too.
+    let (view, _) = View::open(&db, opened.key.clone(), Arc::default()).unwrap();
+    let id = view.entries().unwrap()[0].id;
+    let rows = vernicia_core::grid::rows(&view.db().reader().unwrap(), &[id]).unwrap();
+    assert_eq!((rows[0].video, rows[0].seconds), (true, Some(83)));
+    drop(view);
+    let m = moves::unlock(&db, &cache, &opened.key, &[m.done[0].1], &stop);
+    assert_eq!(m.done.len(), 1, "{m:?}");
+    let (_, now, again) = row().unwrap();
+    assert_eq!((now, again), (rel.clone(), values));
+    assert_eq!(fs::read(lib.join(rel)).unwrap(), bytes);
+    assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A generator that keeps whether the cache asked for a thumbnail.
+struct Asked(Arc<AtomicBool>);
+
+impl thumbs::Generator for Asked {
+    fn thumb(&mut self, _: BorrowedFd<'_>, _: u32) -> Result<thumbs::Thumb, thumbs::GenError> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(thumbs::GenError::File("no picture".into()))
+    }
 }
 
 /// The sandboxed helper finds the part, also in a packet near the size of a segment with thousands of attributes.
@@ -265,6 +345,22 @@ mod it {
         assert!(p.probe(next.as_fd()).unwrap().is_ok(), "{action}");
         assert_eq!(motion(&mut p, &next, DEADLINE).unwrap(), part, "{action}");
         got
+    }
+
+    /// The first bytes of the file, which the main process reads itself, decide whether it is a video. A helper that says
+    /// something else ends. Control: the same files with a good helper.
+    #[test]
+    fn a_probe_that_lies_about_a_video_is_a_bad_reply() {
+        let fx = Fixtures::new().unwrap();
+        let video = video_bytes(&VideoSpec::default());
+        for (name, bytes) in [("a.jpg", photo("").0), ("a.mp4", video)] {
+            let file = open(&fx, name, &bytes);
+            assert!(slot(&[]).probe(file.as_fd()).unwrap().is_ok(), "{name}");
+            let mut p = slot(&["--it-probe-lie"]);
+            let got = p.probe(file.as_fd());
+            assert!(matches!(got, Err(ProcError::Reply(_))), "{name}: {got:?}");
+            assert_eq!(p.pid(), None, "{name}");
+        }
     }
 
     /// Each bad reply of a helper gives a damaged part with the fixed text. Controls: the replies at each bound.

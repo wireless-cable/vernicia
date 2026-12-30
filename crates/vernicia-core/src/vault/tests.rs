@@ -75,7 +75,9 @@ impl Lib {
     fn change(&self, old: &str, new: &str) -> Result<Opened, Error> {
         let o = self.try_(old).opened.expect("the old password opens");
         let free = FreePassword::check(Some(&self.vault()), secret(new), NO)?;
-        let added = change_password(self.fd.as_fd(), &o.key, &o.slot, free, &|| Ok(()), NO)?;
+        let (added, replaced) =
+            change_password(self.fd.as_fd(), &o.key, &o.slot, free, &|| Ok(()), NO)?;
+        assert!(replaced);
         added.sync.unwrap();
         Ok(added.opened)
     }
@@ -417,7 +419,8 @@ fn a_change_of_a_password_replaces_only_its_slot_file() {
     }
     // The check of the password is older than the lock that has it now.
     let old = FreePassword::check(None, secret("the second password"), NO).unwrap();
-    let e = change_password(lib.fd.as_fd(), &a.key, &a.slot, old, &|| Ok(()), NO).unwrap_err();
+    let e = change_password(lib.fd.as_fd(), &a.key, &a.slot, old, &|| Ok(()), NO);
+    let e = e.unwrap_err();
     assert_eq!(e.kind, Kind::InUse);
     assert_eq!(lib.files(), before);
     let own = lib.slot_dir().join(&a.slot.0);
@@ -435,19 +438,34 @@ fn a_change_of_a_password_replaces_only_its_slot_file() {
     assert!(lib.opens("the new password", &a.key));
     assert!(lib.opens("the second password", &b.key));
 
-    // The slot file is not the one that the password opened: nothing changes. The same without the store.
-    let change = |slot: &Slot| {
-        let free = FreePassword::check(None, secret("one more password"), NO).unwrap();
-        change_password(lib.fd.as_fd(), &a.key, slot, free, &|| Ok(()), NO).unwrap_err()
+    // The slot file is not the one that the password opened, or it is gone: the new one gets its own name, and each other
+    // file stays. Without the store, nothing changes.
+    let change = |slot: &Slot, new: &str| {
+        let free = FreePassword::check(None, secret(new), NO).unwrap();
+        change_password(lib.fd.as_fd(), &a.key, slot, free, &|| Ok(()), NO)
     };
     let before = lib.files();
-    assert_eq!(change(&a.slot).kind, Kind::SlotGone);
+    let added = |p: &str| {
+        let now = lib.files();
+        assert!(before.iter().all(|(p, f)| *p == own || now[p] == *f));
+        assert_eq!(lib.mtimes().len(), 1);
+        let o = lib.try_(p).opened.expect("the new password opens");
+        assert!(o.key.same(&a.key));
+        fs::remove_file(lib.slot_dir().join(&o.slot.0)).unwrap();
+        now.len()
+    };
+    let (r, replaced) = change(&a.slot, "one more password").unwrap();
+    assert!(!replaced && lib.vault().has_slot(&r.opened));
+    assert!(lib.opens("the new password", &a.key));
+    assert_eq!(added("one more password"), before.len() + 1);
     fs::remove_file(&own).unwrap();
-    assert_eq!(change(&new.slot).kind, Kind::SlotGone);
+    assert!(!change(&new.slot, "one more password").unwrap().1);
     assert!(!own.exists());
+    assert_eq!(added("one more password"), before.len());
     fs::write(&own, &new.slot.1).unwrap();
     fs::rename(lib.path.join(DIR), lib.path.join("away")).unwrap();
-    assert_eq!(change(&new.slot).kind, Kind::Missing);
+    let e = change(&new.slot, "one more password").unwrap_err();
+    assert_eq!(e.kind, Kind::Missing);
     assert!(!lib.path.join(DIR).exists());
     fs::rename(lib.path.join("away"), lib.path.join(DIR)).unwrap();
     recover(lib.fd.as_fd()).unwrap();
@@ -586,6 +604,29 @@ fn the_count_of_tries_follows_cores_and_memory() {
     assert_eq!(at_once(8, 16, 2 * 3 * mem), 3);
     assert_eq!(at_once(8, 16, 0), 1);
     assert_eq!(at_once(0, 16, gib), 1);
+}
+
+/// VLT-011: with one core, or with little free memory, the same password opens the same lock. No second thread runs, so
+/// one try runs after the other.
+#[test]
+fn a_small_computer_tries_one_slot_file_at_a_time() {
+    let lib = Lib::new("small-computer");
+    let locks = ["the first password", "the second password"].map(|p| (p, lib.lock(p).unwrap()));
+    let slots = lib.vault().read_slots().unwrap().len();
+    assert!(slots >= 4, "control: {slots}");
+    for computer in [(1, 64 << 30), (64, 0)] {
+        COMPUTER.set(Some(computer));
+        for (p, o) in &locks {
+            TRIES.set(0);
+            let t = lib.try_(p);
+            assert_eq!((t.tried, TRIES.get()), (slots, slots), "{computer:?}");
+            assert!(t.opened.unwrap().key.same(&o.key));
+        }
+        TRIES.set(0);
+        assert!(lib.try_("a wrong password").opened.is_none());
+        assert_eq!(TRIES.get(), slots);
+    }
+    COMPUTER.set(None);
 }
 
 #[test]
@@ -998,6 +1039,20 @@ fn files_come_back_with_the_same_bytes() {
         assert_eq!(s.cipher, digest_of(&on_disk));
         v.read_back(&key, &s, NO).unwrap();
         assert_eq!(v.read(&key, b, &s.plain, Vec::new(), NO).unwrap(), plain);
+        // A good file of the same key, but not the one that vernicia wrote.
+        for in_plain in [true, false] {
+            let mut other = s;
+            let d = if in_plain {
+                &mut other.plain
+            } else {
+                &mut other.cipher
+            };
+            d.sha256[0] ^= 1;
+            assert_eq!(
+                v.read_back(&key, &other, NO).unwrap_err().kind,
+                Kind::Damaged
+            );
+        }
         let e = v.read_back(&Key::generate(), &s, NO).unwrap_err();
         assert_eq!(e.kind, Kind::NotOurs);
         assert_eq!(

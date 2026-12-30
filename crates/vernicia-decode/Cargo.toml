@@ -9,10 +9,21 @@ publish.workspace = true
 [dependencies]
 image.workspace = true
 rawler.workspace = true
+# The rows of a linear DNG, in the global pool that rawler uses too.
+rayon.workspace = true
 kamadak-exif.workspace = true
-moxcms.workspace = true
 fast_image_resize.workspace = true
 quick-xml.workspace = true
+heifer.workspace = true
+# The boxes of a HEIF file: the turn and the colour numbers. The version is the one that heifer uses.
+heifer-isobmff.workspace = true
+# Only to read the sequence parameters of HEVC data.
+heifer-hevc-dec = { workspace = true, optional = true }
+
+[features]
+default = ["heic"]
+# The HEVC decoder. Without it, a HEIC file gives `heif::Error::NoHeic`, and the build has no HEVC code.
+heic = ["heifer/heic", "dep:heifer-hevc-dec"]
 
 [dev-dependencies]
 # The photo-like scene of the perceptual hash tests.

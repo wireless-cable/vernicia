@@ -29,6 +29,8 @@ struct Script {
     errors: usize,
     /// The count of next calls that fail because the helper did not start.
     unavailable: usize,
+    /// The count of next calls that fail because the build has no HEVC decoder.
+    no_heic: usize,
     /// Each call waits for one message on this gate.
     gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
     /// The JPEG length of the next calls, else the file bytes.
@@ -61,7 +63,7 @@ impl Generator for FakeHelper {
         if let Some(g) = gate {
             let _ = g.lock().unwrap().recv_timeout(LIMIT);
         }
-        let (crash, error, unavailable, len) = {
+        let (crash, error, unavailable, no_heic, len) = {
             let mut s = self.0.script.lock().unwrap();
             let crash = s.crashes > 0;
             s.crashes = s.crashes.saturating_sub(1);
@@ -69,7 +71,9 @@ impl Generator for FakeHelper {
             s.errors -= usize::from(error);
             let unavailable = !crash && !error && s.unavailable > 0;
             s.unavailable -= usize::from(unavailable);
-            (crash, error, unavailable, s.len)
+            let no_heic = !crash && !error && !unavailable && s.no_heic > 0;
+            s.no_heic -= usize::from(no_heic);
+            (crash, error, unavailable, no_heic, s.len)
         };
         if crash {
             return Err(GenError::Crash("helper crashed (fake)".into()));
@@ -79,6 +83,9 @@ impl Generator for FakeHelper {
         }
         if unavailable {
             return Err(GenError::Unavailable("helper did not start (fake)".into()));
+        }
+        if no_heic {
+            return Err(GenError::NoHeic);
         }
         let jpeg = len.map_or(bytes.clone(), |n| vec![0xab; n]);
         let mut phash = [0; 8];
@@ -218,6 +225,9 @@ fn equal_keys_in_flight_make_one_job() {
         .map(|_| ask(&t, s.file(b"same"), Class::VisibleThumbnail))
         .collect();
     let other = ask(&t, s.file(b"other"), Class::VisibleThumbnail);
+    // UI-008: the count has the jobs, and no hit.
+    sync(&t, &s);
+    assert_eq!(t.count().get(), Some((0, Some(2))));
     for _ in 0..2 {
         gate.send(()).unwrap();
     }
@@ -226,6 +236,8 @@ fn equal_keys_in_flight_make_one_job() {
     }
     assert_eq!(other.recv_timeout(LIMIT).unwrap().unwrap().jpeg, b"other");
     assert_eq!(s.calls(), 3, "warm, same and other");
+    sync(&t, &s);
+    assert_eq!(t.count().get(), None);
 }
 
 /// Waits until the cache thread handled each earlier message: a hit of the key `warm` is answered on that thread
@@ -339,6 +351,24 @@ fn a_failed_key_asks_the_helper_once() {
     assert_eq!(get(&t, &s, b"busy").unwrap_err().kind, Kind::Unavailable);
     assert_eq!(get(&t, &s, b"busy").unwrap().jpeg, b"busy");
     assert_eq!(s.calls(), 4, "control: no mark when the helper did not run");
+}
+
+/// MED-020: a HEIC photo in a build without the HEVC decoder gets no failed mark. The next request asks the helper again,
+/// also after a new open, so a build with the decoder shows the photo.
+#[test]
+fn a_photo_with_no_decoder_gets_no_failed_mark() {
+    let s = setup("no-heic", 1);
+    let root = dir("no-heic-cache");
+    s.fake.script.lock().unwrap().no_heic = 2;
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    for calls in 1..=2 {
+        assert_eq!(get(&t, &s, b"heic").unwrap_err().kind, Kind::NoHeic);
+        assert_eq!(s.calls(), calls);
+    }
+    drop(t);
+    let t = s.open(&root, thumbs::DEFAULT_CAP);
+    assert_eq!(get(&t, &s, b"heic").unwrap().jpeg, b"heic");
+    assert_eq!(s.calls(), 3);
 }
 
 #[test]
@@ -566,6 +596,57 @@ fn cancel_removes_a_queued_job() {
         s.fake.order.lock().unwrap().clone(),
         [&b"warm"[..], b"first", b"last"]
     );
+}
+
+/// An open of the caller that hangs holds no thumbnail of another file. An open that fails or panics gives an answer. The answer of an
+/// open that a cancel does not reach goes nowhere, and the next request for the key works.
+#[test]
+fn a_hung_open_of_the_caller_stops_no_thumbnail() {
+    let s = setup("hung-open", 1);
+    let t = s.open(&dir("hung-open-cache"), thumbs::DEFAULT_CAP);
+    let (file, key) = s.file(b"hung");
+    let Source::Path { path, .. } = file else {
+        panic!("no path")
+    };
+    let open = |f: Box<dyn FnOnce() + Send>| {
+        let path = path.clone();
+        let open = move || {
+            f();
+            Ok(File::open(path).unwrap())
+        };
+        Source::Open(Box::new(open))
+    };
+    let (started, starts) = mpsc::channel();
+    let (gate, wait) = mpsc::channel::<()>();
+    let hung = open(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = wait.recv();
+    }));
+    let (tx, rx) = mpsc::channel();
+    let hung = t.request(key, hung, Class::VisibleThumbnail, move |r| {
+        let _ = tx.send(r.is_ok());
+    });
+    starts.recv_timeout(LIMIT).unwrap();
+    let other = ask(&t, s.file(b"other"), Class::VisibleThumbnail);
+    let other = other.recv_timeout(Duration::from_secs(5));
+    hung.cancel();
+    sync(&t, &s);
+    let _ = gate.send(());
+    assert_eq!(
+        other.expect("the hung open holds it").unwrap().jpeg,
+        b"other"
+    );
+    let next = ask(&t, (open(Box::new(|| {})), key), Class::VisibleThumbnail);
+    assert_eq!(next.recv_timeout(LIMIT).unwrap().unwrap().jpeg, b"hung");
+    assert!(rx.try_recv().is_err(), "an answer to a cancelled request");
+
+    let no = || vernicia_core::db::Error::new(vernicia_core::db::Kind::Io, "no drive");
+    let fails: thumbs::OpenFile = Box::new(move || Err(no()));
+    let panics: thumbs::OpenFile = Box::new(|| panic!("the open panics (test)"));
+    for (i, open, kind) in [(1, fails, Kind::Source), (2, panics, Kind::Unavailable)] {
+        let r = ask(&t, (Source::Open(open), [i; 32]), Class::VisibleThumbnail);
+        assert_eq!(r.recv_timeout(LIMIT).unwrap().unwrap_err().kind, kind);
+    }
 }
 
 /// A request that is cancelled before the cache thread takes it costs no read and gets no answer, also when its

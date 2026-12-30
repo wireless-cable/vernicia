@@ -1,0 +1,176 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The controls over the picture on the full screen (VIEW-027, VIEW-028). src/fullscreen.rs puts them over the window. A
+// click on one leaves the focus at the picture.
+Label place {
+  halign: start;
+  valign: start;
+
+  styles [
+    "fullscreen-control",
+    "fullscreen-place",
+  ]
+}
+
+Adw.WrapBox buttons {
+  halign: end;
+  valign: start;
+  align: 1;
+  child-spacing: 10;
+  line-spacing: 10;
+
+  styles [
+    "fullscreen-buttons",
+  ]
+
+  // The glue sets the icons and the texts of these two.
+  Button pause {
+    focus-on-click: false;
+    action-name: "win.slideshow-pause";
+
+    styles [
+      "fullscreen-control",
+    ]
+
+    child: Adw.ButtonContent pause_content {};
+  }
+
+  Button slideshow {
+    focus-on-click: false;
+    action-name: "win.slideshow";
+
+    styles [
+      "fullscreen-control",
+    ]
+
+    child: Adw.ButtonContent slideshow_content {};
+  }
+
+  Button cast {
+    visible: false;
+    focus-on-click: false;
+    action-name: "win.cast";
+
+    styles [
+      "fullscreen-control",
+    ]
+
+    child: Adw.ButtonContent {
+      icon-name: "cast-symbolic";
+      label: _("Cast to Device");
+    };
+
+    accessibility {
+      label: _("Cast to Device");
+    }
+  }
+
+  Button {
+    focus-on-click: false;
+    action-name: "win.viewer-fullscreen";
+
+    styles [
+      "fullscreen-control",
+    ]
+
+    child: Adw.ButtonContent {
+      icon-name: "view-restore-symbolic";
+      label: _("Exit Fullscreen");
+    };
+
+    accessibility {
+      label: _("Exit Fullscreen");
+    }
+  }
+}
+
+// Only over the locked view (VLT-021, VLT-022): the bars of the window with the same button and text do not show.
+Box locked {
+  orientation: vertical;
+  spacing: 10;
+  halign: center;
+  valign: start;
+
+  styles [
+    "fullscreen-locked",
+  ]
+
+  Button {
+    halign: center;
+    focus-on-click: false;
+    action-name: "win.close-locked-pictures";
+    tooltip-text: _("Close the locked pictures and show the library (Ctrl+L)");
+
+    styles [
+      "fullscreen-control",
+      "locked-view-button",
+    ]
+
+    child: Adw.ButtonContent {
+      icon-name: "system-lock-screen-symbolic";
+      label: _("Lock Again");
+    };
+
+    accessibility {
+      label: _("Lock Again");
+    }
+  }
+
+  Label locked_text {
+    wrap: true;
+    max-width-chars: 60;
+
+    styles [
+      "fullscreen-control",
+    ]
+  }
+}
+
+Button previous {
+  icon-name: "go-previous-symbolic";
+  tooltip-text: _("Previous");
+  halign: start;
+  valign: center;
+  focus-on-click: false;
+  action-name: "win.viewer-previous";
+
+  styles [
+    "fullscreen-control",
+    "circular",
+  ]
+
+  accessibility {
+    label: _("Previous");
+  }
+}
+
+Button next {
+  icon-name: "go-next-symbolic";
+  tooltip-text: _("Next");
+  halign: end;
+  valign: center;
+  focus-on-click: false;
+  action-name: "win.viewer-next";
+
+  styles [
+    "fullscreen-control",
+    "circular",
+  ]
+
+  accessibility {
+    label: _("Next");
+  }
+}
+
+// How much of its time the picture of a slideshow had.
+DrawingArea line {
+  valign: end;
+  content-height: 5;
+  can-target: false;
+  accessible-role: presentation;
+
+  styles [
+    "fullscreen-line",
+  ]
+}

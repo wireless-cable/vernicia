@@ -185,12 +185,21 @@ fn only_a_lost_database_gives_the_offer() {
     assert!(!lib.exists());
     fs::rename(&away, &lib).unwrap();
 
-    assert!(!offer(How::Saved).text().contains("trash"));
+    let trash = dir.join("trash").display().to_string();
+    assert!(!offer(How::Saved).text().contains(&trash));
+    // The trash of the current version: only a file in `files` counts.
+    for d in ["files", "info"] {
+        fs::create_dir_all(dir.join("trash").join(d)).unwrap();
+    }
+    fs::write(dir.join("trash/info/a.jpg.trashinfo"), b"").unwrap();
+    assert!(!offer(How::Saved).text().contains(&trash));
+    fs::write(dir.join("trash/files/a.jpg"), b"a").unwrap();
+    assert!(offer(How::Saved).text().contains(&trash));
+    fs::remove_file(dir.join("trash/files/a.jpg")).unwrap();
     fs::create_dir_all(dir.join("trash/1")).unwrap();
     for how in [How::Saved, How::Chosen] {
         let l = offer(how);
         assert_eq!(l.title(), "The Library Database Is Lost");
-        let trash = dir.join("trash").display().to_string();
         assert!(l.text().contains(&trash), "{}", l.text());
         assert!(!file.exists() && !dir.join("rebuild").exists());
     }

@@ -2,7 +2,7 @@ using Gtk 4.0;
 using Adw 1;
 
 // The library page. The glue shows the child of `page` that `vm::library::Page::child` names. PAGE_LOOK in
-// src/main.rs gives the title and the icon. The marks of the grid cells are in grid-marks.blp.
+// src/main.rs gives the title and the icon. src/thumb.rs draws the grid cells.
 Stack page {
   accessibility {
     label: _("Library page");
@@ -111,6 +111,27 @@ Stack page {
     };
   }
 
+  // The filter *New* hides each picture (VIEW-017).
+  StackPage {
+    name: "no-new";
+
+    child: Adw.StatusPage {
+      title: _("No New Pictures");
+      description: _("You looked at all pictures of the library.");
+
+      child: Button {
+        label: _("Clear Filter");
+        halign: center;
+        action-name: "win.clear-filter";
+
+        styles [
+          "pill",
+          "suggested-action",
+        ]
+      };
+    };
+  }
+
   // The locked view of a lock with no picture.
   StackPage {
     name: "empty-lock";
@@ -154,14 +175,6 @@ Stack page {
           ]
         };
       }
-
-      Label selection_label {
-        xalign: 0;
-
-        styles [
-          "status-line",
-        ]
-      }
     };
   }
 
@@ -170,60 +183,257 @@ Stack page {
   StackPage {
     name: "viewer";
 
-    child: Box {
-      Box {
-        orientation: vertical;
-        hexpand: true;
-
-        Button {
-          label: _("Back to the Grid");
-          halign: start;
-          action-name: "win.viewer-close";
-        }
-
-        // Only in the locked view: why the full picture does not show (VLT-024).
-        Label viewer_message {
-          visible: false;
-          wrap: true;
-          xalign: 0;
-          accessible-role: status;
-
-          styles [
-            "status-line",
-          ]
-        }
-
+    // The page of the trash takes the box while it shows an entry (LIB-051).
+    child: Adw.Bin viewer_home {
+      child: Box viewer_box {
         // The zoom (VIEW-020) makes the picture larger than the view: the scrolled window pans it. At the fit, the
         // picture fills the view.
-        ScrolledWindow viewer_scroll {
-          vexpand: true;
+        Overlay viewer_overlay {
           hexpand: true;
 
-          child: Picture viewer_picture {
-            focusable: true;
-            content-fit: contain;
-            can-shrink: true;
+          child: ScrolledWindow viewer_scroll {
+            vexpand: true;
+            hexpand: true;
+
+            child: Picture viewer_picture {
+              focusable: true;
+              content-fit: contain;
+              can-shrink: true;
+            };
           };
+
+          // The buttons are over the picture. A click on one leaves the focus at the picture.
+          [overlay]
+          Button viewer_back {
+            label: _("Back to the Grid");
+            halign: start;
+            valign: start;
+            focus-on-click: false;
+            action-name: "win.viewer-close";
+
+            styles [
+              "osd",
+              "viewer-button",
+            ]
+          }
+
+          [overlay]
+          ToggleButton viewer_details {
+            icon-name: "info-outline-symbolic";
+            tooltip-text: _("Details");
+            halign: end;
+            valign: start;
+            focus-on-click: false;
+            action-name: "win.viewer-details";
+
+            styles [
+              "osd",
+              "viewer-button",
+            ]
+
+            accessibility {
+              label: _("Details");
+            }
+          }
+
+          // The neutral picture of a video. The label of `viewer_picture` tells its state.
+          [overlay]
+          Image viewer_video {
+            visible: false;
+            can-target: false;
+            halign: center;
+            valign: center;
+            icon-name: "media-playback-start-symbolic";
+            accessible-role: presentation;
+
+            styles [
+              "viewer-video",
+            ]
+          }
+
+          // The mark of a preview of a RAW file (MED-013), the name of a video and that it does not play, and in the
+          // locked view why the full picture does not show (VLT-024). It is over the picture, so the view of the
+          // picture keeps its size and the neighbour pictures keep theirs (VIEW-026).
+          [overlay]
+          Label viewer_message {
+            visible: false;
+            can-target: false;
+            wrap: true;
+            halign: center;
+            valign: end;
+            accessible-role: status;
+
+            styles [
+              "osd",
+              "viewer-message",
+            ]
+          }
         }
-      }
 
-      ScrolledWindow viewer_panel_scroll {
-        width-request: 280;
-        hscrollbar-policy: never;
-
-        child: Label viewer_panel {
-          xalign: 0;
-          yalign: 0;
-          wrap: true;
-          // A long word from the database breaks at any character, so the panel keeps its width.
-          wrap-mode: word_char;
-          selectable: true;
+        ScrolledWindow viewer_panel_scroll {
+          width-request: 320;
+          hscrollbar-policy: never;
 
           styles [
             "viewer-panel",
           ]
-        };
-      }
+
+          // One list for each card of the view model. src/details.rs gives the texts to the rows by their place, and it adds
+          // the rows that are not here.
+          child: Box viewer_panel {
+            orientation: vertical;
+
+            ListBox {
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+
+              Adw.ActionRow {
+                styles [
+                  "property",
+                ]
+              }
+
+              // The folder.
+              Adw.ActionRow {
+                styles [
+                  "property",
+                ]
+
+                [suffix]
+                Button viewer_location {
+                  icon-name: "folder-open-symbolic";
+                  tooltip-text: _("Open File Location");
+                  valign: center;
+                  focus-on-click: false;
+                  action-name: "win.open-location";
+
+                  styles [
+                    "flat",
+                  ]
+
+                  accessibility {
+                    label: _("Open File Location");
+                  }
+                }
+              }
+            }
+
+            ListBox {
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+            }
+
+            ListBox {
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+            }
+
+            ListBox {
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+            }
+
+            ListBox {
+              selection-mode: none;
+
+              styles [
+                "boxed-list",
+              ]
+            }
+
+            // Only for a picture of a series that is not the main one (VIEW-032). Below the
+            // cards, so they keep their place.
+            Button viewer_cover {
+              label: _("Set as Main Picture");
+              visible: false;
+              focus-on-click: false;
+            }
+          };
+        }
+      };
     };
+  }
+}
+
+// The menu on the pictures in the grid (VIEW-015). The build without the feature `locked-pictures` has no action to lock.
+menu grid_menu {
+  section {
+    item {
+      label: _("Open");
+      action: "grid.open";
+    }
+
+    // Only with two or more selected pictures.
+    item {
+      label: _("Slideshow");
+      action: "win.slideshow";
+      hidden-when: "action-disabled";
+    }
+
+    // Only with the program sjurygg.
+    item {
+      label: _("Cast to Device");
+      action: "win.cast";
+      hidden-when: "action-missing";
+    }
+
+    item {
+      label: _("Open File Location");
+      action: "win.open-location";
+    }
+
+    // Only when a selected picture has an orange or a red dot (VIEW-016).
+    item {
+      label: _("Mark as Seen");
+      action: "grid.mark-seen";
+      hidden-when: "action-disabled";
+    }
+
+    item {
+      label: _("Make Series");
+      action: "grid.make-series";
+      hidden-when: "action-disabled";
+    }
+
+    item {
+      label: _("Split Series");
+      action: "grid.split-series";
+      hidden-when: "action-disabled";
+    }
+  }
+
+  section {
+    item {
+      label: _("Lock…");
+      action: "win.lock-pictures";
+      hidden-when: "action-missing";
+    }
+
+    item {
+      label: _("Move to Trash");
+      action: "win.trash";
+    }
+  }
+}
+
+// The menu on the picture in the viewer (VIEW-015).
+menu viewer_menu {
+  section {
+    item {
+      label: _("Open File Location");
+      action: "win.open-location";
+    }
   }
 }

@@ -9,11 +9,15 @@
 //! system. With N above 1, at most N - 1 threads run such source jobs at the same time, so they never hold every
 //! thread. With N = 1, one extra thread with no helper runs the source jobs, so the helper thread stays free for
 //! thumbnails. Helper jobs read library files and can use all N threads.
+//!
+//! A job of `submit_yielding` has a stop flag. The pool sets it when a helper job of a higher class finds no free thread,
+//! so a long job in the background does not hold up the pictures that the user looks at.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::num::NonZero;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
@@ -30,6 +34,8 @@ pub type Error = crate::error::Error<Kind>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
     VisibleThumbnail,
+    /// The pictures around the one that the viewer shows. The caller keeps one thread free of them.
+    Neighbour,
     Import,
     StoredPreview,
     Preload,
@@ -94,6 +100,25 @@ struct State<H> {
     sources_max: usize,
     /// N = 1: the extra thread runs each source job, and the helper thread runs none.
     source_thread: bool,
+    /// The helper threads that run a job.
+    busy: usize,
+    /// The class and the stop flag of each running job of `submit_yielding` that the pool did not stop yet.
+    yielding: Vec<(Class, Arc<AtomicBool>)>,
+}
+
+impl<H> State<H> {
+    /// After a new helper job of `class`: stops one running job of a lower class when each helper thread has work.
+    fn make_way(&mut self, class: Class, helpers: usize) {
+        if self.yielding.is_empty() {
+            return;
+        }
+        let before = self.queue.iter().filter(|e| e.key.0.0 <= class).count();
+        if self.busy + before > helpers
+            && let Some(i) = self.yielding.iter().position(|y| y.0 > class)
+        {
+            self.yielding.swap_remove(i).1.store(true, Atomic::Relaxed);
+        }
+    }
 }
 
 struct Shared<H> {
@@ -108,6 +133,49 @@ impl<H> Shared<H> {
     /// A job never runs under the lock, so a poisoned lock still holds a consistent queue.
     fn lock(&self) -> MutexGuard<'_, State<H>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_helper_job(
+        self: &Arc<Self>,
+        class: Class,
+        helpers: usize,
+        job: Job<H>,
+    ) -> JobHandle<H> {
+        let put = |s: &mut State<H>, e| {
+            s.queue.push(e);
+            s.make_way(class, helpers);
+        };
+        self.push(class, put, job)
+    }
+
+    fn push<J>(
+        self: &Arc<Self>,
+        class: Class,
+        put: impl FnOnce(&mut State<H>, Entry<J>),
+        job: J,
+    ) -> JobHandle<H> {
+        let mut state = self.lock();
+        let key = (class, state.next);
+        state.next += 1;
+        let before = state.sources.len();
+        put(
+            &mut state,
+            Entry {
+                key: Reverse(key),
+                job,
+            },
+        );
+        let to_source_thread = state.source_thread && state.sources.len() != before;
+        drop(state);
+        if to_source_thread {
+            self.source_ready.notify_one();
+        } else {
+            self.ready.notify_one();
+        }
+        JobHandle {
+            key,
+            shared: Arc::downgrade(self),
+        }
     }
 }
 
@@ -209,6 +277,8 @@ impl<H: Send + 'static> Pool<H> {
                     busy_sources: 0,
                     sources_max: n - 1,
                     source_thread: n == 1,
+                    busy: 0,
+                    yielding: Vec::new(),
                 }),
                 ready: Condvar::new(),
                 source_ready: Condvar::new(),
@@ -248,13 +318,13 @@ impl<H: Send + 'static> Pool<H> {
     /// them one at a time.
     pub fn submit(&self, class: Class, job: impl FnOnce() + Send + 'static) -> JobHandle<H> {
         if class == Class::VisibleThumbnail {
-            return self.push(
+            return self.shared.push(
                 class,
                 |s, e| s.queue.push(e),
                 Box::new(move |_: &mut H| job()) as Job<H>,
             );
         }
-        self.push(class, |s, e| s.sources.push(e), Box::new(job) as SourceJob)
+        (self.shared).push(class, |s, e| s.sources.push(e), Box::new(job) as SourceJob)
     }
 
     /// Queues a job that gets the helper of the thread that runs it.
@@ -263,37 +333,53 @@ impl<H: Send + 'static> Pool<H> {
         class: Class,
         job: impl FnOnce(&mut H) + Send + 'static,
     ) -> JobHandle<H> {
-        self.push(class, |s, e| s.queue.push(e), Box::new(job) as Job<H>)
+        (self.shared).push_helper_job(class, self.helpers, Box::new(job))
     }
 
-    fn push<J>(
+    /// Runs `open` as a source job, and then `job` with its result as a helper job of `class`. Thus an open that hangs holds no
+    /// thread that the thumbnails need. Without a result, `job` does not run. The handle is the one of the source job.
+    pub fn submit_after<T: Send + 'static>(
         &self,
         class: Class,
-        put: impl FnOnce(&mut State<H>, Entry<J>),
-        job: J,
+        open: impl FnOnce() -> Option<T> + Send + 'static,
+        job: impl FnOnce(&mut H, T) + Send + 'static,
     ) -> JobHandle<H> {
-        let mut state = self.shared.lock();
-        let key = (class, state.next);
-        state.next += 1;
-        let before = state.sources.len();
-        put(
-            &mut state,
-            Entry {
-                key: Reverse(key),
-                job,
-            },
-        );
-        let to_source_thread = state.source_thread && state.sources.len() != before;
-        drop(state);
-        if to_source_thread {
-            self.shared.source_ready.notify_one();
-        } else {
-            self.shared.ready.notify_one();
-        }
-        JobHandle {
-            key,
-            shared: Arc::downgrade(&self.shared),
-        }
+        // Not the pool: its last owner waits for each thread, so a job must not own it.
+        let (shared, helpers) = (Arc::downgrade(&self.shared), self.helpers);
+        self.submit(Class::Import, move || {
+            let Some(t) = open() else { return };
+            if let Some(s) = shared.upgrade() {
+                s.push_helper_job(class, helpers, Box::new(move |h| job(h, t)));
+            }
+        })
+    }
+
+    /// As [`Pool::submit_with`], for a long job that can start again later. The pool sets `stop` when a helper job of a
+    /// higher class needs the thread. The job must then end soon.
+    pub fn submit_yielding(
+        &self,
+        class: Class,
+        stop: Arc<AtomicBool>,
+        job: impl FnOnce(&mut H) + Send + 'static,
+    ) -> JobHandle<H> {
+        let shared = Arc::downgrade(&self.shared);
+        self.submit_with(class, move |h| {
+            let Some(s) = shared.upgrade() else { return };
+            {
+                let mut state = s.lock();
+                // A higher job that came between the start of this one and this line.
+                if state.queue.peek().is_some_and(|e| e.key.0.0 < class) {
+                    stop.store(true, Atomic::Relaxed);
+                } else {
+                    state.yielding.push((class, Arc::clone(&stop)));
+                }
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| job(h)));
+            (s.lock().yielding).retain(|e| !Arc::ptr_eq(&e.1, &stop));
+            if let Err(e) = result {
+                std::panic::resume_unwind(e);
+            }
+        })
     }
 }
 
@@ -339,11 +425,13 @@ fn work<H>(shared: &Shared<H>, mut helper: Option<&mut H>) {
             };
             if take_source {
                 state.busy_sources += usize::from(helper.is_some());
+                state.busy += usize::from(helper.is_some());
                 break Run::Source(state.sources.pop().expect("peeked"));
             }
             if helper.is_some()
                 && let Some(e) = state.queue.pop()
             {
+                state.busy += 1;
                 break Run::Helper(e);
             }
             let cv = if helper.is_some() {
@@ -354,7 +442,7 @@ fn work<H>(shared: &Shared<H>, mut helper: Option<&mut H>) {
             state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
         };
         drop(state);
-        let counted = helper.is_some() && matches!(run, Run::Source(_));
+        let source = matches!(run, Run::Source(_));
         let (key, result) = match run {
             Run::Helper(e) => {
                 let h = helper.as_deref_mut().expect("a helper thread");
@@ -371,8 +459,10 @@ fn work<H>(shared: &Shared<H>, mut helper: Option<&mut H>) {
             );
         }
         // This thread takes the next job itself, so no other thread needs a wake-up.
-        if counted {
-            shared.lock().busy_sources -= 1;
+        if helper.is_some() {
+            let mut state = shared.lock();
+            state.busy -= 1;
+            state.busy_sources -= usize::from(source);
         }
     }
 }

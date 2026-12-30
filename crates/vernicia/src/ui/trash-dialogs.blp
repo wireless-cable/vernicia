@@ -1,0 +1,56 @@
+using Gtk 4.0;
+using Adw 1;
+
+// The confirmation of a delete for good (LIB-051). The glue sets the heading and the body. Enter and Escape change
+// nothing.
+Adw.AlertDialog confirm {
+  default-response: "cancel";
+  close-response: "cancel";
+
+  responses [
+    cancel: _("Cancel"),
+    delete: _("Delete for Good") destructive,
+  ]
+}
+
+// The result of a command with entries that stay in the trash: one line for each, with its reason.
+Adw.AlertDialog result {
+  default-response: "close";
+  close-response: "close";
+
+  responses [
+    close: _("Close"),
+  ]
+
+  extra-child: ScrolledWindow scroll {
+    hscrollbar-policy: never;
+    propagate-natural-height: true;
+    overlay-scrolling: false;
+    width-request: 380;
+    min-content-height: 48;
+    max-content-height: 320;
+
+    child: ListView {
+      show-separators: true;
+
+      accessibility {
+        label: _("The items that stay, with the reason");
+      }
+
+      model: NoSelection {
+        model: StringList lines {};
+      };
+
+      factory: BuilderListItemFactory {
+        template ListItem {
+          child: Label {
+            label: bind template.item as <StringObject>.string;
+            wrap: true;
+            wrap-mode: word_char;
+            xalign: 0;
+          };
+        }
+      };
+    };
+  };
+}

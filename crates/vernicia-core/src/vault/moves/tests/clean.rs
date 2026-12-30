@@ -1,5 +1,6 @@
 //! The clean of the backups (VLT-030, VLT-031). The backups are generated from the test library.
 
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use super::*;
@@ -36,11 +37,11 @@ fn backup(w: &World, name: &str) -> PathBuf {
     dir.join(name)
 }
 
-fn raw(p: &Path) -> Connection {
+pub(super) fn raw(p: &Path) -> Connection {
     Connection::open(p).unwrap()
 }
 
-fn strings(c: &Connection, q: &str) -> Vec<String> {
+pub(super) fn strings(c: &Connection, q: &str) -> Vec<String> {
     let mut s = c.prepare(q).unwrap();
     s.query_map([], |r| r.get(0))
         .unwrap()
@@ -68,7 +69,9 @@ fn old_database(w: &World, to: &Path, version: usize) {
     .unwrap();
     c.execute(
         "ATTACH ?1 AS lib",
-        [dotv(w).join("vernicia.db").to_str().unwrap()],
+        [rusqlite::types::ValueRef::Text(
+            dotv(w).join("vernicia.db").as_os_str().as_bytes(),
+        )],
     )
     .unwrap();
     let tables = strings(
@@ -147,13 +150,9 @@ fn traces(p: &Path) -> BTreeSet<&'static str> {
         ("hash", sha("original").to_vec()),
     ];
     let b = fs::read(p).unwrap();
-    // SQLite looks much faster than a loop in a test build.
-    let c = Connection::open_in_memory().unwrap();
-    let mut s = c.prepare("SELECT instr(?1, ?2) > 0").unwrap();
-    let mut has = |m: &[u8]| -> bool { s.query_row([&b[..], m], |r| r.get(0)).unwrap() };
     let mut found = BTreeSet::new();
     for (n, m) in &markers {
-        if has(m) {
+        if has(&b, m) {
             found.insert(*n);
         }
     }
@@ -184,6 +183,7 @@ fn only_the_item_is_gone(was: &BTreeMap<String, Vec<String>>, p: &Path) {
         ("trip", 1),
         ("item_fts", 1),
         ("item_geo", 1),
+        ("import_group_item", 1),
     ]);
     assert!(was.keys().eq(now.keys()));
     for (t, was) in was {
@@ -265,13 +265,12 @@ fn a_backup_of_each_version_is_clean() {
     }
     let key = w.new_lock(&o, PASSWORD);
     clean_ok(&o, 0);
-    let r = lock(&o.db, &o.thumbs, &key, &[id], &go());
+    let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
     assert_eq!(r.done.len(), 1);
-    assert!(
-        r.notes[0]
-            .0
-            .starts_with("Files with old copies of the database: 9.")
-    );
+    assert!(r.notes[0].0.starts_with(&format!(
+        "Files with old copies of the database: {}.",
+        files.len()
+    )));
     clean_ok(&o, files.len());
     no_work_file(&w);
     for ((p, was), time) in files.iter().zip(&was).zip(times) {
@@ -965,6 +964,45 @@ fn a_change_right_before_the_rename_never_gets_the_name() {
     }
 }
 
+/// A symlink takes the name of a work file before SQLite opens it. SQLite writes nothing at the other end of the link, and
+/// the backup stays until the next start. The path of the library is not UTF-8.
+#[test]
+fn a_symlink_at_a_work_file_gets_no_data() {
+    for (point, work) in [
+        ("clean-made", "vernicia-clean-2.tmp"),
+        ("clean-copy", "vernicia-clean-1.tmp"),
+    ] {
+        for exists in [false, true] {
+            let mut w = World::new("clean-link");
+            let root = w.root.with_file_name(OsStr::from_bytes(b"clean-link-\xff"));
+            let _ = fs::remove_dir_all(&root);
+            fs::rename(&w.root, &root).unwrap();
+            w.root = root;
+            let (o, _key, _, p, old) = one_backup(&w);
+            let (at, outside) = (p.with_file_name(work), w.root.join("outside.db"));
+            if exists {
+                fs::write(&outside, b"").unwrap();
+            }
+            let to = outside.clone();
+            DURING.set(Some((
+                point,
+                Box::new(move || {
+                    fs::remove_file(&at).unwrap();
+                    symlink(&to, &at).unwrap();
+                }),
+            )));
+            let r = clean(&o);
+            assert!(DURING.take().is_none(), "{work}: the point was reached");
+            assert!(r.waits.is_some() && r.clean == 0, "{work}: {r:?}");
+            let len = fs::metadata(&outside).ok().map(|m| m.len());
+            assert_eq!(len, exists.then_some(0), "{work}");
+            assert!(fs::read(&p).unwrap() == old, "{work}");
+            no_work_file(&w);
+            clean_ok(&o, 1);
+        }
+    }
+}
+
 /// The backup goes, or a symlink takes its name, between the list and its turn. The clean ends with no error.
 #[test]
 fn a_backup_that_goes_before_its_turn_is_no_error() {
@@ -1037,7 +1075,7 @@ fn an_unlock_and_a_new_lock_during_the_clean_are_not_forgotten() {
             DURING.set(Some((
                 "clean-replace",
                 Box::new(move || {
-                    let r = lock(&db, &cache(), &key, &[item], &go());
+                    let r = lock(&db, &cache(), &Fake, &key, &[item], &go());
                     assert_eq!(r.done.len(), 1, "{r:?}");
                 }),
             )));
@@ -1186,7 +1224,73 @@ fn the_compare_finds_a_loss_in_each_table() {
             }
         }
     }
-    assert_eq!(empty, ["vault_clean", "vault_op", "vault_op_file"]);
+    assert_eq!(
+        empty,
+        [
+            "trash_file",
+            "vault_clean",
+            "vault_op",
+            "vault_op_file",
+            "vault_stay"
+        ]
+    );
+}
+
+/// VLT-003, VLT-030: a backup from the time before the user saw the message about a changed file. The clean empties the
+/// table of the messages, also with no other hit.
+#[test]
+fn a_backup_keeps_no_message_about_a_changed_file() {
+    let w = World::new("clean-stay");
+    let (o, ..) = one_backup(&w);
+    clean_ok(&o, 1);
+    let p = backup(&w, "vernicia-v7.db");
+    old_database(&w, &p, 7);
+    again(&o);
+    // The control: the backup has no other hit.
+    clean_ok(&o, 0);
+    raw(&p)
+        .execute_batch("INSERT INTO vault_stay (rel_path) VALUES (CAST('stays/here.jpg' AS BLOB))")
+        .unwrap();
+    let has = || {
+        let b = fs::read(&p).unwrap();
+        b.windows(14).any(|b| b == b"stays/here.jpg")
+    };
+    assert!(has(), "control");
+    again(&o);
+    clean_ok(&o, 1);
+    assert!(!has());
+    assert_eq!(strings(&raw(&p), "SELECT id FROM vault_stay").len(), 0);
+}
+
+/// LIB-012, VLT-030: a backup from the time when the picture was in the trash of the desktop. After a restore and a lock, the
+/// backup has no first path of the picture. The row of another picture stays.
+#[test]
+fn a_backup_keeps_no_place_in_the_trash() {
+    let w = World::new("clean-trash");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let other = number(&o.db, &format!("SELECT min(id) FROM item WHERE id <> {id}"));
+    let p = backup(&w, "vernicia-v8.db");
+    old_database(&w, &p, 8);
+    for (item, path) in [(id, "/was/here/secret.jpg"), (other, "/stays/here.jpg")] {
+        raw(&p)
+            .execute(
+                "INSERT INTO trash_file (item_id, rel_path, place, name, first_path, size, mtime, moving) \
+                 VALUES (?1, x'61', 0, x'61', CAST(?2 AS BLOB), 1, 1, 0)",
+                rusqlite::params![item, path],
+            )
+            .unwrap();
+    }
+    let has = |t: &[u8]| fs::read(&p).unwrap().windows(t.len()).any(|b| b == t);
+    assert!(has(b"/was/here/secret.jpg"), "control");
+    let key = w.new_lock(&o, PASSWORD);
+    lock_ok(&o, &key, &[id]);
+    clean_ok(&o, 1);
+    assert!(!has(b"/was/here/secret.jpg"));
+    assert_eq!(
+        strings(&raw(&p), "SELECT CAST(first_path AS TEXT) FROM trash_file"),
+        ["/stays/here.jpg"]
+    );
 }
 
 /// An old place of a picture stays in no node of the tree: after a move of the picture, and after its delete. The other
@@ -1607,4 +1711,272 @@ pub(super) fn full_disk_child(w: &World) {
     fs::write(&p, &old).unwrap();
     again(&o);
     clean_ok(&o, 1);
+}
+
+/// Another program writes `bytes` to `rel`, and vernicia takes the new file for `item` (VIEW-016).
+fn change(w: &World, o: &Open, item: i64, rel: &str, bytes: &[u8]) {
+    fs::write(w.lib().join(rel), bytes).unwrap();
+    let rows = crate::grid::rows(&o.db.reader().unwrap(), &[item]).unwrap();
+    let (root, file) = (o.db.library_fd().unwrap(), rows[0].file.clone().unwrap());
+    let new = crate::changed::check(&o.db, root.as_fd(), &Fake, item, &file, &NEVER).unwrap();
+    assert!(new.is_some(), "the change of {rel}");
+}
+
+/// VLT-001, VLT-002, VIEW-016: another program changed a file of the picture, and then the owner locks it. The lock takes the
+/// file as it is now. No file of vernicia keeps the old bytes, the new bytes, a thumbnail or a stored preview of them, or a row
+/// of the picture in a backup.
+#[test]
+fn a_changed_file_is_locked_as_it_is_now() {
+    // `scan`: vernicia took a first change before the lock, and the file changed one more time after it. `quiet`: the size and
+    // the time are the old ones, so only the hash tells the change.
+    for (name, scan_first, quiet) in [
+        ("a.jpg", false, false),
+        ("a_modified.jpg", false, false),
+        ("a.jpg", true, false),
+        ("a.jpg", false, true),
+        ("a_modified.jpg", false, true),
+    ] {
+        let what = format!("{name}, scan {scan_first}, quiet {quiet}");
+        let w = World::new("now");
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        old_pictures(&o, id);
+        let mut backups = vec![backup(&w, "old.db")];
+        old_database(&w, &backups[0], MIGRATIONS.len());
+        let rel = format!("2024/05/01/{name}");
+        let p = w.lib().join(&rel);
+        let before = fs::read(&p).unwrap();
+        let time = fs::metadata(&p).unwrap().modified().unwrap();
+        if scan_first {
+            change(&w, &o, id, &rel, &photo(MAY_1, "changed a"));
+            old_pictures(&o, id);
+            backups.push(backup(&w, "middle.db"));
+            old_database(&w, &backups[1], MIGRATIONS.len());
+        }
+        let found = scan(&w);
+        let known = ["thumbnail", "bytes", "edited bytes", "name", "hash"];
+        assert!(
+            known.iter().all(|k| found.contains(k)),
+            "control: {found:?}"
+        );
+        let mut new = photo(MAY_1, "rewritten");
+        if quiet {
+            new.resize(before.len(), b'x');
+        }
+        fs::write(&p, &new).unwrap();
+        if quiet {
+            let f = File::options().write(true).open(&p).unwrap();
+            f.set_modified(time).unwrap();
+        }
+        let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
+        assert!(r.failed.is_empty() && r.stopped.is_none(), "{what}: {r:?}");
+        // The note tells about the backups.
+        assert_eq!((r.done.len(), r.notes.len()), (1, 1), "{what}: {r:?}");
+        let stored = w.stored(&[&key.key]);
+        assert_eq!(stored.len(), 1, "{what}");
+        let files = stored.values().next().unwrap();
+        assert!(files.contains(&new) && !files.contains(&before), "{what}");
+        assert_eq!(w.plains().len(), 1, "{what}");
+        assert_eq!(previews_left(&w), 0, "{what}");
+        clean_ok(&o, backups.len());
+        w.clean(&o);
+        // `imported_hash` keeps the hashes on purpose.
+        assert_eq!(scan(&w), BTreeSet::from(["hash"]), "{what}");
+        drop(o);
+        assert_eq!(scan(&w), BTreeSet::from(["hash"]), "{what}, closed");
+    }
+}
+
+/// VLT-030, VIEW-016: another program changed the file of the picture before its lock. A backup from before the change has
+/// only the old hash, and the clean finds it. An unlock takes the old hash too.
+#[test]
+fn the_clean_finds_a_picture_by_its_old_hash() {
+    let w = World::new("clean-old-hash");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let old = backup(&w, "old.db");
+    old_database(&w, &old, 8);
+    // The two versions of the item have other bytes now, so only an old hash finds the item in the backup.
+    change(&w, &o, id, "2024/05/01/a.jpg", &photo(MAY_1, "changed"));
+    exec(
+        &o.db,
+        &format!(
+            "UPDATE item SET current_version_id = (SELECT id FROM version WHERE seq = 1) WHERE id = {id}"
+        ),
+    );
+    let edit = photo(MAY_1, "changed too");
+    change(&w, &o, id, "2024/05/01/a_modified.jpg", &edit);
+    let new = backup(&w, "new.db");
+    old_database(&w, &new, MIGRATIONS.len());
+    let was = [&old, &new].map(|p| dump(p));
+    assert_eq!(traces(&old).len(), 14, "control: {:?}", traces(&old));
+    let hashes = |db: &Db| {
+        let q = "SELECT count(*) FROM imported_hash WHERE item_id = ";
+        number(
+            db,
+            &format!("{q}(SELECT max(item_id) FROM version WHERE seq = 1)"),
+        )
+    };
+    assert_eq!(hashes(&o.db), 4);
+
+    let key = w.new_lock(&o, PASSWORD);
+    let ids = lock_ok(&o, &key, &[id]);
+    assert_eq!(number(&o.db, "SELECT count(*) FROM vault_clean"), 4);
+    clean_ok(&o, 2);
+    for (p, was) in [&old, &new].into_iter().zip(&was) {
+        assert_eq!(traces(p), BTreeSet::from(["hash"]), "{p:?}");
+        only_the_item_is_gone(was, p);
+    }
+
+    exec(
+        &o.db,
+        "INSERT INTO vault_clean SELECT sha256 FROM imported_hash WHERE item_id IS NULL",
+    );
+    unlock_ok(&o, &key, &ids);
+    assert_eq!(hashes(&o.db), 4);
+    assert_eq!(number(&o.db, "SELECT count(*) FROM vault_clean"), 0);
+}
+
+/// VLT-002, VIEW-016: another program changed a picture, and a second item has the new bytes. The list of the clean then has only
+/// the old hash of the first one. An unlock directly before the rename keeps its rows in the backup.
+#[test]
+fn an_unlock_of_a_changed_picture_before_the_rename_keeps_its_rows() {
+    let w = World::new("old-unlock");
+    let o = w.open();
+    w.import(&o, &[("a.jpg", photo(MAY_1, "original"))]);
+    let a = item(&o.db, "a.jpg");
+    let old = backup(&w, "old.db");
+    old_database(&w, &old, MIGRATIONS.len());
+    let was = dump(&old);
+    let new = photo(MAY_1, "changed a");
+    change(&w, &o, a, "2024/05/01/a.jpg", &new);
+    let key = w.new_lock(&o, PASSWORD);
+    let id = lock_ok(&o, &key, &[a])[0];
+    let src = w.root.join("src");
+    fs::write(src.join("b.jpg"), &new).unwrap();
+    let at = import::folder_id(&src);
+    let req = Request::import_anyway(&src, at, How::Copy, "b.jpg");
+    let r = import::start(o.db.clone(), o.pool.clone(), Arc::new(Fake), req, None)
+        .unwrap()
+        .wait();
+    assert_eq!(r.counts().imported, 1, "{r:?}");
+    let (db, root) = (o.db.clone(), w.root.clone());
+    DURING.set(Some((
+        "clean-replace",
+        Box::new(move || {
+            let pool = Arc::new(Pool::with_helpers(vec![Fake]).unwrap());
+            let thumbs = Thumbs::open(&root.join("cache"), thumbs::DEFAULT_CAP, pool).unwrap();
+            let r = unlock(&db, &thumbs, &key.key, &[id], &go());
+            assert_eq!(r.done.len(), 1, "{r:?}");
+        }),
+    )));
+    clean_ok(&o, 0);
+    assert!(DURING.take().is_none(), "control: the clean had work");
+    assert_eq!(dump(&old), was);
+}
+
+/// VLT-002, VIEW-016: another program changed a picture, and a new item has its old bytes. The new item locks, also after a
+/// change of its own. An old backup has the first picture with these bytes, and the clean keeps its rows there.
+#[test]
+fn a_lock_keeps_another_picture_with_the_old_bytes_in_a_backup() {
+    for both in [false, true] {
+        let w = World::new("old-bytes");
+        let o = w.open();
+        let a = rich(&w, &o);
+        let old = backup(&w, "old.db");
+        old_database(&w, &old, MIGRATIONS.len());
+        let was = dump(&old);
+        change(&w, &o, a, "2024/05/01/a.jpg", &photo(MAY_1, "changed a"));
+        fs::write(w.root.join("src/b.jpg"), photo(MAY_1, "original")).unwrap();
+        let src = w.root.join("src");
+        let at = import::folder_id(&src);
+        let req = Request::import_anyway(&src, at, How::Copy, "b.jpg");
+        let r = import::start(o.db.clone(), o.pool.clone(), Arc::new(Fake), req, None)
+            .unwrap()
+            .wait();
+        assert_eq!(r.counts().imported, 1, "{r:?}");
+        let b = number(&o.db, "SELECT max(id) FROM item");
+        if both {
+            change(&w, &o, b, "2024/05/01/b.jpg", &photo(MAY_1, "changed b"));
+        }
+        let key = w.new_lock(&o, PASSWORD);
+        lock_ok(&o, &key, &[b]);
+        clean_ok(&o, 0);
+        assert_eq!(dump(&old), was, "both: {both}");
+    }
+}
+
+/// EVT-030: a lock takes the picture out of its group, and the last one takes the time of the import with it: from the database,
+/// from a backup, and from the job of an import that did not end. The group of the other pictures stays. An unlock for good
+/// brings no picture back into a group.
+#[test]
+fn a_locked_picture_leaves_its_group() {
+    let w = World::new("clean-groups");
+    let o = w.open();
+    w.import(&o, &[("a.jpg", photo(MAY_1, "original"))]);
+    let more = [
+        ("b.jpg", photo(MAY_1 + 50, "b")),
+        ("c.jpg", photo(MAY_1 + 90, "c")),
+    ];
+    w.import(&o, &more);
+    let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|n| item(&o.db, n));
+    const TIME: i64 = 0x0123_4567_89ab_cdef;
+    exec(
+        &o.db,
+        &format!(
+            "UPDATE import_group SET started_ts = {TIME} WHERE id = (SELECT group_id FROM import_group_item WHERE item_id = {a})"
+        ),
+    );
+    let group = number(
+        &o.db,
+        &format!("SELECT group_id FROM import_group_item WHERE item_id = {c}"),
+    );
+    let p = backup(&w, "vernicia-v10.db");
+    old_database(&w, &p, MIGRATIONS.len());
+    let old = raw(&p);
+    // Job 1: only the locked picture. Job 2: another picture waits. Job 3: the other group.
+    old.execute_batch(&format!(
+        "INSERT INTO import_job (id, source, mode, started_ts, group_ts, group_id) \
+         SELECT 1, x'2f', 'copy', {TIME}, {TIME}, group_id FROM import_group_item WHERE item_id = {a}; \
+         INSERT INTO import_job (id, source, mode, started_ts, group_ts, group_id) \
+         SELECT 2, x'2f', 'copy', 1, 1, group_id FROM import_group_item WHERE item_id = {a}; \
+         INSERT INTO import_job (id, source, mode, started_ts, group_ts, group_id) VALUES (3, x'2f', 'copy', 2, 2, {group}); \
+         INSERT INTO import_op (job_id, source_path, final_path, step) \
+         SELECT 1, x'2f', rel_path, 'recorded' FROM file WHERE name = 'a.jpg'; \
+         INSERT INTO import_op (job_id, source_path, final_path, step) VALUES (2, x'2f', x'78', 'renamed')"
+    ))
+    .unwrap();
+    drop(old);
+    let traces = || {
+        let files = [names_below(&w.lib()), names_below(&dotv(&w))].concat();
+        let files = files.into_iter().filter(|p| p.is_file());
+        files
+            .filter(|p| has(&fs::read(p).unwrap(), &TIME.to_be_bytes()))
+            .count()
+    };
+    assert!(
+        traces() >= 2,
+        "control: the database or its log, and the backup"
+    );
+    let key = w.new_lock(&o, PASSWORD);
+    let ids = lock_ok(&o, &key, &[a, b]);
+    clean_ok(&o, 1);
+    assert_eq!(traces(), 0);
+    let now = "SELECT group_concat(group_id || ':' || item_id) FROM import_group_item";
+    for c in [raw(&dotv(&w).join("vernicia.db")), raw(&p)] {
+        assert_eq!(strings(&c, now), [format!("{group}:{}", items(&o.db)[0])]);
+        assert_eq!(
+            strings(&c, "SELECT CAST(id AS TEXT) FROM import_group"),
+            [group.to_string()]
+        );
+    }
+    let jobs = "SELECT id || ':' || ifnull(group_id, '-') FROM import_job ORDER BY id";
+    assert_eq!(
+        strings(&raw(&p), jobs),
+        ["2:-".to_owned(), format!("3:{group}")]
+    );
+    unlock_ok(&o, &key, &ids);
+    assert_eq!(items(&o.db).len(), 3);
+    assert_eq!(number(&o.db, "SELECT count(*) FROM import_group_item"), 1);
 }

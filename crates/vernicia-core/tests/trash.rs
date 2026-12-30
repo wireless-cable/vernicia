@@ -1,14 +1,18 @@
-//! IT-LIB-012: the trash. Each test uses a private library folder and a private state folder below the build output,
+//! IT-LIB-012: the numbered folders of the trash of older versions: the restore and the start recovery. `desk.rs` has the
+//! tests of the trash of the desktop. Each test uses a private library folder and a private state folder below the build output,
 //! never the home folder of the user. The rows come from SQL, so a test can write the hostile paths of another
 //! program (B7).
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 use vernicia_core::db::Db;
-use vernicia_core::item::{Moved, finish_trash, restore, trash};
+use vernicia_core::item::{Moved, set_cover};
+use vernicia_core::trash::{self, Desk};
+use vernicia_core::work::Count;
 
 fn library(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("trash-{name}"));
@@ -103,11 +107,44 @@ fn binned(lib: &Path, id: i64, rel: &str) -> PathBuf {
     lib.join(".vernicia/trash").join(id.to_string()).join(rel)
 }
 
-/// IT-LIB-012: a trash moves the file of each version and its sidecar to `.vernicia/trash/<id>/<path>` and takes the
-/// item out of the grid. A restore moves each file back to its path with the same bytes and inode, and the item is in the
-/// grid again. No file is deleted. A second trash and a second restore change nothing. Control: another item stays.
+/// The trash of an older version: each file of the items goes to its numbered folder, and the items get the mark.
+fn trash(db: &Db, ids: &[i64]) {
+    for &id in ids {
+        let paths: Vec<Vec<u8>> = write(db, move |c| {
+            c.execute("UPDATE item SET trashed_at = 5 WHERE id = ?1", [id])
+                .unwrap();
+            let mut s = c
+                .prepare(
+                    "SELECT f.rel_path FROM version v JOIN file f ON f.id = v.file_id WHERE v.item_id = ?1 UNION \
+                     SELECT s.rel_path FROM version v JOIN sidecar s ON s.file_id = v.file_id WHERE v.item_id = ?1",
+                )
+                .unwrap();
+            let rows = s.query_map([id], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        });
+        for rel in paths {
+            let rel = String::from_utf8(rel).unwrap();
+            let (here, bin) = (db.library().join(&rel), binned(db.library(), id, &rel));
+            if here.is_file() {
+                fs::create_dir_all(bin.parent().unwrap()).unwrap();
+                fs::rename(here, bin).unwrap();
+            }
+        }
+    }
+}
+
+fn restore(db: &Db, ids: &[i64]) -> Result<Moved, vernicia_core::db::Error> {
+    trash::restore(db, &Desk::none(), ids)
+}
+
+fn finish_trash(db: &Db) -> Result<Moved, vernicia_core::db::Error> {
+    trash::refresh(db, &Desk::none()).map(|r| r.moved)
+}
+
+/// The numbered folder of an older version has the file of each version and the sidecar. A restore moves each file back to its path
+/// with the same bytes and inode, and the item is in the grid again. A second restore changes nothing. Control: another item stays.
 #[test]
-fn trash_and_restore_move_each_file() {
+fn a_restore_moves_each_file_of_an_old_folder() {
     let lib = library("move");
     let db = open(&lib);
     let files = [
@@ -129,29 +166,15 @@ fn trash_and_restore_move_each_file() {
     let before: Vec<_> = files.iter().map(|f| file(&lib.join(f)).unwrap()).collect();
     assert_eq!(grid(&db), [a, b]);
 
-    let m = trash(&db, &[a]).unwrap();
-    assert_eq!(
-        m,
-        Moved {
-            done: vec![a],
-            failed: vec![]
-        }
-    );
-    assert!(trashed(&db, a));
+    trash(&db, &[a]);
     assert_eq!(grid(&db), [b]);
-    for (f, was) in files.iter().zip(&before) {
-        assert_eq!(file(&lib.join(f)), None, "{f} left the library");
-        assert_eq!(file(&binned(&lib, a, f)).as_ref(), Some(was), "{f}");
-    }
-    assert_eq!(trash(&db, &[a]).unwrap().done, [a], "a second trash");
-    assert!(file(&lib.join("2024/05/01/b.jpg")).is_some(), "control");
-
     let m = restore(&db, &[a]).unwrap();
     assert_eq!(
         m,
         Moved {
             done: vec![a],
-            failed: vec![]
+            failed: vec![],
+            ..Default::default()
         }
     );
     assert!(!trashed(&db, a));
@@ -164,36 +187,51 @@ fn trash_and_restore_move_each_file() {
     assert_eq!(grid(&db), [a, b]);
 }
 
-/// LIB-013 in the trash: a file of another program at the trash path of an item stays. The item does not go to the
-/// trash, its files stay at their paths, and the result names the file. Control: after the other file goes, the
-/// trash moves the item.
+/// UI-008: a cancel of a restore from the old folders stops between two items. Each item is complete at one place, and the result
+/// names the ones that came back and the others.
 #[test]
-fn a_name_collision_in_the_trash_keeps_both_files() {
-    let lib = library("collision");
+fn a_cancel_stops_a_restore_of_old_folders() {
+    let lib = library("cancel");
+    let db = open(&lib);
+    let name = |i: usize| format!("2024/{i}.jpg");
+    let ids: Vec<i64> = (0..150)
+        .map(|i| {
+            put(&lib, &name(i), b"x");
+            add(&db, 100, &[name(i).as_bytes()], &[])
+        })
+        .collect();
+    trash(&db, &ids);
+    let count = Count::default();
+    let m = std::thread::scope(|s| {
+        s.spawn(|| {
+            while !lib.join(name(0)).exists() {
+                std::thread::yield_now();
+            }
+            count.cancel_flag().store(true, Ordering::Relaxed);
+        });
+        trash::restore_with(&db, &Desk::none(), &ids, &count).unwrap()
+    });
+    assert!(m.failed.is_empty(), "{:?}", m.failed);
+    assert!(!m.done.is_empty() && !m.left.is_empty(), "no cancel");
+    assert_eq!([&m.done[..], &m.left].concat(), ids);
+    for (i, id) in ids.iter().enumerate() {
+        let back = m.done.contains(id);
+        assert_eq!(
+            (trashed(&db, *id), lib.join(name(i)).exists()),
+            (!back, back)
+        );
+    }
+}
+
+/// A new file at the path of the item stays, and the item stays in the trash with each file. The file that moved goes back.
+#[test]
+fn a_restore_replaces_no_file() {
+    let lib = library("replace");
     let db = open(&lib);
     put(&lib, "d/a.jpg", b"mine");
     put(&lib, "d/a.xmp", b"side");
     let a = add(&db, 1, &[b"d/a.jpg"], &[b"d/a.xmp"]);
-    // The sidecar moves first or second: the collision is at the second file, so a moved file must come back.
-    let foreign = format!(".vernicia/trash/{a}/d/a.xmp");
-    put(&lib, &foreign, b"foreign");
-    let m = trash(&db, &[a]).unwrap();
-    assert_eq!(m.done, Vec::<i64>::new());
-    assert_eq!(m.failed.len(), 1);
-    assert!(
-        m.failed[0].1.contains("another file is at the target path"),
-        "{:?}",
-        m.failed
-    );
-    assert!(!trashed(&db, a));
-    assert_eq!(fs::read(lib.join("d/a.jpg")).unwrap(), b"mine");
-    assert_eq!(fs::read(lib.join("d/a.xmp")).unwrap(), b"side");
-    assert_eq!(fs::read(lib.join(&foreign)).unwrap(), b"foreign");
-    assert!(!binned(&lib, a, "d/a.jpg").exists());
-    assert_eq!(grid(&db), [a]);
-    // The collision of a restore: a new file at the path of the item stays, and the item stays in the trash.
-    fs::remove_file(lib.join(&foreign)).unwrap();
-    assert_eq!(trash(&db, &[a]).unwrap().done, [a], "control");
+    trash(&db, &[a]);
     put(&lib, "d/a.jpg", b"new file");
     let m = restore(&db, &[a]).unwrap();
     assert_eq!(m.done, Vec::<i64>::new());
@@ -209,7 +247,7 @@ fn a_name_collision_in_the_trash_keeps_both_files() {
 
 /// B7: an item with a hostile path in its rows is not moved: an absolute path, a `..` path, a path into `.vernicia`
 /// and a path through a symlinked folder. The files outside the library and in `.vernicia` stay, and each item stays
-/// out of the trash. A symlink at the trash folder of an item is not followed. Control: an item with a plain path
+/// out of the trash. A symlink at a folder of the trash is not followed. Control: an item with a plain path
 /// moves in the same call.
 #[test]
 fn hostile_paths_are_refused() {
@@ -231,7 +269,7 @@ fn hostile_paths_are_refused() {
     let db_bytes = fs::read(lib.join(".vernicia/vernicia.db")).unwrap().len();
     let mut ids = bad.to_vec();
     ids.push(ok);
-    let m = trash(&db, &ids).unwrap();
+    let m = trash::trash(&db, &Desk::none(), &ids).unwrap();
     assert_eq!(m.done, [ok], "control: {:?}", m.failed);
     let mut failed: Vec<i64> = m.failed.iter().map(|f| f.0).collect();
     failed.sort_unstable();
@@ -242,26 +280,14 @@ fn hostile_paths_are_refused() {
     assert_eq!(fs::read(outside.join("x.jpg")).unwrap(), b"outside");
     assert!(lib.join(".vernicia/vernicia.db").is_file());
     assert!(fs::read(lib.join(".vernicia/vernicia.db")).unwrap().len() >= db_bytes);
-    for id in bad {
-        assert!(!lib.join(format!(".vernicia/trash/{id}/linked")).exists());
-    }
-    assert_eq!(fs::read(binned(&lib, ok, "ok.jpg")).unwrap(), b"plain");
-    // A symlink at the trash folder of the item and at a folder in it: the trash does not follow them, and the item
-    // stays out of the trash.
+    let files = lib.join(".vernicia/trash/files");
+    assert_eq!(names(&files), ["ok.jpg"]);
+    // A symlink at a folder of the trash: vernicia does not follow it, and the item stays out of the trash.
     put(&lib, "sub/ok2.jpg", b"plain 2");
     let ok2 = add(&db, 6, &[b"sub/ok2.jpg"], &[]);
-    std::os::unix::fs::symlink(&outside, lib.join(format!(".vernicia/trash/{ok2}"))).unwrap();
-    let m = trash(&db, &[ok2]).unwrap();
-    assert_eq!(m.done, Vec::<i64>::new());
-    assert!(!trashed(&db, ok2));
-    assert!(
-        !outside.join("sub").exists(),
-        "no folder went out of the library"
-    );
-    fs::remove_file(lib.join(format!(".vernicia/trash/{ok2}"))).unwrap();
-    fs::create_dir(lib.join(format!(".vernicia/trash/{ok2}"))).unwrap();
-    std::os::unix::fs::symlink(&outside, lib.join(format!(".vernicia/trash/{ok2}/sub"))).unwrap();
-    let m = trash(&db, &[ok2]).unwrap();
+    fs::rename(&files, lib.join(".vernicia/trash/kept")).unwrap();
+    std::os::unix::fs::symlink(&outside, &files).unwrap();
+    let m = trash::trash(&db, &Desk::none(), &[ok2]).unwrap();
     assert_eq!(m.done, Vec::<i64>::new());
     assert!(!trashed(&db, ok2));
     assert_eq!(fs::read(lib.join("sub/ok2.jpg")).unwrap(), b"plain 2");
@@ -271,7 +297,7 @@ fn hostile_paths_are_refused() {
     );
 }
 
-/// The child of `a_crash_between_the_steps_loses_no_file`: it trashes, restores or recovers the item of the library in
+/// The child of `a_crash_between_the_steps_loses_no_file`: it restores or recovers the item of the library in
 /// `VERNICIA_TRASH_CHILD`, as `VERNICIA_TRASH_CALL` says, and its failpoint aborts it.
 #[cfg(feature = "it")]
 #[test]
@@ -286,17 +312,15 @@ fn crash_child() {
         .query_row("SELECT id FROM item", [], |r| r.get(0))
         .unwrap();
     match std::env::var("VERNICIA_TRASH_CALL").unwrap().as_str() {
-        "trash" => drop(trash(&db, &[id])),
         "restore" => drop(restore(&db, &[id])),
         _ => drop(finish_trash(&db)),
     }
 }
 
-/// IT-LIB-012: a crash at each step of the trash, of the restore and of the start recovery of an item with a sidecar.
+/// IT-LIB-012: a crash at each step of the restore and of the start recovery of an item with a sidecar.
 /// After the crash, each file is at its path or at its trash path, with its bytes. After the next start recovery, each
-/// file has one name only, with its bytes: in the trash when the crash came after the last move of the trash, else at
-/// its path, with the item in the grid. A second recovery changes nothing. For a crash at the second file, the first
-/// file is at its target before the call. Control: with no failpoint, the child ends normally.
+/// file has one name only, with its bytes: at its path, with the item in the grid. A second recovery changes nothing. For a crash at the
+/// second file, the first file is at its target before the call. Control: with no failpoint, the child ends normally.
 #[cfg(feature = "it")]
 #[test]
 fn a_crash_between_the_steps_loses_no_file() {
@@ -305,12 +329,6 @@ fn a_crash_between_the_steps_loses_no_file() {
     const FILES: [(&str, &[u8]); 2] = [("d/a.jpg", b"photo"), ("d/a.xmp", b"side")];
     // The call, the failpoint, and the files that are in the trash before the call.
     for (n, (call, point, before)) in [
-        ("trash", None, [false, false]),
-        ("trash", Some("trash-after-mark"), [false, false]),
-        ("trash", Some("trash-after-link"), [false, false]),
-        ("trash", Some("trash-after-file"), [false, false]),
-        ("trash", Some("trash-after-link"), [true, false]),
-        ("trash", Some("trash-after-file"), [true, false]),
         ("restore", None, [true, true]),
         ("restore", Some("trash-after-link"), [true, true]),
         ("restore", Some("trash-after-file"), [true, true]),
@@ -330,9 +348,7 @@ fn a_crash_between_the_steps_loses_no_file() {
             put(&lib, rel, bytes);
         }
         let a = add(&db, 1, &[b"d/a.jpg"], &[b"d/a.xmp"]);
-        if call != "trash" {
-            assert_eq!(trash(&db, &[a]).unwrap().done, [a]);
-        }
+        trash(&db, &[a]);
         for ((rel, bytes), there) in FILES.into_iter().zip(before) {
             let (here, bin) = (lib.join(rel), binned(&lib, a, rel));
             match (there, here.exists()) {
@@ -376,10 +392,7 @@ fn a_crash_between_the_steps_loses_no_file() {
         let db = open(&lib);
         let fin = finish_trash(&db).unwrap();
         assert!(fin.failed.is_empty(), "{case} {fin:?}");
-        // Each file was in the trash folder only: the trash ended.
-        let ended = call == "trash"
-            && (point.is_none() || (point == Some("trash-after-file") && before[0]));
-        assert_eq!(trashed(&db, a), ended, "{case}");
+        assert!(!trashed(&db, a), "{case}");
         let check = |trashed: bool| {
             for (rel, bytes) in FILES {
                 let (mut at, mut gone) = (lib.join(rel), binned(&lib, a, rel));
@@ -392,14 +405,10 @@ fn a_crash_between_the_steps_loses_no_file() {
             }
             assert_eq!(grid(&db).is_empty(), trashed, "{case}");
         };
-        check(ended);
-        // The crash came before the first move: no folder of the item was made.
-        if point == Some("trash-after-mark") {
-            assert!(!lib.join(".vernicia/trash").join(a.to_string()).exists());
-        }
+        check(false);
         assert_eq!(finish_trash(&db).unwrap(), Moved::default(), "{case}");
-        check(ended);
-        assert_eq!(trash(&db, &[a]).unwrap().done, [a], "{case}");
+        check(false);
+        trash(&db, &[a]);
         check(true);
         assert_eq!(restore(&db, &[a]).unwrap().done, [a], "{case}");
         check(false);
@@ -431,14 +440,217 @@ fn the_trash_of_a_burst_cover_keeps_the_set() {
         }
     });
     assert_eq!(grid(&db), [f[0]], "control");
-    assert_eq!(trash(&db, &[f[0]]).unwrap().done, [f[0]]);
+    trash(&db, &[f[0]]);
     assert_eq!(grid(&db), [f[1]], "the next frame is the cover");
     assert!(binned(&lib, f[0], "b/f0.jpg").is_file());
     assert_eq!(restore(&db, &[f[0]]).unwrap().done, [f[0]]);
     assert_eq!(grid(&db), [f[1]], "the restored frame is not the cover");
     assert_eq!(fs::read(lib.join("b/f0.jpg")).unwrap(), b"frame 0");
-    assert_eq!(trash(&db, &[f[1], f[2]]).unwrap().done, [f[1], f[2]]);
+    trash(&db, &[f[1], f[2]]);
     assert_eq!(grid(&db), [f[0]], "one frame left: the set dissolves");
+}
+
+/// VIEW-032: another frame becomes the cover of its series. It stays after a restart and after one more frame, and no file
+/// changes. After a trash and a restore, the next frame has the place, as for each cover. A frame of another series, an item of no
+/// series, a wrong old cover, a hidden frame, a frame in the trash and a series with a lock at work change nothing.
+#[test]
+fn a_series_gets_another_cover() {
+    let lib = library("cover");
+    let db = open(&lib);
+    let names = ["a0", "a1", "a2", "b0", "b1", "one", "late"];
+    let f: Vec<i64> = (0..)
+        .zip(names)
+        .map(|(i, name)| {
+            let rel = format!("b/{name}.jpg");
+            put(&lib, &rel, name.as_bytes());
+            add(&db, 100 + i, &[rel.as_bytes()], &[])
+        })
+        .collect();
+    let ids = f.clone();
+    write(&db, move |c| {
+        for set in [&ids[..3], &ids[3..5]] {
+            c.execute("INSERT INTO burst (cover_id) VALUES (?1)", [set[0]])
+                .unwrap();
+            let b = c.last_insert_rowid();
+            for id in set {
+                c.execute("UPDATE item SET burst_id = ?1 WHERE id = ?2", [b, *id])
+                    .unwrap();
+            }
+        }
+    });
+    let bytes = || names.map(|n| fs::read(lib.join(format!("b/{n}.jpg"))).unwrap());
+    let rows = |db: &Db| {
+        let r = db.reader().unwrap();
+        let mut s = r
+            .prepare("SELECT hex(rel_path) || hex(sha256) FROM file ORDER BY id")
+            .unwrap();
+        let rows = s.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let before = (bytes(), rows(&db));
+    assert_eq!(grid(&db), [f[6], f[5], f[3], f[0]], "control");
+    set_cover(&db, f[2], f[0]).unwrap();
+    let with = [f[6], f[5], f[3], f[2]];
+    assert_eq!(grid(&db), with);
+
+    let sql = |text: String| write(&db, move |c| c.execute_batch(&text).unwrap());
+    for (item, cover) in [
+        (f[4], f[2]),
+        (f[5], f[2]),
+        (f[1], f[3]),
+        (f[1], f[0]),
+        (f[2], f[2]),
+        (99_999, f[2]),
+    ] {
+        assert!(set_cover(&db, item, cover).is_err(), "{item} for {cover}");
+    }
+    let lock = "INSERT INTO vault_op (direction, item_id, store_id, step) VALUES ('lock', ";
+    for (on, off) in [
+        (
+            format!("UPDATE item SET hidden = 1 WHERE id = {}", f[1]),
+            format!("UPDATE item SET hidden = 0 WHERE id = {}", f[1]),
+        ),
+        (
+            format!("UPDATE item SET trashed_at = 1 WHERE id = {}", f[1]),
+            format!("UPDATE item SET trashed_at = NULL WHERE id = {}", f[1]),
+        ),
+        (
+            format!("{lock}{}, zeroblob(16), 'planned')", f[0]),
+            "DELETE FROM vault_op".into(),
+        ),
+    ] {
+        sql(on.clone());
+        assert!(set_cover(&db, f[1], f[2]).is_err(), "{on}");
+        sql(off);
+    }
+    assert_eq!(grid(&db), with);
+
+    sql(format!(
+        "UPDATE item SET burst_id = (SELECT burst_id FROM item WHERE id = {}) WHERE id = {}",
+        f[0], f[6]
+    ));
+    drop(db);
+    let db = open(&lib);
+    let with = [f[5], f[3], f[2]];
+    assert_eq!(grid(&db), with, "after one more frame and a restart");
+    assert_eq!((bytes(), rows(&db)), before);
+
+    trash(&db, &[f[2]]);
+    let next = [f[6], f[5], f[3]];
+    assert_eq!(grid(&db), next);
+    restore(&db, &[f[2]]).unwrap();
+    assert_eq!(grid(&db), next);
+    set_cover(&db, f[2], f[6]).unwrap();
+    assert_eq!(grid(&db), with);
+    assert_eq!((bytes(), rows(&db)), before);
+}
+
+/// LIB-046: the user takes series apart and makes one, and takes both back. A frame in the trash goes with its series, and the main
+/// picture of the user is there again after the undo. Two series and a photo become one series. No file changes. Refused with
+/// no change: items in no series, one photo, a video, a hidden photo, one in the trash, an unknown one and a lock at work.
+#[test]
+fn the_user_splits_and_makes_a_series() {
+    use vernicia_core::series::{make, split, undo};
+    let lib = library("series");
+    let db = open(&lib);
+    let names = ["a0", "a1", "a2", "a3", "b0", "b1", "one", "two", "film"];
+    let f: Vec<i64> = (0..)
+        .zip(names)
+        .map(|(i, name)| {
+            let rel = format!("b/{name}.jpg");
+            put(&lib, &rel, name.as_bytes());
+            add(&db, 100 + i, &[rel.as_bytes()], &[])
+        })
+        .collect();
+    let ids = f.clone();
+    write(&db, move |c| {
+        for set in [&ids[..4], &ids[4..6]] {
+            c.execute("INSERT INTO burst (cover_id) VALUES (?1)", [set[0]])
+                .unwrap();
+            let b = c.last_insert_rowid();
+            for id in set {
+                c.execute("UPDATE item SET burst_id = ?1 WHERE id = ?2", [b, *id])
+                    .unwrap();
+            }
+        }
+        c.execute("UPDATE item SET kind = 'video' WHERE id = ?1", [ids[8]])
+            .unwrap();
+    });
+    set_cover(&db, f[2], f[0]).unwrap();
+    trash(&db, &[f[3]]);
+    // Each item with its cover, and the mark.
+    let state = |db: &Db| {
+        let r = db.reader().unwrap();
+        let sql = "SELECT i.id, coalesce(b.cover_id, 0), i.burst_fixed FROM item i LEFT JOIN burst b ON b.id = i.burst_id \
+                   ORDER BY i.id";
+        let mut s = r.prepare(sql).unwrap();
+        let rows = s.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        rows.unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let start = state(&db);
+    assert_eq!(start[3], (f[3], f[2], 0), "control: the frame in the trash");
+    assert_eq!(grid(&db), [f[8], f[7], f[6], f[4], f[2]]);
+
+    let done = split(&db, vec![f[2], f[4], f[6]]).unwrap();
+    assert_eq!(done.count, 2);
+    let mut each = f.clone();
+    each.remove(3);
+    each.reverse();
+    assert_eq!(grid(&db), each);
+    let fixed = |db: &Db| state(db).iter().map(|s| s.2).collect::<Vec<_>>();
+    assert_eq!(fixed(&db), [1, 1, 1, 1, 1, 1, 0, 0, 0]);
+    undo(&db, done.before).unwrap();
+    assert_eq!(state(&db), start);
+
+    let done = make(&db, vec![f[6], f[4], f[2]]).unwrap();
+    assert_eq!(done.count, 7);
+    assert_eq!(
+        grid(&db),
+        [f[8], f[7], f[2]],
+        "the first of the three is the main picture"
+    );
+    assert_eq!(fixed(&db), [1, 1, 1, 1, 1, 1, 1, 0, 0]);
+    let after = state(&db);
+    let sql = |text: String| write(&db, move |c| c.execute_batch(&text).unwrap());
+    assert!(split(&db, vec![f[7]]).is_err());
+    for bad in [
+        vec![],
+        vec![f[7]],
+        vec![f[7], f[8]],
+        vec![f[7], f[3]],
+        vec![f[7], 99_999],
+    ] {
+        assert!(make(&db, bad.clone()).is_err(), "{bad:?}");
+    }
+    sql(format!("UPDATE item SET hidden = 1 WHERE id = {}", f[0]));
+    assert!(make(&db, vec![f[0], f[7]]).is_err());
+    sql(format!("UPDATE item SET hidden = 0 WHERE id = {}", f[0]));
+    sql(format!(
+        "INSERT INTO vault_op (direction, item_id, store_id, step) VALUES ('lock', {}, zeroblob(16), 'planned')",
+        f[1]
+    ));
+    assert!(split(&db, vec![f[2]]).is_err());
+    assert!(make(&db, vec![f[2], f[7]]).is_err());
+    assert!(undo(&db, done.before.clone()).is_err());
+    sql("DELETE FROM vault_op".into());
+    assert_eq!(state(&db), after);
+
+    // The main picture goes to the trash before the undo: the first frame has its place.
+    trash(&db, &[f[2]]);
+    undo(&db, done.before).unwrap();
+    assert_eq!(grid(&db), [f[8], f[7], f[6], f[4], f[0]]);
+    for name in names.iter().filter(|n| !["a2", "a3"].contains(n)) {
+        assert_eq!(
+            fs::read(lib.join(format!("b/{name}.jpg"))).unwrap(),
+            name.as_bytes()
+        );
+    }
 }
 
 /// The peak memory of this process (`VmHWM`) in bytes.
@@ -474,7 +686,7 @@ fn a_long_path_is_not_loaded() {
     });
     let before = peak();
     let t = std::time::Instant::now();
-    let m = trash(&db, &[a]).unwrap();
+    let m = trash::trash(&db, &Desk::none(), &[a]).unwrap();
     let took = t.elapsed();
     let grew = peak() - before;
     assert!(grew < (BIG / 4) as u64, "the peak grew by {grew} bytes");
@@ -540,7 +752,7 @@ fn a_file_of_another_item_is_not_moved() {
     });
     let g = add(&db, 5, &[b"d/g.jpg"], &[]);
     let h = add(&db, 6, &[b"d/h.jpg"], &[]);
-    let m = trash(&db, &[a, b, c, e, g, h]).unwrap();
+    let m = trash::trash(&db, &Desk::none(), &[a, b, c, e, g, h]).unwrap();
     assert_eq!(m.done, [h], "control: {:?}", m.failed);
     let mut failed: Vec<i64> = m.failed.iter().map(|f| f.0).collect();
     failed.sort_unstable();
@@ -558,8 +770,11 @@ fn a_file_of_another_item_is_not_moved() {
     for f in ["d/a.jpg", "d/b.jpg", "d/c.jpg", "d/e.jpg", "d/g.jpg"] {
         assert_eq!(fs::read(lib.join(f)).unwrap(), f.as_bytes(), "{f}");
     }
-    assert_eq!(files_below(&lib.join(".vernicia/trash")), 1);
-    assert!(binned(&lib, h, "d/h.jpg").is_file(), "control");
+    assert_eq!(
+        names(&lib.join(".vernicia/trash/files")),
+        ["h.jpg"],
+        "control"
+    );
 }
 
 /// Each trash has its own folder: a second item with the path of a file in the trash also goes to the trash, and a
@@ -574,7 +789,7 @@ fn each_trash_has_its_own_folder() {
         // The same path: the rows of the first item go, its file stays in the trash.
         put(&lib, "p.jpg", b"old");
         let old = add(&db, 1, &[b"p.jpg"], &[]);
-        assert_eq!(trash(&db, &[old]).unwrap().done, [old]);
+        trash(&db, &[old]);
         write(&db, move |c| {
             c.execute("DELETE FROM item WHERE id = ?1", [old]).unwrap();
             c.execute("DELETE FROM file WHERE rel_path = x'702e6a7067'", [])
@@ -582,7 +797,7 @@ fn each_trash_has_its_own_folder() {
         });
         put(&lib, "p.jpg", b"new");
         let new = add(&db, 2, &[b"p.jpg"], &[]);
-        assert_eq!(trash(&db, &[new]).unwrap().done, [new]);
+        trash(&db, &[new]);
         assert_eq!(fs::read(binned(&lib, old, "p.jpg")).unwrap(), b"old");
         assert_eq!(fs::read(binned(&lib, new, "p.jpg")).unwrap(), b"new");
         assert_eq!(restore(&db, &[new]).unwrap().done, [new]);
@@ -590,11 +805,10 @@ fn each_trash_has_its_own_folder() {
         // A file and a folder of one name.
         put(&lib, "x.jpg", b"x");
         let x = add(&db, 3, &[b"x.jpg"], &[]);
-        assert_eq!(trash(&db, &[x]).unwrap().done, [x]);
+        trash(&db, &[x]);
         put(&lib, "x.jpg/y.jpg", b"y");
         let y = add(&db, 4, &[b"x.jpg/y.jpg"], &[]);
-        let m = trash(&db, &[y]).unwrap();
-        assert_eq!(m.done, [y], "{:?}", m.failed);
+        trash(&db, &[y]);
         fs::remove_dir(lib.join("x.jpg")).unwrap();
         let order = if first_back { [x, y] } else { [y, x] };
         let first = restore(&db, &[order[0]]).unwrap();
@@ -636,37 +850,6 @@ fn files_below(dir: &Path) -> usize {
     })
 }
 
-/// An error at the removal of the old name after the link: the new name in the trash goes again, so no file is at
-/// both names, and the files that moved go back. The removal fails because the folder of the sidecar is read-only.
-/// Control: after the folder is writable again, the trash moves the item.
-#[test]
-fn an_error_after_the_link_leaves_one_name() {
-    use std::os::unix::fs::PermissionsExt;
-    let lib = library("after-link");
-    let db = open(&lib);
-    put(&lib, "d1/a.jpg", b"photo");
-    put(&lib, "d2/a.xmp", b"side");
-    let a = add(&db, 1, &[b"d1/a.jpg"], &[b"d2/a.xmp"]);
-    let ro = |mode| fs::set_permissions(lib.join("d2"), fs::Permissions::from_mode(mode)).unwrap();
-    ro(0o555);
-    assert!(
-        fs::write(lib.join("d2/probe"), b"").is_err(),
-        "control: the folder must be read-only for this process"
-    );
-    let m = trash(&db, &[a]);
-    ro(0o755);
-    let m = m.unwrap();
-    assert_eq!(m.done, Vec::<i64>::new());
-    assert!(m.failed[0].1.contains("the old name"), "{m:?}");
-    assert!(!trashed(&db, a));
-    assert_eq!(fs::read(lib.join("d1/a.jpg")).unwrap(), b"photo");
-    assert_eq!(fs::read(lib.join("d2/a.xmp")).unwrap(), b"side");
-    assert_eq!(fs::metadata(lib.join("d2/a.xmp")).unwrap().nlink(), 1);
-    assert_eq!(files_below(&lib.join(".vernicia/trash")), 0);
-    assert_eq!(trash(&db, &[a]).unwrap().done, [a], "control");
-    assert_eq!(files_below(&lib.join(".vernicia/trash")), 2);
-}
-
 /// The start recovery: an item with `trashed_at`, one file in the trash and one file at its path (a trash that stopped
 /// after its first move) gets its files back and leaves the trash. An item with each file in the trash and a new file
 /// of another program at its old path does not change: the new file stays. An item with one file in the trash and one
@@ -685,7 +868,7 @@ fn the_recovery_undoes_a_stopped_trash() {
     let b = add(&db, 2, &[b"d/b.jpg"], &[]);
     let c = add(&db, 3, &[b"d/c.jpg"], &[]);
     let e = add(&db, 4, &[b"d/e.jpg"], &[b"d/e.xmp"]);
-    assert_eq!(trash(&db, &[a, b, e]).unwrap().done, [a, b, e]);
+    trash(&db, &[a, b, e]);
     put(&lib, "d/b.jpg", b"new file");
     fs::rename(binned(&lib, a, "d/a.xmp"), lib.join("d/a.xmp")).unwrap();
     let m = finish_trash(&db).unwrap();
@@ -693,7 +876,8 @@ fn the_recovery_undoes_a_stopped_trash() {
         m,
         Moved {
             done: vec![a],
-            failed: vec![]
+            failed: vec![],
+            ..Default::default()
         }
     );
     assert_eq!(fs::read(lib.join("d/a.jpg")).unwrap(), b"photo");
@@ -727,7 +911,7 @@ fn a_crafted_version_moves_no_live_file() {
         let t = add(&db, 1, &[b"t/old.jpg"], &[]);
         add(&db, 2, &[b"live/0.jpg"], &[]);
         add(&db, 3, &[b"live/1.jpg"], &[]);
-        assert_eq!(trash(&db, &[t]).unwrap().done, [t]);
+        trash(&db, &[t]);
         assert_eq!(
             fs::read(binned(&lib, t, "t/old.jpg")).unwrap(),
             b"OLD",
@@ -793,7 +977,7 @@ fn an_undo_that_fails_puts_its_files_back() {
         put(&lib, rel, bytes);
     }
     let a = add(&db, 1, &[b"d/1.jpg", b"d/2.jpg", b"d/3.jpg"], &[]);
-    assert_eq!(trash(&db, &[a]).unwrap().done, [a]);
+    trash(&db, &[a]);
     fs::rename(binned(&lib, a, "d/3.jpg"), lib.join("d/3.jpg")).unwrap();
     put(&lib, "d/2.jpg", b"OTHER");
     let other = file(&lib.join("d/2.jpg"));
@@ -836,7 +1020,7 @@ fn an_unreadable_folder_keeps_the_mark() {
         put(&lib, "d/a.jpg", b"photo");
         put(&lib, "s/a.xmp", b"side");
         let a = add(&db, 1, &[b"d/a.jpg"], &[b"s/a.xmp"]);
-        assert_eq!(trash(&db, &[a]).unwrap().done, [a]);
+        trash(&db, &[a]);
         let closed = if in_trash {
             lib.join(format!(".vernicia/trash/{a}"))
         } else {
@@ -891,7 +1075,7 @@ fn a_crafted_mark_moves_no_file() {
     put(&lib, "d/x.jpg", b"x");
     put(&lib, "d/x.xmp", b"side");
     let x = add(&db, 9, &[b"d/x.jpg"], &[b"d/x.xmp"]);
-    assert_eq!(trash(&db, &[x]).unwrap().done, [x]);
+    trash(&db, &[x]);
     fs::rename(binned(&lib, x, "d/x.xmp"), lib.join("d/x.xmp")).unwrap();
     let ids = live.clone();
     write(&db, move |c| {
@@ -906,7 +1090,8 @@ fn a_crafted_mark_moves_no_file() {
         m,
         Moved {
             done: vec![x],
-            failed: vec![]
+            failed: vec![],
+            ..Default::default()
         }
     );
     for (n, id) in live.iter().enumerate() {
@@ -983,7 +1168,7 @@ fn a_held_trash_lock_stops_the_recovery() {
     put(&lib, "d/a.jpg", b"photo");
     put(&lib, "d/a.xmp", b"side");
     let a = add(&db, 1, &[b"d/a.jpg"], &[b"d/a.xmp"]);
-    assert_eq!(trash(&db, &[a]).unwrap().done, [a]);
+    trash(&db, &[a]);
     // A restore of another holder is under way: one file is back at its path.
     fs::rename(binned(&lib, a, "d/a.jpg"), lib.join("d/a.jpg")).unwrap();
     let holder = fs::File::open(lib.join(".vernicia/trash")).unwrap();
@@ -992,7 +1177,7 @@ fn a_held_trash_lock_stops_the_recovery() {
     assert_eq!(finish_trash(&db).unwrap(), Moved::default());
     assert!(lib.join("d/a.jpg").is_file(), "the recovery moved a file");
     for e in [
-        trash(&db, &[a]).unwrap_err(),
+        trash::trash(&db, &Desk::none(), &[a]).unwrap_err(),
         restore(&db, &[a]).unwrap_err(),
     ] {
         assert!(e.to_string().contains("Try again"), "{e}");
@@ -1066,7 +1251,11 @@ fn long_paths_in_the_rows_refuse_the_trash() {
         let e = r.unwrap_err();
         assert!(e.to_string().contains(want), "{name}: {e}");
     };
-    check("trash", std::time::Instant::now(), trash(&db, &[a]));
+    check(
+        "trash",
+        std::time::Instant::now(),
+        trash::trash(&db, &Desk::none(), &[a]),
+    );
     check("restore", std::time::Instant::now(), restore(&db, &[a]));
     check("finish_trash", std::time::Instant::now(), finish_trash(&db));
     assert!(!trashed(&db, a));

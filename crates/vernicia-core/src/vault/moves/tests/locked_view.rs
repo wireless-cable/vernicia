@@ -4,7 +4,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use super::super::super::meta::{FileEntry, Meta};
-use super::super::super::view::{Limits, View};
+use super::super::super::view::{FILE_MAX, How, Limits, View, check_copies};
 use super::super::super::{Digest, ExposeSecret, Part};
 use super::*;
 use crate::grid::FileRef;
@@ -156,10 +156,10 @@ fn the_view_has_only_the_items_of_its_lock() {
             .is_err()
     );
     assert!(db.writer().call(|_| ()).recv().is_err());
-    assert!(crate::item::trash(db, &all).is_err());
+    assert!(crate::trash::trash(db, &crate::trash::Desk::none(), &all).is_err());
     let nowhere = db.library_fd().unwrap();
     assert!(open_dirs(nowhere.as_fd(), Path::new("2024"), false).is_err());
-    let r = lock(db, &o.thumbs, &a, &all, &go());
+    let r = lock(db, &o.thumbs, &Fake, &a, &all, &go());
     assert!(r.done.is_empty());
     assert_eq!(items(db), all);
     drop(c);
@@ -494,6 +494,14 @@ fn a_read_that_hangs(w: &World, o: &Open) {
     assert!(weak.upgrade().is_none() && v.ended());
 }
 
+/// VLT-025: a very large file gets no copy.
+#[test]
+fn copies_have_a_limit() {
+    let kind = |sizes: &[u64]| check_copies(sizes).map_err(|e| e.kind);
+    assert_eq!(kind(&[1, FILE_MAX]), Ok(()));
+    assert_eq!(kind(&[1, FILE_MAX + 1]), Err(Kind::TooLarge));
+}
+
 /// VLT-024: a file of more than 1 GiB gives the message before a read. Its thumbnail shows.
 #[test]
 fn a_very_large_file_shows_only_its_thumbnail() {
@@ -542,6 +550,22 @@ fn a_full_view_is_not_complete() {
         sha256: [7; 32],
     };
     let add = |title: &str| add(&w, &key, &f, title);
+    // The only picture of the lock is damaged after the header. The view says so, also with the recovery key.
+    let id = add("damaged").to_string();
+    let only = w
+        .lib()
+        .join(".vernicia/vault")
+        .join(&id[..2])
+        .join(format!("{id}.m"));
+    let mut b = fs::read(&only).unwrap();
+    *b.last_mut().unwrap() ^= 1;
+    fs::write(&only, b).unwrap();
+    let by_key = Key::from_recovery(key.key.recovery().expose_secret()).unwrap();
+    for k in [key.key.clone(), by_key] {
+        let (_, found) = View::open(&o.db, k, stop()).unwrap();
+        assert_eq!((found.items, found.bad, found.complete), (0, 1, true));
+    }
+    fs::remove_file(&only).unwrap();
     for _ in 0..200 {
         add(&long_title());
     }
@@ -578,6 +602,19 @@ fn a_full_view_is_not_complete() {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok, "ok", "{what}");
+        // An unlock of all pictures that show does not save the lock, and the text says so.
+        v.by_password(w.opened(PASSWORD).slot);
+        let own = w.lib().join(".vernicia/vault/slots").join(&key.slot.0);
+        let good = fs::read(&own).unwrap();
+        fs::remove_file(&own).unwrap();
+        let e = v.set_password(&o.db, &o.thumbs, secret("short"), &stop());
+        fs::write(&own, good).unwrap();
+        let e = e.unwrap_err();
+        assert!(
+            e.kind == Kind::SlotGone && e.text.contains("only a part of the lock"),
+            "{e:?}"
+        );
+        assert!(!e.text.contains("for good first"), "{e:?}");
     }
     let e = open(Limits {
         free: u64::MAX,
@@ -595,18 +632,29 @@ fn a_full_view_is_not_complete() {
     let mut m = meta(id, "2024/a.jpg", &f, None, "t");
     m.rows.get_mut("item").unwrap()[0].insert("evil".into(), Value::Int(1));
     put(&w, &key, id, Part::Meta, m.to_toml(id).unwrap().as_bytes());
-    let id = add("damaged").to_string();
-    let p = w
-        .lib()
-        .join(".vernicia/vault")
-        .join(&id[..2])
-        .join(format!("{id}.m"));
-    let mut b = fs::read(&p).unwrap();
-    let last = b.len() - 1;
-    b[last] ^= 1;
-    fs::write(&p, b).unwrap();
-    let (_, found) = open(normal()).unwrap();
-    assert_eq!((found.items, found.bad, found.complete), (200, 1, true));
+    // A changed byte in the data counts: the header shows that the item is of this lock. A changed byte in the header and
+    // a cut header do not count: nothing tells which lock the item is of.
+    for damage in ["data", "header", "cut"] {
+        let id = add("damaged").to_string();
+        let p = w
+            .lib()
+            .join(".vernicia/vault")
+            .join(&id[..2])
+            .join(format!("{id}.m"));
+        let mut b = fs::read(&p).unwrap();
+        match damage {
+            "data" => *b.last_mut().unwrap() ^= 1,
+            "header" => b[60] ^= 1,
+            _ => b.truncate(60),
+        }
+        fs::write(&p, b).unwrap();
+        let (_, found) = open(normal()).unwrap();
+        let all = (found.items, found.bad, found.complete);
+        assert_eq!(all, (200, 2, true), "{damage}");
+    }
+    let other = Key::generate();
+    let (_, found) = View::open(&o.db, other, stop()).unwrap();
+    assert_eq!((found.items, found.bad, found.complete), (0, 0, true));
 }
 
 /// The numbers of ARCHITECTURE.md, by hand and with a release build.
@@ -737,15 +785,30 @@ fn a_view_by_the_recovery_key_adds_a_password() {
     let w = World::new("add-password");
     let o = w.open();
     let id = rich(&w, &o);
+    let z = item(&o.db, "z.jpg");
+    let photos = w.lib().join("2024");
+    let plain = files_below(&photos);
     let (key, other) = (w.new_lock(&o, PASSWORD), w.new_lock(&o, "another password"));
-    lock_ok(&o, &key, &[id]);
+    lock_ok(&o, &key, &[id, z]);
+    let left = files_below(&photos);
+    assert!(left.len() + 2 <= plain.len(), "control");
     let vault = w.lib().join(".vernicia/vault");
     fs::remove_file(vault.join("slots").join(&key.slot.0)).unwrap();
     let store = || files_below(&vault);
-    let before = store();
     let by_key = Key::from_recovery(key.key.recovery().expose_secret()).unwrap();
     let (v, found) = View::open(&o.db, by_key, stop()).unwrap();
-    assert_eq!((found.items, found.bad), (1, 0));
+    assert_eq!((found.items, found.bad), (2, 0));
+    // The last way out: with no password at all, the pictures come back with the same bytes.
+    let view_id = item(v.db(), "a.jpg");
+    let r = v.unlock(&o.db, &o.thumbs, &[view_id], &NEVER).unwrap();
+    assert!(
+        r.done.len() == 1 && r.failed.is_empty() && r.stopped.is_none(),
+        "{r:?}"
+    );
+    let now = files_below(&photos);
+    assert_eq!(now.len(), plain.len() - 1);
+    assert!(now.iter().all(|(p, b)| plain[p] == *b));
+    let before = store();
     let add = |p: &str| v.set_password(&o.db, &o.thumbs, secret(p), &stop());
     assert_eq!(add("another password").unwrap_err().kind, Kind::InUse);
     assert_eq!(add("short").unwrap_err().kind, Kind::Short);
@@ -756,13 +819,15 @@ fn a_view_by_the_recovery_key_adds_a_password() {
     assert_eq!(add("the new password").unwrap_err().kind, Kind::Waits);
     row("DELETE FROM vault_op");
     assert!(store() == before);
-    add("the new password").unwrap().unwrap();
+    let (how, sync) = add("the new password").unwrap();
+    assert!(how == How::ByKey && sync.is_ok());
     let after = store();
     assert_eq!(after.len(), before.len() + 1);
     assert!(before.iter().all(|(p, b)| after[p] == *b));
     // The next one replaces it.
     assert!(v.has_password());
-    add("the newest password").unwrap().unwrap();
+    let (how, sync) = add("the newest password").unwrap();
+    assert!(how == How::Replaced && sync.is_ok());
     assert_eq!(store().len(), after.len());
     let old = w.vault().try_password(&secret("the new password"), &NEVER);
     assert!(old.unwrap().opened.is_none());
@@ -773,10 +838,14 @@ fn a_view_by_the_recovery_key_adds_a_password() {
     assert_eq!(add("one more password").unwrap_err().kind, Kind::Missing);
     assert!(!vault.exists());
     fs::rename(&away, &vault).unwrap();
+    // Only the slot file of the view is away: this is another error.
+    let slot = w.opened("the newest password").slot.0;
+    fs::remove_file(vault.join("slots").join(slot)).unwrap();
+    assert_eq!(add("short").unwrap_err().kind, Kind::SlotGone);
 }
 
 /// The bytes of each file below `dir`.
-fn files_below(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn files_below(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
         if e.file_type().unwrap().is_dir() {
@@ -863,7 +932,7 @@ fn a_full_cycle_in_one_lock_changes_no_file_of_another_one() {
                     let v = open_view(&o, &newest);
                     v.by_password(newest.slot);
                     let p = format!("changed password {n}");
-                    set(&v, &p).unwrap().unwrap();
+                    set(&v, &p).unwrap().1.unwrap();
                     let old = passwords[n].pop().unwrap();
                     let t = w.vault().try_password(&secret(&old), &NEVER).unwrap();
                     assert!(t.opened.is_none(), "{old}");
@@ -872,7 +941,7 @@ fn a_full_cycle_in_one_lock_changes_no_file_of_another_one() {
                 _ => {
                     let v = open_view(&o, &newest);
                     let p = format!("password by the key {n}");
-                    set(&v, &p).unwrap().unwrap();
+                    set(&v, &p).unwrap().1.unwrap();
                     passwords[n].push(p);
                 }
             }
@@ -895,4 +964,89 @@ fn a_full_cycle_in_one_lock_changes_no_file_of_another_one() {
         }
     }
     assert_eq!(items(&o.db).len(), 3);
+}
+
+/// VLT-013: the view is open, and its slot file goes, or a sync program brings the one of another computer. The view then
+/// has the last key of the pictures: a new password adds a slot file. When this fails, the text says to unlock the
+/// pictures before the close.
+#[test]
+fn a_view_whose_slot_file_is_gone_gets_a_new_one() {
+    let w = World::new("slot-gone");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
+    lock_ok(&o, &key, &[id]);
+    let slots = w.lib().join(".vernicia/vault/slots");
+    let own = slots.join(&key.slot.0);
+    let good = fs::read(&own).unwrap();
+    let v = open_view(&o, &key);
+    v.by_password(w.opened(PASSWORD).slot);
+    let set = |v: &View, p: &str| v.set_password(&o.db, &o.thumbs, secret(p), &stop());
+    let fails = |v: &View, p: &str| {
+        let e = set(v, p).unwrap_err();
+        assert!(
+            e.text.contains("Unlock the pictures for good first."),
+            "{e:?}"
+        );
+        assert_eq!(e.kind, Kind::SlotGone);
+        e.text
+    };
+    assert!(!v.slot_gone());
+    assert_eq!(set(&v, "short").unwrap_err().kind, Kind::Short, "control");
+    fs::remove_file(&own).unwrap();
+    assert!(v.slot_gone());
+    assert!(fails(&v, "short").contains("12 characters"));
+    // The view closes during the change. The error still tells that the old password opens nothing.
+    let closed = open_view(&o, &key);
+    fs::write(&own, &good).unwrap();
+    closed.by_password(w.opened(PASSWORD).slot);
+    assert!(closed.close(|| ()));
+    let e = set(&closed, "the new password").unwrap_err();
+    assert_eq!(e.kind, Kind::Cancelled, "control");
+    fs::remove_file(&own).unwrap();
+    fails(&closed, "the new password");
+    let cancel = Arc::new(AtomicBool::new(true));
+    let e = v.set_password(&o.db, &o.thumbs, secret("the new password"), &cancel);
+    assert!(!e.unwrap_err().text.contains("cancelled"));
+    // The largest number of slot files.
+    let mut more = Vec::new();
+    while w.names("vault/slots").len() < slots::SLOTS_MAX {
+        let p = slots.join(hex(&random::<16>().unwrap()));
+        fs::write(&p, &good[..200]).unwrap();
+        more.push(p);
+    }
+    assert!(fails(&v, "the new password").contains("largest possible number"));
+    let by_key = open_view(&o, &key);
+    let e = set(&by_key, "the new password").unwrap_err();
+    assert!(
+        e.kind == Kind::TooMany && e.text.ends_with("Keep the recovery key."),
+        "{e:?}"
+    );
+    drop(by_key);
+    more.iter().for_each(|p| fs::remove_file(p).unwrap());
+
+    let before = files_below(&slots);
+    let (how, sync) = set(&v, "the new password").unwrap();
+    assert!(how == How::SlotGone && sync.is_ok() && !v.slot_gone());
+    let after = files_below(&slots);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|(p, b)| after[p] == *b));
+    assert!(w.opened("the new password").key.same(&key.key));
+    // The slot file of another computer comes to the name of the view. It stays, and the two passwords open the lock.
+    let mine = slots.join(w.opened("the new password").slot.0);
+    fs::write(&mine, &good).unwrap();
+    assert!(v.slot_gone());
+    assert_eq!(set(&v, "one more password").unwrap().0, How::SlotGone);
+    for p in [PASSWORD, "one more password"] {
+        assert!(w.opened(p).key.same(&key.key), "{p}");
+    }
+
+    // A flush fails after the new file has its name: the change is done, and the value tells it.
+    let fault = &super::super::super::tests::SYNC_FAULT;
+    fault.set(Some(Errno::IO));
+    let r = set(&v, "the last password");
+    fault.set(None);
+    let (how, sync) = r.unwrap();
+    assert!(how == How::Replaced && sync.is_err() && !v.slot_gone());
+    assert!(w.opened("the last password").key.same(&key.key));
 }

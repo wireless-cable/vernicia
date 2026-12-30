@@ -16,10 +16,13 @@
 //!
 //! Each temp name is `<job>-<n>`. The columns `kind`, `file_op` and `stack_item` tell the kind of a row: a file, an
 //! edited version or an export in the stack of the item `stack_item` (IMP-018), or a sidecar of the file of the row
-//! `file_op` (IMP-017). A sidecar row goes through the same steps as the row of its file, in the same transactions.
-//! Its recovery writes a `sidecar` row for the file row of its file, or undoes it with its file. The recovery refuses
-//! each other sidecar row whose `file_op` is not a recorded file row of the same job, and a version row whose item
-//! does not exist, with no file operation.
+//! `file_op` (IMP-017). The second file of a RAW and JPEG pair (LIB-050) becomes a version row in the transaction of
+//! the step `verified`: only the probe tells that it is one.
+//!
+//! A sidecar row goes through the same steps as the row of its file, in the same transactions. Its recovery writes a
+//! `sidecar` row for the file row of its file, or undoes it with its file. The recovery refuses each other sidecar row
+//! whose `file_op` is not a recorded file row of the same job, and a version row whose item does not exist, with no
+//! file operation.
 //!
 //! Only a missing name or folder means that a file is not there. After each other error of a file system call, for
 //! example `EACCES`, the row waits: nothing of it is undone, and its job stays open for the next start.
@@ -47,8 +50,9 @@ use vernicia_failpoint::failpoint;
 use vernicia_proto::{MAX_STILL_US, MIN_MOTION_LEN, Motion};
 
 use super::fsx;
-use super::{Error, Kind, Media, Probe};
+use super::{Error, Group, Kind, Media, Probe};
 use crate::db::{self, Db};
+use crate::grid::FileRef;
 use crate::log::{Level, log};
 
 fn sql(e: rusqlite::Error) -> Error {
@@ -112,13 +116,68 @@ pub(super) fn insert_job(
     c: &mut Connection,
     source: Vec<u8>,
     mode: &'static str,
+    group: Option<Group>,
 ) -> Result<i64, Error> {
     c.execute(
-        "INSERT INTO import_job (source, mode, started_ts) VALUES (?1, ?2, ?3)",
-        params![source, mode, db::now_ms()],
+        "INSERT INTO import_job (source, mode, started_ts, group_ts, group_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            source,
+            mode,
+            db::now_ms(),
+            group.map(|g| g.started_ts),
+            group.and_then(|g| g.id)
+        ],
     )
     .map_err(sql)?;
     Ok(c.last_insert_rowid())
+}
+
+/// EVT-030: the count of the groups that stay.
+pub const GROUPS_MAX: usize = 20;
+
+/// The job of the journal row `op` and its group, for the recovery.
+fn job_of(c: &Connection, op: i64) -> Result<(i64, Option<Group>), Error> {
+    c.query_row(
+        "SELECT id, group_id, group_ts FROM import_job WHERE id = (SELECT job_id FROM import_op WHERE id = ?1)",
+        [op],
+        |r| {
+            let (id, ts): (_, Option<i64>) = (r.get(1)?, r.get(2)?);
+            Ok((r.get(0)?, ts.map(|started_ts| Group { id, started_ts })))
+        },
+    )
+    .map_err(sql)
+}
+
+/// The id of the group `g` for a new picture. A group with this id and another time is not the one of the import: a database
+/// can come from a backup or from another program (B7). Then, and before the first picture, it makes the group and deletes the
+/// oldest ones.
+fn group_id(tx: &Connection, job: Option<i64>, g: &mut Group) -> Result<i64, Error> {
+    if let Some(id) = g.id
+        && tx
+            .prepare_cached("SELECT 1 FROM import_group WHERE id = ?1 AND started_ts = ?2")
+            .and_then(|mut s| s.exists([id, g.started_ts]))
+            .map_err(sql)?
+    {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO import_group (started_ts) VALUES (?1)",
+        [g.started_ts],
+    )
+    .map_err(sql)?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "DELETE FROM import_group WHERE id NOT IN (SELECT id FROM import_group ORDER BY id DESC LIMIT ?1)",
+        [GROUPS_MAX as i64],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "UPDATE import_job SET group_id = ?2 WHERE id = ?1",
+        params![job, id],
+    )
+    .map_err(sql)?;
+    g.id = Some(id);
+    Ok(id)
 }
 
 /// The kind of a journal row, with its parent.
@@ -135,8 +194,8 @@ enum OpKind {
 pub(super) enum Decision {
     /// LIB-014: a file with this sha256 is in the library. The item of its lowest version, if any.
     Duplicate(Option<i64>),
-    /// LIB-016: the sha256 was imported before, and no file has it now.
-    DeletedBefore,
+    /// LIB-016: the sha256 was imported before. No file has it now, or only this item in the trash.
+    DeletedBefore(Option<i64>),
     /// An earlier file of the same batch has this sha256. The file goes into the next batch, where rule LIB-014 sees
     /// the earlier file (LIB-017: the first file of an import wins).
     Later,
@@ -169,22 +228,16 @@ pub(super) fn decide(
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(files.len());
     for f in files {
-        let dup: Option<Option<i64>> = tx
-            .prepare_cached(
-                "SELECT v.item_id FROM file f LEFT JOIN version v ON v.file_id = f.id WHERE f.sha256 = ?1 \
-                 ORDER BY v.seq LIMIT 1",
-            )
-            .and_then(|mut s| s.query_row([&f.sha[..]], |r| r.get(0)).optional())
-            .map_err(sql)?;
+        let dup = duplicate(&tx, &f.sha)?;
         let deleted_before = || {
             tx.prepare_cached("SELECT 1 FROM imported_hash WHERE sha256 = ?1")
                 .and_then(|mut s| s.exists([&f.sha[..]]))
                 .map_err(sql)
         };
-        let d = if let Some(item) = dup {
+        let d = if let Some((item, false)) = dup {
             Decision::Duplicate(item)
-        } else if !anyway && deleted_before()? {
-            Decision::DeletedBefore
+        } else if !anyway && (dup.is_some() || deleted_before()?) {
+            Decision::DeletedBefore(dup.and_then(|d| d.0))
         } else if !seen.insert(f.sha) {
             Decision::Later
         } else {
@@ -247,9 +300,27 @@ pub(super) fn set_step(
     ops: Vec<(i64, Option<Vec<u8>>)>,
     step: &'static str,
 ) -> Result<(), Error> {
+    set_step_in_stack(c, ops, step, Vec::new())
+}
+
+/// [`set_step`], and the journal rows `versions` become rows of a version in the stack of an item: each the row and the
+/// item (LIB-050).
+pub(super) fn set_step_in_stack(
+    c: &mut Connection,
+    ops: Vec<(i64, Option<Vec<u8>>)>,
+    step: &'static str,
+    versions: Vec<(i64, i64)>,
+) -> Result<(), Error> {
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    for (id, item) in versions {
+        tx.execute(
+            "UPDATE import_op SET kind = 'version', stack_item = ?2 WHERE id = ?1",
+            [id, item],
+        )
+        .map_err(sql)?;
+    }
     for (id, final_path) in ops {
         tx.prepare_cached(
             "UPDATE import_op SET step = ?2, final_path = coalesce(?3, final_path) WHERE id = ?1",
@@ -260,13 +331,101 @@ pub(super) fn set_step(
     tx.commit().map_err(sql)
 }
 
-/// The item of the original version whose file has the library path `rel`.
+/// The item whose file has the library path `rel`.
 pub(super) fn item_at(c: &Connection, rel: &[u8]) -> Result<Option<i64>, Error> {
     c.prepare_cached(
-        "SELECT v.item_id FROM file f JOIN version v ON v.file_id = f.id WHERE f.rel_path = ?1 AND v.seq = 0",
+        "SELECT v.item_id FROM file f JOIN version v ON v.file_id = f.id WHERE f.rel_path = ?1 LIMIT 1",
     )
     .and_then(|mut s| s.query_row([rel], |r| r.get(0)).optional())
     .map_err(sql)
+}
+
+/// A photo that can be the shot of a file (LIB-050).
+pub(super) struct Partner {
+    /// The photo has a place for the file: its original is a JPEG, it has no RAW file, and the file is a RAW file. Or its
+    /// original is a RAW file, and the file is a JPEG.
+    pub fits: bool,
+    /// The library path of its original.
+    pub path: PathBuf,
+    /// The capture second, when known.
+    pub ts: Option<i64>,
+    pub trashed: bool,
+    /// The make and the model of its camera, or empty texts.
+    pub camera: [String; 2],
+}
+
+/// LIB-050: the photo `item` for the file `name`, which is a RAW file when `raw` is true. The caller compares the time,
+/// the stem and the camera. B7: SQL loads the path only when it has at most [`fsx::DB_PATH_MAX`] bytes, and at most 256
+/// characters of the camera. With no such path, and for a video, the result is `None`.
+pub(super) fn partner(
+    c: &Connection,
+    item: i64,
+    name: &std::ffi::OsStr,
+    raw: bool,
+) -> Result<Option<Partner>, Error> {
+    type Values = (Option<Vec<u8>>, bool, bool, Option<i64>, bool, [String; 2]);
+    let row: Option<Values> = c
+        .prepare_cached(
+            "SELECT CASE WHEN length(f.rel_path) <= ?2 THEN f.rel_path END, f.format = ?3, \
+             EXISTS (SELECT 1 FROM version r JOIN file g ON g.id = r.file_id WHERE r.item_id = i.id AND g.format = ?3), \
+             CASE WHEN i.date_known = 1 THEN i.capture_ts END, i.trashed_at IS NOT NULL, \
+             CAST(substr(c.make, 1, 256) AS BLOB), CAST(substr(c.model, 1, 256) AS BLOB) \
+             FROM item i JOIN version v ON v.item_id = i.id AND v.seq = 0 JOIN file f ON f.id = v.file_id \
+             LEFT JOIN camera c ON c.id = i.camera_id \
+             WHERE i.id = ?1 AND i.kind = 'photo'",
+        )
+        .and_then(|mut s| {
+            s.query_row(params![item, fsx::DB_PATH_MAX as i64, super::RAW], |r| {
+                let text = |n| -> rusqlite::Result<String> {
+                    let b: Option<Vec<u8>> = r.get(n)?;
+                    Ok(String::from_utf8_lossy(&b.unwrap_or_default()).into_owned())
+                };
+                let camera = [text(5)?, text(6)?];
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, camera))
+            })
+            .optional()
+        })
+        .map_err(sql)?;
+    let Some((Some(path), original_raw, has_raw, ts, trashed, camera)) = row else {
+        return Ok(None);
+    };
+    let Some(path) = fsx::db_rel(&path).map(Path::to_owned) else {
+        return Ok(None);
+    };
+    let original = (fsx::split(&path).1, original_raw);
+    let fits = !(raw && has_raw) && super::group::raw_and_jpeg(original, (name, raw));
+    Ok(Some(Partner {
+        fits,
+        path,
+        ts,
+        trashed,
+        camera,
+    }))
+}
+
+/// The item of the file with this sha256, as [`decide`] finds it. It can be in the trash.
+pub(super) fn item_of(c: &Connection, sha: &[u8; 32]) -> Result<Option<i64>, Error> {
+    Ok(duplicate(c, sha)?.and_then(|d| d.0))
+}
+
+/// LIB-014: `Some` when a file has this sha256, with the item of its lowest version, and true when each such item is in the trash.
+fn duplicate(c: &Connection, sha: &[u8; 32]) -> Result<Option<(Option<i64>, bool)>, Error> {
+    c.prepare_cached(
+        "SELECT v.item_id, i.trashed_at IS NOT NULL FROM file f LEFT JOIN version v ON v.file_id = f.id \
+         LEFT JOIN item i ON i.id = v.item_id WHERE f.sha256 = ?1 ORDER BY 2, v.seq LIMIT 1",
+    )
+    .and_then(|mut s| {
+        s.query_row([&sha[..]], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    })
+    .map_err(sql)
+}
+
+/// True when the item is in the trash (LIB-012).
+pub(super) fn trashed(c: &Connection, item: i64) -> Result<bool, Error> {
+    c.prepare_cached("SELECT 1 FROM item WHERE id = ?1 AND trashed_at IS NOT NULL")
+        .and_then(|mut s| s.exists([item]))
+        .map_err(sql)
 }
 
 /// True when a sidecar row has the library path `rel`.
@@ -321,8 +480,9 @@ pub(super) fn recorded_at(
 }
 
 /// True when a file row or a sidecar row has the library path `rel`, and the file at that path can be the file of the
-/// row. It is another file when the item of the row is in the trash and has its file in the trash folder of the library
-/// folder `lib`. One version decides: a crafted file can have many. A failed search counts as no row.
+/// row. It is another file when the item of the row is in the trash: with a row in `trash_file`, when the file at the path
+/// has another size or time, else when the file is in the numbered folder in the library folder `lib`. One version decides:
+/// a crafted file can have many. A failed search counts as no row.
 fn live_row_at(c: &Connection, lib: BorrowedFd<'_>, rel: &Path) -> rustix::io::Result<bool> {
     let row: Option<Option<i64>> = c
         .prepare_cached(
@@ -337,7 +497,24 @@ fn live_row_at(c: &Connection, lib: BorrowedFd<'_>, rel: &Path) -> rustix::io::R
         })
         .unwrap_or_default();
     Ok(match row {
-        Some(Some(trashed)) => !crate::item::in_trash(lib, trashed, rel)?,
+        Some(Some(trashed)) => {
+            let key: Option<(i64, i64)> = c
+                .prepare_cached(
+                    "SELECT size, mtime FROM trash_file WHERE item_id = ?1 AND rel_path = ?2",
+                )
+                .and_then(|mut s| {
+                    let at = params![trashed, rel.as_os_str().as_bytes()];
+                    s.query_row(at, |r| Ok((r.get(0)?, r.get(1)?))).optional()
+                })
+                .unwrap_or_default();
+            match key {
+                Some(key) => {
+                    let st = fsx::stat_beneath(lib, rel)?;
+                    (st.st_size, fsx::mtime_ns(&st)) == key
+                }
+                None => !crate::item::in_trash(lib, trashed, rel)?,
+            }
+        }
         row => row.is_some(),
     })
 }
@@ -354,6 +531,8 @@ pub(super) struct Record {
     pub op: Option<i64>,
     /// IMP-018: the item of the stack of an edited version or an export.
     pub stack: Option<i64>,
+    /// The item gets the orange dot (VIEW-016). False during a rebuild: the pictures of the lost database are not new.
+    pub unseen: bool,
     pub sides: Vec<SideRecord>,
 }
 
@@ -387,13 +566,22 @@ fn insert_side(tx: &Connection, file: i64, s: &SideRecord) -> Result<(), Error> 
 
 /// Writes the item, its original version, the file, the imported hash and the FTS row of each record, and sets each
 /// journal row to `recorded`, in one transaction. A record with a stack gets a new version of that item instead, when
-/// the item exists. The sidecar rows follow their file. Gives the item id, or `None` when a file row already has the
-/// path.
-pub(super) fn record(c: &mut Connection, recs: Vec<Record>) -> Result<Vec<Option<i64>>, Error> {
+/// the item exists. It gets its own item when the photo went to the trash in the meantime: a file at its library path
+/// would take the photo out of the trash at the next start. The sidecar
+/// rows follow their file. Gives the item id, or `None` when a file row already has the path.
+///
+/// EVT-030: each new item goes into `group`. A new version of an item is no new picture.
+pub(super) fn record(
+    c: &mut Connection,
+    recs: Vec<Record>,
+    job: Option<i64>,
+    group: &mut Option<Group>,
+) -> Result<Vec<Option<i64>>, Error> {
     let tx = c
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
     let now = db::now_ms();
+    let mut in_group = None;
     let mut out = Vec::with_capacity(recs.len());
     for r in recs {
         if rel_path_taken(&tx, &r.rel)? {
@@ -402,15 +590,48 @@ pub(super) fn record(c: &mut Connection, recs: Vec<Record>) -> Result<Vec<Option
         }
         let stack = match r.stack {
             Some(item) => tx
-                .prepare_cached("SELECT 1 FROM item WHERE id = ?1")
+                .prepare_cached("SELECT 1 FROM item WHERE id = ?1 AND trashed_at IS NULL")
                 .and_then(|mut s| s.exists([item]))
                 .map_err(sql)?
                 .then_some(item),
             None => None,
         };
+        let rel = Path::new(std::ffi::OsStr::from_bytes(&r.rel));
+        let raw = r.probe.as_ref().is_ok_and(|p| p.format == super::RAW);
+        // An export of a RAW file can be a JPEG too, but it is in another folder.
+        let pair = match stack {
+            Some(item) => partner(&tx, item, fsx::split(rel).1, raw)?
+                .filter(|p| p.fits && p.path.parent() == rel.parent()),
+            None => None,
+        };
+        // The JPEG becomes the original. An edited version of the RAW file can be a JPEG too: its name tells it. The library
+        // name of the RAW file tells nothing: it can come from another source folder.
+        let first = pair.is_some_and(|p| {
+            let stem = |p: &Path| {
+                super::group::stem_ext(fsx::split(p).1.as_bytes())
+                    .0
+                    .to_owned()
+            };
+            let (own, its) = (stem(rel), stem(&p.path));
+            !raw && (own == its || !super::group::is_edit(&own))
+        });
         let (item, file) = match stack {
-            Some(item) => (item, insert_version(&tx, &r, item, now)?),
-            None => insert_item(&tx, &r, now)?,
+            Some(item) => (item, insert_version(&tx, &r, item, now, first)?),
+            None => {
+                let new = insert_item(&tx, &r, now)?;
+                if let Some(g) = group {
+                    let id = match in_group {
+                        Some(id) => id,
+                        None => *in_group.insert(group_id(&tx, job, g)?),
+                    };
+                    tx.prepare_cached(
+                        "INSERT INTO import_group_item (item_id, group_id) VALUES (?1, ?2)",
+                    )
+                    .and_then(|mut s| s.execute([new.0, id]))
+                    .map_err(sql)?;
+                }
+                new
+            }
         };
         out.push(Some(item));
         set_recorded(&tx, r.op)?;
@@ -422,10 +643,12 @@ pub(super) fn record(c: &mut Connection, recs: Vec<Record>) -> Result<Vec<Option
     Ok(out)
 }
 
-/// The columns of an item for [`bursts`], with the start of its condition.
+/// The columns of a photo for [`bursts`], with the start of its condition. A video is never a frame, and neither is a photo with
+/// the mark `burst_fixed`: the camera or the user decided.
 const COLS: &str = "SELECT i.id, coalesce(c.make, ''), coalesce(c.model, ''), i.camera_id, i.capture_ts, \
      i.date_known, i.subsec_ms, i.seq_no, CAST(i.camera_burst AS BLOB), i.burst_id \
-     FROM item i LEFT JOIN camera c ON c.id = i.camera_id WHERE i.trashed_at IS NULL AND ";
+     FROM item i LEFT JOIN camera c ON c.id = i.camera_id WHERE i.kind = 'photo' AND i.trashed_at IS NULL \
+     AND i.burst_fixed = 0 AND ";
 /// The library frames of one camera (`?1`) in one capture second (`?2`), at most `?3`.
 const NEAR_SECOND: &str = "i.camera_id = ?1 AND i.date_known = 1 AND i.capture_ts = ?2 LIMIT ?3";
 /// The library frames of one camera (`?1`) with one burst identifier (`?2`), at most `?3`. `+i.camera_id`: the index
@@ -706,16 +929,185 @@ fn named_id(tx: &Connection, table: &str, make: &str, model: &str) -> Result<i64
     .map_err(sql)
 }
 
+/// The columns `format`, `state`, `fail_reason` and `phash` of a file.
+fn decoded(probe: &Result<Probe, String>) -> (&str, &str, Option<&str>, Option<i64>) {
+    match probe {
+        Ok(p) => (p.format.as_str(), "ok", None, p.phash.map(|h| h as i64)),
+        Err(why) => ("unknown", "failed", Some(why.as_str()), None),
+    }
+}
+
+/// What a changed file has.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value for each file, and no list of them"
+)]
+pub(crate) enum Found {
+    /// The same bytes as before, with another time.
+    Same,
+    /// Other bytes, with the probe of [`Record`].
+    New(Result<Probe, String>),
+    /// Other bytes, and no helper gave an answer about them.
+    Unread,
+}
+
+/// VIEW-016: another program changed the file of the library `old` to `new`. This writes it into the row of this version of
+/// `item`, in one transaction. With [`Found::Unread`], the row keeps its format and its state. The row
+/// must still have the values of `old`, and the item must not be in the trash or on its way into or out of a lock. Else nothing changes, and the
+/// result is `None`. The date, the place in the library and the values that the owner can edit stay. `Some(true)`: the
+/// bytes changed, and no file row has the old sha256 now.
+///
+/// The old sha256 stays in `imported_hash` with this item: a backup of the database can have the item with it, and the lock
+/// gives it to the clean of the backups (VLT-030).
+pub(crate) fn refresh(
+    db: &Db,
+    item: i64,
+    old: &FileRef,
+    new: &FileRef,
+    found: Found,
+) -> Result<Option<bool>, Error> {
+    let (old, new) = (old.clone(), new.clone());
+    call(db, move |c| refresh_in(c, item, &old, &new, &found))
+}
+
+/// A lock took the file `new` with [`Found::Unread`], and then it stopped. The row gets the hash, the size and the time of
+/// `old` again, so the next scan reads the file and asks a helper.
+pub(crate) fn unread(db: &Db, item: i64, old: FileRef, new: FileRef) -> Result<(), Error> {
+    call(db, move |c| {
+        c.execute(
+            "UPDATE file SET sha256 = ?2, size = ?3, mtime = ?4 WHERE rel_path = ?1 AND sha256 = ?5 \
+             AND NOT EXISTS (SELECT 1 FROM vault_op WHERE item_id = ?6)",
+            params![
+                old.rel_path.as_os_str().as_bytes(),
+                &old.sha256[..],
+                old.size as i64,
+                old.mtime_ns,
+                &new.sha256[..],
+                item
+            ],
+        )
+        .map(drop)
+        .map_err(sql)
+    })
+}
+
+fn refresh_in(
+    c: &mut Connection,
+    item: i64,
+    old: &FileRef,
+    new: &FileRef,
+    found: &Found,
+) -> Result<Option<bool>, Error> {
+    let tx = c
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let file: Option<(i64, bool, bool)> = tx
+        .query_row(
+            "SELECT f.id, i.kind = 'video', v.id = coalesce(i.current_version_id, \
+               (SELECT id FROM version WHERE item_id = i.id AND seq = 0)) \
+             FROM item i JOIN version v ON v.item_id = i.id JOIN file f ON f.id = v.file_id \
+             WHERE i.id = ?1 AND i.trashed_at IS NULL AND f.rel_path = ?2 AND f.sha256 = ?3 AND f.size = ?4 \
+             AND f.mtime = ?5 AND NOT EXISTS (SELECT 1 FROM vault_op WHERE item_id = i.id)",
+            params![
+                item,
+                old.rel_path.as_os_str().as_bytes(),
+                &old.sha256[..],
+                old.size as i64,
+                old.mtime_ns
+            ],
+            |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)? == Some(true), r.get(2)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((file, video, current)) = file else {
+        return Ok(None);
+    };
+    // A photo stays a photo: its item can be a frame of a burst.
+    let other = Err("another program put a file of another kind in its place".to_owned());
+    let probe = match found {
+        Found::Same => {
+            tx.execute(
+                "UPDATE file SET mtime = ?2 WHERE id = ?1",
+                [file, new.mtime_ns],
+            )
+            .map_err(sql)?;
+            tx.commit().map_err(sql)?;
+            return Ok(Some(false));
+        }
+        Found::New(Ok(p)) if (p.kind == super::MediaKind::Video) != video => Some(&other),
+        Found::New(p) => Some(p),
+        Found::Unread => None,
+    };
+    let (format, state, reason, phash) = match probe.map(decoded) {
+        Some((format, state, reason, phash)) => (Some(format), Some(state), reason, phash),
+        None => (None, None, None, None),
+    };
+    let probe = probe.and_then(|p| p.as_ref().ok());
+    let [offset, len, still_us] = part(probe, new.size).unwrap_or_default();
+    tx.execute(
+        "UPDATE file SET size = ?2, mtime = ?3, sha256 = ?4, format = coalesce(?5, format), state = coalesce(?6, state), \
+         fail_reason = CASE WHEN ?6 IS NULL THEN fail_reason ELSE ?7 END, phash = ?8, \
+         motion_offset = ?9, motion_len = ?10, motion_still_us = ?11 WHERE id = ?1",
+        params![
+            file,
+            new.size as i64,
+            new.mtime_ns,
+            &new.sha256[..],
+            format,
+            state,
+            reason,
+            phash,
+            offset,
+            len,
+            still_us
+        ],
+    )
+    .map_err(sql)?;
+    let info = probe.map(|p| &p.info);
+    let side = |v: Option<u32>| v.filter(|v| *v > 0);
+    let ms = info.and_then(|i| i.video.as_ref()?.duration_ms);
+    tx.execute(
+        "UPDATE item SET changed = 1, width = coalesce(?2, width), height = coalesce(?3, height), \
+         duration = coalesce(?4, duration) WHERE id = ?1 AND ?5",
+        params![
+            item,
+            side(info.map(|i| i.size.width)),
+            side(info.map(|i| i.size.height)),
+            ms.map(|ms| ms as f64 / 1000.0),
+            current
+        ],
+    )
+    .map_err(sql)?;
+    let used = tx
+        .prepare("SELECT 1 FROM file WHERE sha256 = ?1")
+        .and_then(|mut s| s.exists([&old.sha256[..]]))
+        .map_err(sql)?;
+    let now = db::now_ms();
+    tx.execute(
+        "INSERT OR IGNORE INTO imported_hash (sha256, first_import_ts, item_id) VALUES (?1, ?2, ?3)",
+        params![&new.sha256[..], now, item],
+    )
+    .map_err(sql)?;
+    // Two items that both had these bytes before a change: the hash belongs to none, so a lock of one of them does not delete the
+    // rows of the other one from a backup.
+    tx.execute(
+        "INSERT INTO imported_hash (sha256, first_import_ts, item_id) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (sha256) DO UPDATE SET item_id = \
+           CASE WHEN ?4 OR ifnull(item_id, ?3) = ?3 THEN ?3 END",
+        params![&old.sha256[..], now, item, used],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(Some(!used))
+}
+
 /// The file row of a record and its `imported_hash` row (LIB-016). Gives the file id.
 fn insert_file(tx: &Connection, r: &Record, item: i64, now: i64) -> Result<i64, Error> {
     let name = Path::new(std::ffi::OsStr::from_bytes(&r.rel))
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (format, state, reason, phash) = match &r.probe {
-        Ok(p) => (p.format.as_str(), "ok", None, p.phash.map(|h| h as i64)),
-        Err(why) => ("unknown", "failed", Some(why.as_str()), None),
-    };
+    let (format, state, reason, phash) = decoded(&r.probe);
     let [offset, len, still_us] = part(r.probe.as_ref().ok(), r.size).unwrap_or_default();
     tx.prepare_cached(
         "INSERT INTO file (rel_path, name, size, mtime, sha256, format, state, fail_reason, phash, motion_offset, \
@@ -751,18 +1143,59 @@ fn insert_file(tx: &Connection, r: &Record, item: i64, now: i64) -> Result<i64, 
 
 /// IMP-018: the file of `r` as the next version of `item`. The current version stays. Gives the file id.
 ///
+/// LIB-050: with `first`, the file is the JPEG of a RAW file. It becomes the original, and the RAW file gets the next
+/// number. The JPEG becomes the current version when the RAW file was it: a version that the user chose stays.
+///
 /// The next `seq` is one more than the highest one that has a free number above it. That is the highest one of the item,
 /// but a crafted row (B7) can have the highest integer.
-fn insert_version(tx: &Connection, r: &Record, item: i64, now: i64) -> Result<i64, Error> {
+fn insert_version(
+    tx: &Connection,
+    r: &Record,
+    item: i64,
+    now: i64,
+    first: bool,
+) -> Result<i64, Error> {
     let file = insert_file(tx, r, item, now)?;
+    let next: i64 = tx
+        .prepare_cached(
+            "SELECT coalesce((SELECT v.seq + 1 FROM version v WHERE v.item_id = ?1 AND v.seq < 9223372036854775807 \
+             AND NOT EXISTS (SELECT 1 FROM version n WHERE n.item_id = ?1 AND n.seq = v.seq + 1) \
+             ORDER BY v.seq DESC LIMIT 1), 0)",
+        )
+        .and_then(|mut s| s.query_row([item], |r| r.get(0)))
+        .map_err(sql)?;
+    let seq = if first { 0 } else { next };
+    if first {
+        tx.execute(
+            "UPDATE version SET seq = ?2 WHERE item_id = ?1 AND seq = 0",
+            [item, next],
+        )
+        .map_err(sql)?;
+    }
     tx.prepare_cached(
-        "INSERT INTO version (item_id, seq, file_id, created_ts) \
-         VALUES (?1, coalesce((SELECT v.seq + 1 FROM version v WHERE v.item_id = ?1 AND v.seq < 9223372036854775807 \
-         AND NOT EXISTS (SELECT 1 FROM version n WHERE n.item_id = ?1 AND n.seq = v.seq + 1) \
-         ORDER BY v.seq DESC LIMIT 1), 0), ?2, ?3)",
+        "INSERT INTO version (item_id, seq, file_id, created_ts) VALUES (?1, ?2, ?3, ?4)",
     )
-    .and_then(|mut s| s.execute(params![item, file, now]))
+    .and_then(|mut s| s.execute(params![item, seq, file, now]))
     .map_err(sql)?;
+    if first {
+        let version = tx.last_insert_rowid();
+        let size = r.probe.as_ref().ok().map(|p| p.info.size);
+        let side = |v: Option<u32>| v.filter(|v| *v > 0);
+        // The item has the size of the picture that it shows.
+        tx.execute(
+            "UPDATE item SET current_version_id = ?2, width = coalesce(?4, width), height = coalesce(?5, height) \
+             WHERE id = ?1 AND (current_version_id IS NULL \
+             OR current_version_id = (SELECT id FROM version WHERE item_id = ?1 AND seq = ?3))",
+            params![
+                item,
+                version,
+                next,
+                side(size.map(|s| s.width)),
+                side(size.map(|s| s.height))
+            ],
+        )
+        .map_err(sql)?;
+    }
     db::refresh_fts(tx, item).map_err(|e| Error::new(Kind::Database, e.to_string()))?;
     Ok(file)
 }
@@ -797,13 +1230,20 @@ fn insert_item(tx: &Connection, r: &Record, now: i64) -> Result<(i64, i64), Erro
         .filter(|g| (-90.0..=90.0).contains(&g.lat) && (-180.0..=180.0).contains(&g.lon));
     let kind = match probe.map(|p| p.kind) {
         Some(super::MediaKind::Video) => "video",
+        None if super::video_name(std::ffi::OsStr::from_bytes(&r.rel)) => "video",
         _ => "photo",
     };
+    // The proto check bounds the length.
+    let duration = info
+        .and_then(|i| i.video.as_ref()?.duration_ms)
+        .map(|ms| ms as f64 / 1000.0);
     let frame = super::Frame::of(probe);
+    // A burst identifier is the better evidence.
+    let single = frame.burst.is_none() && info.is_some_and(|i| i.single_shot);
     tx.prepare_cached(
         "INSERT INTO item (kind, capture_ts, date_known, day, width, height, camera_id, lens_id, exposure_time, \
-         f_number, iso, focal_length, lat, lon, subsec_ms, seq_no, camera_burst) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         f_number, iso, focal_length, lat, lon, subsec_ms, seq_no, camera_burst, duration, unseen, burst_fixed) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     )
     .and_then(|mut s| {
         s.execute(params![
@@ -824,6 +1264,9 @@ fn insert_item(tx: &Connection, r: &Record, now: i64) -> Result<(i64, i64), Erro
             frame.subsec,
             frame.seq,
             frame.burst,
+            duration,
+            r.unseen,
+            single,
         ])
     })
     .map_err(sql)?;
@@ -1230,7 +1673,6 @@ fn recover_within(
             &format!("the burst pictures of an unfinished import are not grouped: {e}"),
         );
     }
-    let ended = db::now_ms();
     write(db, move |c| {
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1258,9 +1700,9 @@ fn recover_within(
         )
         .map_err(sql)?;
         tx.execute(
-            "UPDATE import_job SET ended_ts = ?2 WHERE ended_ts IS NULL AND (?1 IS NULL OR id = ?1) \
+            "DELETE FROM import_job WHERE ended_ts IS NULL AND (?1 IS NULL OR id = ?1) \
              AND id NOT IN (SELECT job_id FROM import_op)",
-            params![job, ended],
+            [job],
         )
         .map_err(sql)?;
         tx.commit().map_err(sql)
@@ -1757,7 +2199,7 @@ fn finish(
         Target::File(stack) => stack,
     };
     let start = Instant::now();
-    let probe = super::probe(media, &file, probes.left);
+    let probe = super::probe(media, &file, fsx::split(path).1, probes.left);
     probes.left = probes.left.saturating_sub(start.elapsed());
     let probe = probe.map_err(|why| {
         probes.no_verdict.push(op);
@@ -1776,14 +2218,18 @@ fn finish(
         probe,
         op: Some(op),
         stack,
+        unseen: !db.rebuilding(),
         sides: Vec::new(),
     };
-    let item = call(db, move |c| record(c, vec![rec]))
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .flatten()
-        .next()
-        .ok_or("a file row has the path")?;
+    let item = call(db, move |c| {
+        let (job, mut group) = job_of(c, op)?;
+        record(c, vec![rec], Some(job), &mut group)
+    })
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .flatten()
+    .next()
+    .ok_or("a file row has the path")?;
     match damaged {
         Some(why) if probes.parts.len() < UNRECORDED_MAX => {
             probes.parts.push((path.to_owned(), why));
@@ -1794,7 +2240,8 @@ fn finish(
 }
 
 /// Removes the files in `.vernicia/tmp`, without the temp paths `kept`. With `job`, only the files of that job: a row
-/// of another open job can need its temp file. Gives the number of removed files.
+/// of another open job can need its temp file. The files of an unlock stay: they can be the last readable copies, and only the
+/// recovery of the locked pictures knows. Gives the number of removed files.
 fn sweep(tmp: BorrowedFd<'_>, job: Option<i64>, kept: &HashSet<Vec<u8>>) -> usize {
     let Ok(dir) = rustix::fs::Dir::read_from(tmp) else {
         return 0;
@@ -1810,6 +2257,7 @@ fn sweep(tmp: BorrowedFd<'_>, job: Option<i64>, kept: &HashSet<Vec<u8>>) -> usiz
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_owned())
         .filter(|n| !matches!(n.to_bytes(), b"." | b".."))
+        .filter(|n| !n.to_bytes().starts_with(fsx::VAULT_TEMP.as_bytes()))
         .filter(|n| n.to_bytes().starts_with(prefix.as_bytes()) && !kept.contains(n.to_bytes()))
         .collect();
     names
@@ -1821,6 +2269,20 @@ fn sweep(tmp: BorrowedFd<'_>, job: Option<i64>, kept: &HashSet<Vec<u8>>) -> usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain file of a stopped unlock stays for the recovery of the locked pictures. Control: a file of an import goes.
+    #[test]
+    fn the_sweep_keeps_the_files_of_an_unlock() {
+        let tmp = std::env::temp_dir().join(format!("vernicia-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (unlock, import) = (tmp.join("vault-00ff"), tmp.join("7-photo"));
+        std::fs::write(&unlock, "bytes").unwrap();
+        std::fs::write(&import, "bytes").unwrap();
+        let dir = std::fs::File::open(&tmp).unwrap();
+        assert_eq!(sweep(dir.as_fd(), None, &HashSet::new()), 1);
+        assert!(unlock.exists() && !import.exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2162,11 +2624,11 @@ mod tests {
 
     /// A probe that no helper did gets a second try, and the file then gets its rows. When the second try is not done
     /// either, the row waits: no file row, no failed mark, and the job stays open. The next recovery finishes it. A
-    /// probe that was stopped gets no second try, and the recovery probes no other file. Control: an unsupported file
+    /// HEIC photo in a build with no decoder waits too. A probe that was stopped gets no second try, and the recovery probes no other file. Control: an unsupported file
     /// gets the failed mark after one probe.
     #[test]
     fn a_probe_that_is_not_done_waits() {
-        use super::super::ProbeError::{self, Damaged, NotDone, Stopped, Unsupported};
+        use super::super::ProbeError::{self, Damaged, NoHeic, NotDone, Stopped, Unsupported};
         struct Fails(AtomicU64, u64, ProbeError);
         impl Media for Fails {
             fn probe(&self, _: &std::fs::File) -> Result<Probe, ProbeError> {
@@ -2180,6 +2642,7 @@ mod tests {
             (NotDone("no helper".into()), 1, 2, Some("read")),
             (NotDone("no helper".into()), 2, 2, None),
             (Unsupported, 1, 1, Some("no decoder reads the file")),
+            (NoHeic, 1, 1, None),
             (Stopped, 1, 1, None),
         ] {
             let (root, db) = temp_library("recovery-not-done");
@@ -2206,6 +2669,7 @@ mod tests {
             };
             let waits = match e {
                 Stopped => "the import was cancelled or the library closed",
+                NoHeic => super::super::NO_HEIC,
                 _ => "no helper",
             };
             let media = Fails(AtomicU64::new(0), times, e);

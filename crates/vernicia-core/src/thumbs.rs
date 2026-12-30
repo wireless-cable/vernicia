@@ -33,10 +33,12 @@ use crate::db::dir_lock;
 use crate::log::{Level, log};
 use crate::pinned;
 use crate::pool::{Class, JobHandle, Pool};
+use crate::previews::Previews;
+use crate::work::Count;
 
 /// The longest edge of a thumbnail in pixels.
 pub const THUMB_EDGE: u32 = 512;
-/// The version of the thumbnail encoder of the helper (scaler, orientation, JPEG quality 80). Increase it when the
+/// The version of the thumbnail encoder of the helper (scaler, orientation, JPEG quality 85). Increase it when the
 /// helper makes other bytes for the same file. `generator()` adds the edge and `PHASH_VERSION`.
 pub const ENCODER_VERSION: u32 = 1;
 /// The default cap of the cache in bytes: 50 GB. A setting gives the cap later.
@@ -142,7 +144,7 @@ pub fn namespace(path: &Path, id: &[u8; 16]) -> [u8; 32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     /// The rows of `meta`: the id of the row and its value.
-    rows: [(i64, i64); 2],
+    pub(crate) rows: [(i64, i64); 2],
 }
 
 /// The sign of a library whose thumbnails can have more than one [`Place`].
@@ -237,6 +239,8 @@ pub enum Kind {
     Failed,
     /// The helper did not run, for example because it did not start. A later request tries again.
     Unavailable,
+    /// A HEIC photo, and this build has no HEVC decoder. Nothing is stored.
+    NoHeic,
     /// The cache closed before the job ended.
     Closed,
 }
@@ -260,12 +264,24 @@ pub enum GenError {
     Crash(String),
     /// The request did not go out, for example because the helper did not start. No failed mark.
     Unavailable(String),
+    /// A HEIC photo, and this build has no HEVC decoder. No failed mark: another build can decode it.
+    NoHeic,
 }
 
 /// The helper of a pool thread. The platform implementation sends `Op::Thumb` through its helper slot, which has
 /// the reply check, the restart and the backoff. The text of an error is for the log.
 pub trait Generator {
     fn thumb(&mut self, file: BorrowedFd<'_>, edge: u32) -> Result<Thumb, GenError>;
+
+    /// The JPEG of the stored preview (`core::previews`). True in `stop` ends the request with `Unavailable`.
+    fn preview(
+        &mut self,
+        _file: BorrowedFd<'_>,
+        _edge: u32,
+        _stop: &Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, GenError> {
+        Err(GenError::Unavailable("this helper makes no preview".into()))
+    }
 }
 
 /// The file of a request.
@@ -286,7 +302,12 @@ pub enum Source {
         size: u64,
         mtime_ns: i64,
     },
+    /// The caller opens and checks the file. The call runs in a source job of the pool, and only when the cache has no thumbnail.
+    Open(OpenFile),
 }
+
+/// Opens one file, with the checks of the caller.
+pub type OpenFile = Box<dyn FnOnce() -> Result<std::fs::File, crate::db::Error> + Send>;
 
 /// Gets the result of one request on the cache thread. It must not block: the GTK side sends the result to the main
 /// context.
@@ -352,6 +373,8 @@ pub struct Thumbs {
     tx: mpsc::Sender<Msg>,
     next: AtomicU64,
     thread: Option<JoinHandle<()>>,
+    previews: Arc<Previews>,
+    count: Arc<Count>,
 }
 
 impl Thumbs {
@@ -373,11 +396,15 @@ impl Thumbs {
         limit: Duration,
     ) -> Result<Self, Error> {
         let store = Store::open(root, cap, limit)?;
+        let previews = Arc::new(Previews::new(&store.dir, root)?);
         let (tx, rx) = mpsc::channel();
+        let count = Arc::<Count>::default();
         let worker = Worker {
             store,
             pool,
             tx: tx.clone(),
+            count: Arc::clone(&count),
+            made: 0,
             flights: HashMap::new(),
             purged: HashSet::new(),
         };
@@ -389,7 +416,19 @@ impl Thumbs {
             tx,
             next: AtomicU64::new(0),
             thread: Some(thread),
+            previews,
+            count,
         })
+    }
+
+    /// The thumbnails that helpers make now. A thumbnail from the cache does not count.
+    pub fn count(&self) -> &Arc<Count> {
+        &self.count
+    }
+
+    /// The stored previews in the same cache folder.
+    pub fn previews(&self) -> &Arc<Previews> {
+        &self.previews
     }
 
     /// Asks for the thumbnail of the file with `sha256`. Never blocks: `callback` gets the result on the cache
@@ -435,6 +474,7 @@ impl Thumbs {
 
     /// The place of the open library. Call it before the first request.
     pub fn set_place(&self, place: Place) {
+        self.previews.set_place(place);
         let _ = self.tx.send(Msg::SetPlace(place));
     }
 
@@ -442,15 +482,17 @@ impl Thumbs {
     /// can have parts of old thumbnails, and a cache that can have thumbnails of the library with other keys
     /// ([`Place`]). Then it makes an empty one. Another cache stays. An error means that the old cache can still be
     /// there. With no cache file, there is nothing to delete, also when the cache is off. Blocks until the cache thread
-    /// did it.
+    /// did it. The stored previews of the library with other keys go too.
     pub fn renew_old(&self, place: Place) -> Result<(), Error> {
+        self.previews.renew(place)?;
         self.ask(|tx| Msg::Renew(place, tx))
     }
 
-    /// VLT-002: deletes the thumbnails and the failed marks of `keys`, and makes the `-wal` empty with
+    /// VLT-002: deletes the stored previews, the thumbnails and the failed marks of `keys`, and makes the `-wal` empty with
     /// `synchronous=FULL`: the cache normally runs with `OFF`. With no cache file, there is nothing to delete. After an
     /// error, a thumbnail can still be there. Blocks until the cache thread did it.
     pub fn purge(&self, keys: Vec<[u8; 32]>) -> Result<(), Error> {
+        self.previews.purge(&keys)?;
         self.ask(|tx| Msg::Purge(keys, tx))
     }
 
@@ -504,12 +546,21 @@ struct Worker<H> {
     store: Store,
     pool: Arc<Pool<H>>,
     tx: mpsc::Sender<Msg>,
+    count: Arc<Count>,
+    /// The jobs that ended since the last time with no job.
+    made: u64,
     flights: HashMap<[u8; 32], Flight<H>>,
     /// The keys that a purge deleted while their job ran. The result of this job does not go into the cache.
     purged: HashSet<[u8; 32]>,
 }
 
-/// Queues the pool job of one key. It sends `Msg::Done` when it ends.
+/// A panic still answers the waiters: the pool catches it, and the flight would wait for ever.
+fn contained<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(Error::new(Kind::Unavailable, "the thumbnail job panicked")))
+}
+
+/// Queues the pool job of one key. It sends `Msg::Done` when it ends. An open of the caller runs in a source job first.
 fn submit<H: Generator + Send + 'static>(
     pool: &Pool<H>,
     tx: &mpsc::Sender<Msg>,
@@ -518,12 +569,21 @@ fn submit<H: Generator + Send + 'static>(
     class: Class,
 ) -> JobHandle<H> {
     let tx = tx.clone();
-    pool.submit_with(class, move |helper: &mut H| {
-        // A panic still answers the waiters: the pool catches it, and the flight would wait for ever.
-        let result = catch_unwind(AssertUnwindSafe(|| generate(helper, source)))
-            .unwrap_or_else(|_| Err(Error::new(Kind::Unavailable, "the thumbnail job panicked")));
-        let _ = tx.send(Msg::Done { sha256, result });
-    })
+    let end = move |result| drop(tx.send(Msg::Done { sha256, result }));
+    let make = {
+        let end = end.clone();
+        move |helper: &mut H, source| end(contained(|| generate(helper, source)))
+    };
+    let Source::Open(_) = source else {
+        return pool.submit_with(class, move |helper| make(helper, source));
+    };
+    // The open can hang. After it, a cancel no longer ends the job, and the flight waits for its result.
+    let open = move || {
+        contained(|| open_source(source))
+            .map_err(|e| end(Err(e)))
+            .ok()
+    };
+    pool.submit_after(class, open, move |helper, fd| make(helper, Source::Fd(fd)))
 }
 
 impl<H: Generator + Send + 'static> Worker<H> {
@@ -581,10 +641,20 @@ impl<H: Generator + Send + 'static> Worker<H> {
                     self.purged.extend(running);
                     let _ = reply.send(self.store.purge(&keys));
                 }
-                Msg::Done { sha256, result } => self.done(sha256, result),
+                Msg::Done { sha256, result } => {
+                    self.made += 1;
+                    self.done(sha256, result);
+                }
                 Msg::Stop => break,
             }
+            let jobs = self.flights.len() as u64;
+            if jobs == 0 {
+                self.made = 0;
+            }
+            self.count
+                .set((jobs > 0).then_some((self.made, Some(self.made + jobs))));
         }
+        self.count.set(None);
         for (_, flight) in self.flights.drain() {
             flight.job.cancel();
             for (_, _, cb) in flight.waiters {
@@ -686,13 +756,17 @@ impl<H: Generator + Send + 'static> Worker<H> {
     }
 }
 
-/// The pool job: opens and checks a path source, asks the helper, checks the JPEG length.
-fn generate(helper: &mut impl Generator, source: Source) -> Result<Thumb, Error> {
+/// Opens and checks the file of a request.
+pub(crate) fn open_source(source: Source) -> Result<OwnedFd, Error> {
     let source_err = |path: &Path, e: &dyn std::fmt::Display| {
         Error::new(Kind::Source, format!("{}: {e}", path.display()))
     };
     let (fd, path, size, mtime_ns) = match source {
         Source::Fd(fd) => (fd, PathBuf::new(), None, 0),
+        Source::Open(open) => {
+            let file = open().map_err(|e| Error::new(Kind::Source, e.to_string()))?;
+            (OwnedFd::from(file), PathBuf::new(), None, 0)
+        }
         Source::Path {
             path,
             size,
@@ -733,11 +807,25 @@ fn generate(helper: &mut impl Generator, source: Source) -> Result<Thumb, Error>
             ));
         }
     }
-    let thumb = helper.thumb(fd.as_fd(), THUMB_EDGE).map_err(|e| match e {
-        GenError::File(e) => Error::new(Kind::Helper, e),
-        GenError::Crash(e) => Error::new(Kind::Crash, e),
-        GenError::Unavailable(e) => Error::new(Kind::Unavailable, e),
-    })?;
+    Ok(fd)
+}
+
+impl From<GenError> for Error {
+    fn from(e: GenError) -> Self {
+        match e {
+            GenError::File(e) => Error::new(Kind::Helper, e),
+            GenError::Crash(e) => Error::new(Kind::Crash, e),
+            GenError::Unavailable(e) => Error::new(Kind::Unavailable, e),
+            GenError::NoHeic => Error::new(Kind::NoHeic, crate::import::NO_HEIC),
+        }
+    }
+}
+
+/// The pool job: opens and checks a path source, asks the helper, checks the JPEG length. A call outside the cache makes a
+/// thumbnail that the cache never gets.
+pub fn generate(helper: &mut impl Generator, source: Source) -> Result<Thumb, Error> {
+    let fd = open_source(source)?;
+    let thumb = helper.thumb(fd.as_fd(), THUMB_EDGE)?;
     if !jpeg_ok(thumb.jpeg.len() as u64) {
         return Err(Error::new(
             Kind::TooLarge,
@@ -1802,10 +1890,13 @@ mod tests {
     fn request_after_the_thread_is_gone_is_closed() {
         let (tx, rx) = mpsc::channel();
         drop(rx);
+        let cache = dir("gone");
         let t = Thumbs {
             tx,
             next: AtomicU64::new(0),
             thread: None,
+            previews: Arc::new(Previews::new(&open_root(&cache).unwrap(), &cache).unwrap()),
+            count: Arc::default(),
         };
         let (got_tx, got_rx) = mpsc::channel();
         t.request(

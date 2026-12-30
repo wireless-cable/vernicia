@@ -1,4 +1,4 @@
-//! Three dependency rules, checked on `cargo tree -e normal --target all`:
+//! Four dependency rules, checked on `cargo tree -e normal --target all`:
 //!
 //! - The view models and the core crates stay free of the widget toolkit (ARC-003): their trees have no gtk4, gdk,
 //!   libadwaita or libshumate package. A prefix match also finds the -sys crates. glib and gio are allowed.
@@ -8,6 +8,7 @@
 //! - No image codec in the UI process (ARC-003, ARC-010): the trees of `vernicia` and `vernicia-core` have no
 //!   codec crate, no helper crate and no test kit. Each media crate of the app (gdk-pixbuf and GStreamer) is in an
 //!   allow list with its reason.
+//! - A build without the feature `vault` has no crate of the store of locked pictures (PKG-005).
 
 use std::process::Command;
 
@@ -22,6 +23,8 @@ const CODECS: &[&str] = &[
     "png",
     "rawler",
     "jxl-oxide",
+    "heifer",
+    "heifer-",
     "kamadak-exif",
     "libheif-rs",
     "libheif-sys",
@@ -35,42 +38,25 @@ const CODECS: &[&str] = &[
 ];
 
 /// The media crates in the UI process: each package of `vernicia` that starts with one of these prefixes must be in
-/// `UI_ALLOWED`. A new GStreamer crate, for example a demuxer, fails the check until it is reviewed.
+/// `UI_ALLOWED`. A GStreamer crate fails the check until it is reviewed.
 const MEDIA: &[&str] = &["gdk-pixbuf", "gst"];
 
 /// The allowed media crates of the UI process, with the reason.
-const UI_ALLOWED: &[(&[&str], &str)] = &[
-    (
-        &["gdk-pixbuf", "gdk-pixbuf-sys"],
-        "a dependency of gtk4 for icons and textures. vernicia never gives it the bytes of a photo",
-    ),
-    (
-        &["gst-plugin-gtk4"],
-        "the video sink: it shows frames that the video helper decoded",
-    ),
-    (
-        &[
-            "gstreamer",
-            "gstreamer-sys",
-            "gstreamer-base",
-            "gstreamer-base-sys",
-            "gstreamer-gl",
-            "gstreamer-gl-sys",
-            "gstreamer-video",
-            "gstreamer-video-sys",
-        ],
-        "the pipeline, frame and GL types of the video sink. The demux and the decode run in the video helper",
-    ),
-];
+const UI_ALLOWED: &[(&[&str], &str)] = &[(
+    &["gdk-pixbuf", "gdk-pixbuf-sys"],
+    "a dependency of gtk4 for icons and textures. vernicia never gives it the bytes of a photo",
+)];
 
 /// The package names in the normal dependency tree of `package`, for each target.
 fn tree(package: &str) -> Vec<String> {
-    tree_to(package, None)
+    tree_to(package, &[])
 }
 
-/// [`tree`] down to `depth` levels: 1 gives the direct dependencies.
-fn tree_to(package: &str, depth: Option<u32>) -> Vec<String> {
-    let depth = depth.map(|d| d.to_string());
+/// Only the direct dependencies.
+const DIRECT: &[&str] = &["--depth", "1"];
+
+/// [`tree`] with more arguments of `cargo tree`.
+fn tree_to(package: &str, args: &[&str]) -> Vec<String> {
     let out = Command::new(env!("CARGO"))
         .args([
             "tree",
@@ -84,7 +70,7 @@ fn tree_to(package: &str, depth: Option<u32>) -> Vec<String> {
             "-p",
             package,
         ])
-        .args(depth.iter().flat_map(|d| ["--depth", d.as_str()]))
+        .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("cannot start cargo");
@@ -146,7 +132,7 @@ fn core_crates_have_no_toolkit_dependency() {
 #[test]
 fn check_finds_the_toolkit_in_the_app() {
     let found = toolkit_deps("vernicia");
-    for f in ["gtk4", "gdk4", "libadwaita", "libshumate"] {
+    for f in ["gtk4", "gdk4", "libadwaita"] {
         assert!(found.iter().any(|l| l == f), "no {f} in {found:?}");
     }
 }
@@ -156,7 +142,7 @@ const HELPER_CLIENT: &[&str] = &["vernicia-platform", "vernicia-proto"];
 
 #[test]
 fn viewmodel_has_no_helper_client() {
-    let direct = tree_to("vernicia-viewmodel", Some(1));
+    let direct = tree_to("vernicia-viewmodel", DIRECT);
     assert_eq!(matching(&direct, &[], HELPER_CLIENT), Vec::<String>::new());
     let all = tree("vernicia-viewmodel");
     assert!(!all.iter().any(|n| n == "vernicia-platform"), "{all:?}");
@@ -165,7 +151,7 @@ fn viewmodel_has_no_helper_client() {
 /// The control: the same checks find the helper client in the app.
 #[test]
 fn check_finds_the_helper_client_in_the_app() {
-    let direct = tree_to("vernicia", Some(1));
+    let direct = tree_to("vernicia", DIRECT);
     assert_eq!(matching(&direct, &[], HELPER_CLIENT), HELPER_CLIENT);
     assert!(tree("vernicia").iter().any(|n| n == "vernicia-platform"));
 }
@@ -184,7 +170,7 @@ fn check_finds_the_codecs_in_the_helper() {
     for c in [
         "image",
         "png",
-        "libheif-rs",
+        "rawler",
         "vernicia-decode",
         "vernicia-helper",
     ] {
@@ -209,14 +195,36 @@ fn ui_media_crates_are_allowed() {
     assert_eq!(media_not_allowed(&tree("vernicia")), Vec::<String>::new());
 }
 
-/// The control: the media check finds the video sink in the app, and refuses a crate that is not in the list.
+/// The control: the media check finds the image library of GTK in the app, and refuses a crate that is not in the list.
 #[test]
 fn check_finds_media_crates() {
     assert!(
         matching(&tree("vernicia"), MEDIA, &[])
             .iter()
-            .any(|n| n == "gst-plugin-gtk4")
+            .any(|n| n == "gdk-pixbuf")
     );
-    let demux = vec!["gstreamer-pbutils".to_owned()];
-    assert_eq!(media_not_allowed(&demux), demux);
+    let video = vec!["gstreamer".to_owned()];
+    assert_eq!(media_not_allowed(&video), video);
+}
+
+/// The crates that only the store of locked pictures needs.
+const STORE: &[&str] = &["age", "age-core", "hpke", "ml-kem", "scrypt", "zeroize"];
+
+/// PKG-005. The control: the normal tree has each of these crates.
+#[test]
+fn a_build_without_the_store_has_no_encryption_crate() {
+    let small = tree_to("vernicia", &["--no-default-features"]);
+    assert_eq!(matching(&small, &[], STORE), Vec::<String>::new());
+    assert_eq!(matching(&tree("vernicia"), &[], STORE), STORE);
+}
+
+/// MED-020: HEVC has patents, so a distribution can build the helper without its decoder. AVIF stays. The control: the
+/// normal tree has the decoder.
+#[test]
+fn a_build_without_heic_has_no_hevc_decoder() {
+    const HEVC: &[&str] = &["heifer-hevc-dec"];
+    let small = tree_to("vernicia-helper", &["--no-default-features"]);
+    assert_eq!(matching(&small, &[], HEVC), Vec::<String>::new());
+    assert_eq!(matching(&small, &[], &["heifer-av1-dec"]).len(), 1);
+    assert_eq!(matching(&tree("vernicia-helper"), &[], HEVC), HEVC);
 }

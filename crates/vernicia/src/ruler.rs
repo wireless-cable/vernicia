@@ -214,6 +214,9 @@ mod imp {
         /// 0 at rest, 1 with the full axis.
         open: Cell<f64>,
         change: OnceCell<adw::TimedAnimation>,
+        /// The pixels at the top that the row of the library covers, and the full height of this row.
+        pub cover: Cell<f64>,
+        pub inset: Cell<f64>,
     }
 
     #[glib::object_subclass]
@@ -263,8 +266,14 @@ mod imp {
             let open = self.open.get();
             snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, width, height));
             if open < 1.0 {
+                let cover = self.cover.get() as f32;
                 snapshot.push_opacity(1.0 - open);
+                snapshot.push_clip(&graphene::Rect::new(0.0, cover, width, height - cover));
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(0.0, cover));
                 self.draw_rest(snapshot, &ruler);
+                snapshot.restore();
+                snapshot.pop();
                 snapshot.pop();
             }
             if let Some((axis, marks)) = self.axis.borrow().as_ref() {
@@ -390,8 +399,9 @@ mod imp {
                 (y, end, i % 2 == 1, None)
             });
             self.draw_ground(snapshot, 0.0, bands);
-            let (top, bottom) = (axis.y_at(ruler.value), axis.y_at(ruler.value + ruler.page));
-            let (y, view) = (place(top) - 1.0, ((bottom - top) as f32).max(3.0));
+            // Its first and its last line are at the lines of the dates there.
+            let (top, bottom) = axis.shown(ruler.value, ruler.page);
+            let (y, view) = (place(top).round(), ((bottom - top) as f32 + 1.0).max(3.0));
             let line = |y, height| graphene::Rect::new(0.0, y, width, height);
             snapshot.append_color(&self.weak(0.35), &line(y, view));
             // The fill alone has little contrast.
@@ -403,7 +413,8 @@ mod imp {
             }
             let ((up, down), color) = (axis.more(), self.color(Ink::Text));
             if up {
-                self.draw(snapshot, MORE, Font::Bold, None, 0.0, color);
+                let y = self.inset.get() as f32;
+                self.draw(snapshot, MORE, Font::Bold, None, y, color);
             }
             if down {
                 let y = height - self.line();
@@ -790,7 +801,8 @@ impl Ruler {
     pub fn press(&self, y: f64) -> bool {
         let (imp, line) = (self.imp(), f64::from(self.imp().line()));
         // The first and the last line are for the marks of the parts out of the axis, and a label needs a line.
-        let ends = (line.min(y), (f64::from(self.height()) - 2.0 * line).max(y));
+        let first = line + imp.inset.get();
+        let ends = (first.min(y), (f64::from(self.height()) - 2.0 * line).max(y));
         let axis = imp.model.borrow().as_ref().and_then(|m| m.axis(y, ends));
         let Some((axis, marks)) = axis else {
             return false;
@@ -799,6 +811,13 @@ impl Ruler {
         imp.axis.replace(Some((axis, marks)));
         imp.change(true);
         true
+    }
+
+    /// The row of the library covers `cover` pixels at the top, and it has the height `inset`.
+    pub fn set_cover(&self, cover: f64, inset: f64) {
+        self.imp().cover.set(cover);
+        self.imp().inset.set(inset);
+        self.queue_draw();
     }
 
     /// Changes back to the dates of the rows.

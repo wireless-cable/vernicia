@@ -223,6 +223,41 @@ pub fn damaged(good: &[u8]) -> [(&'static str, Vec<u8>); 3] {
     ]
 }
 
+/// The HEIC and AVIF files that `tools/heif-fixtures.py` makes, with their names. They are hexadecimal text in the
+/// repository, because the check of the public export reads only text.
+///
+/// `photo.*`, `alpha.*`, `ten-bit`, `p3`, `limited`, `flipped` and `two` hold four colour quadrants, 96 x 64 as stored.
+/// `photo.*` has a turn of 90 degrees in the container and also in its EXIF block. `grid*` holds a gradient of 300 x 200
+/// in tiles of 64 x 64, also `mirror-grid`. The one of `grid-pq` is brighter in each row of tiles. `mixed*` holds AV1 and
+/// HEVC data, and its primary item or first tile is AV1. In `stale-size`, the data of the grid looks like a colour box.
+pub fn heif_files() -> Vec<(&'static str, Vec<u8>)> {
+    let digit = |b: u8| (b as char).to_digit(16).expect("a hexadecimal digit") as u8;
+    (include_str!("../fixtures/heif.txt").lines())
+        .map(|line| {
+            let (name, hex) = line.split_once(' ').expect("a name and the bytes");
+            let pairs = hex.as_bytes().as_chunks::<2>().0;
+            (
+                name,
+                pairs
+                    .iter()
+                    .map(|&[a, b]| digit(a) << 4 | digit(b))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The bytes of a file of [`heif_files`].
+pub fn heif(name: &str) -> Vec<u8> {
+    let mut all = heif_files().into_iter();
+    all.find(|f| f.0 == name).expect("a file of `heif_files`").1
+}
+
+/// The HEIC and AVIF sample folder of `VERNICIA_SAMPLES_HEIF`, with the rules of [`samples`].
+pub fn samples_heif() -> Option<PathBuf> {
+    sample_dir("VERNICIA_SAMPLES_HEIF")
+}
+
 /// The TIFF structure of the EXIF APP1 segment, without the `Exif\0\0` prefix. Empty when `exif` has no field.
 pub fn exif_tiff(exif: &Exif) -> Vec<u8> {
     let field = |tag, value| Field {
@@ -397,6 +432,173 @@ pub fn mp4(boxes: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
         out.extend_from_slice(payload);
     }
     out
+}
+
+/// The values of [`video_bytes`]. The file has the boxes of a real video and no picture data.
+#[derive(Clone, Debug)]
+pub struct VideoSpec<'a> {
+    /// The main brand, for example `isom`, `qt  ` or `3gp4`.
+    pub brand: &'a [u8; 4],
+    /// The size of the stored pictures.
+    pub size: (u16, u16),
+    /// The turn to the right for the display: 0, 90, 180 or 270.
+    pub turn: u16,
+    /// The time of the file header in seconds since 1970. `None` writes 0, for a clock that was not set.
+    pub utc: Option<i64>,
+    pub duration_ms: u32,
+    pub codec: &'a [u8; 4],
+    /// The Apple names and texts in `meta`.
+    pub apple: &'a [(&'a str, &'a str)],
+    /// The boxes in `udta`.
+    pub udta: &'a [u8],
+    /// Header boxes of version 1, with times and lengths of 8 bytes, and an `mdat` with a size of 8 bytes.
+    pub wide: bool,
+    /// The index comes after the picture data.
+    pub index_last: bool,
+}
+
+impl Default for VideoSpec<'_> {
+    fn default() -> Self {
+        Self {
+            brand: b"isom",
+            size: (1920, 1080),
+            turn: 0,
+            utc: None,
+            duration_ms: 83_400,
+            codec: b"avc1",
+            apple: &[],
+            udta: &[],
+            wide: false,
+            index_last: false,
+        }
+    }
+}
+
+/// An MP4, MOV or 3GP file with the values of `v`.
+pub fn video_bytes(v: &VideoSpec) -> Vec<u8> {
+    let time = v.utc.map_or(0, |t| (t + 2_082_844_800) as u64);
+    let num = |n: u64| match v.wide {
+        true => n.to_be_bytes().to_vec(),
+        false => (n as u32).to_be_bytes().to_vec(),
+    };
+    let version = [u8::from(v.wide), 0, 0, 0];
+    let turn: [i32; 4] = match v.turn {
+        90 => [0, 1, -1, 0],
+        180 => [-1, 0, 0, -1],
+        270 => [0, -1, 1, 0],
+        _ => [1, 0, 0, 1],
+    };
+    let [a, b, c, d] = turn.map(|n| n << 16);
+    let matrix = [a, b, 0, c, d, 0, 0, 0, 1 << 30]
+        .map(i32::to_be_bytes)
+        .concat();
+    let head = |scale: u32| {
+        let len = u64::from(v.duration_ms) * u64::from(scale) / 1000;
+        [
+            &version[..],
+            &num(time),
+            &num(time),
+            &scale.to_be_bytes(),
+            &num(len),
+        ]
+        .concat()
+    };
+    let mvhd = [&head(1000)[..], &[0; 16], &matrix, &[0; 28]].concat();
+    let len = num(v.duration_ms.into());
+    let shown = [v.size.0, v.size.1]
+        .map(|n| (u32::from(n) << 16).to_be_bytes())
+        .concat();
+    let tkhd = [
+        &version[..],
+        &num(time),
+        &num(time),
+        &[0, 0, 0, 1, 0, 0, 0, 0],
+        &len,
+        &[0; 16],
+        &matrix,
+        &shown,
+    ]
+    .concat();
+    let entry = [
+        &[0; 24][..],
+        &v.size.0.to_be_bytes(),
+        &v.size.1.to_be_bytes(),
+        &[0; 50],
+    ]
+    .concat();
+    let stsd = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &mp4(&[(v.codec, &entry)])].concat();
+    let stbl = mp4(&[(b"stsd", &stsd)]);
+    let minf = mp4(&[(b"stbl", &stbl)]);
+    let hdlr = |kind: &[u8]| [&[0; 8][..], kind, &[0; 13]].concat();
+    let track = |kind: &[u8], tkhd: &[u8], minf: &[u8]| {
+        let mdhd = [&head(30_000)[..], &[0; 4]].concat();
+        let mdia = mp4(&[(b"mdhd", &mdhd), (b"hdlr", &hdlr(kind)), (b"minf", minf)]);
+        mp4(&[(b"tkhd", tkhd), (b"mdia", &mdia)])
+    };
+    // The sound comes first, as in the files of some cameras.
+    let mut moov = mp4(&[
+        (b"mvhd", &mvhd),
+        (b"trak", &track(b"soun", &tkhd, &[])),
+        (b"trak", &track(b"vide", &tkhd, &minf)),
+        (b"udta", v.udta),
+    ]);
+    if !v.apple.is_empty() {
+        let mut keys = (v.apple.len() as u64).to_be_bytes().to_vec();
+        let mut list = Vec::new();
+        for (i, (name, text)) in (1u32..).zip(v.apple) {
+            keys.extend(mp4(&[(b"mdta", name.as_bytes())]));
+            let data = [&[0, 0, 0, 1, 0, 0, 0, 0], text.as_bytes()].concat();
+            list.extend(mp4(&[(&i.to_be_bytes(), &mp4(&[(b"data", &data)]))]));
+        }
+        let meta = mp4(&[
+            (b"hdlr", &hdlr(b"mdta")),
+            (b"keys", &keys),
+            (b"ilst", &list),
+        ]);
+        moov.extend(mp4(&[(b"meta", &meta)]));
+    }
+    let moov = mp4(&[(b"moov", &moov)]);
+    let ftyp = mp4(&[(b"ftyp", &[&v.brand[..], &[0; 4], v.brand].concat())]);
+    let mdat = match v.wide {
+        true => [
+            &[0, 0, 0, 1][..],
+            b"mdat",
+            &80u64.to_be_bytes(),
+            &[0x55; 64],
+        ]
+        .concat(),
+        false => mp4(&[(b"mdat", &[0x55; 64])]),
+    };
+    match v.index_last {
+        true => [ftyp, mdat, moov].concat(),
+        false => [ftyp, moov, mdat].concat(),
+    }
+}
+
+/// The box `©xyz` or `©day` of the user data, with `kind` as `xyz` or `day`.
+pub fn udta_text(kind: &[u8; 3], text: &str) -> Vec<u8> {
+    let payload = [
+        &(text.len() as u16).to_be_bytes()[..],
+        &[0x15, 0xc7],
+        text.as_bytes(),
+    ]
+    .concat();
+    mp4(&[(&[0xa9, kind[0], kind[1], kind[2]], &payload)])
+}
+
+/// The 3GP box `loci` with the name of a place.
+pub fn loci(name: &str, lat: f64, lon: f64) -> Vec<u8> {
+    let n = |deg: f64| ((deg * 65536.0) as i32).to_be_bytes();
+    let v = [
+        &[0, 0, 0, 0, 0x15, 0xc7][..],
+        name.as_bytes(),
+        &[0, 0],
+        &n(lon),
+        &n(lat),
+        &[0; 4],
+        b"earth\0\0",
+    ];
+    mp4(&[(b"loci", &v.concat())])
 }
 
 /// The JPEG `still` with `xmp` in an APP1 segment after its other APPn segments, then `video` and `trailer`.

@@ -22,6 +22,28 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.wireless_cable.Vernicia.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The photo grid with its date ruler</caption>
+      <image>https://raw.githubusercontent.com/wireless-cable/vernicia/v0.2.0/docs/screenshots/grid.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>The pictures of a burst series, with the choice of the main picture</caption>
+      <image>https://raw.githubusercontent.com/wireless-cable/vernicia/v0.2.0/docs/screenshots/series.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>A photo with its file details</caption>
+      <image>https://raw.githubusercontent.com/wireless-cable/vernicia/v0.2.0/docs/screenshots/viewer.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>A photo in fullscreen</caption>
+      <image>https://raw.githubusercontent.com/wireless-cable/vernicia/v0.2.0/docs/screenshots/fullscreen.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>The settings of the view</caption>
+      <image>https://raw.githubusercontent.com/wireless-cable/vernicia/v0.2.0/docs/screenshots/view-settings.webp</image>
+    </screenshot>
+  </screenshots>
   <icon type="stock">io.github.wireless_cable.Vernicia</icon>
   <categories>
     <category>Graphics</category>
@@ -38,6 +60,27 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-30">
+      <description>
+        <p>Fullscreen, zoom, RAW and HEIC photos, burst series, and the trash of the desktop.</p>
+        <ul>
+          <li>Fullscreen with a slideshow. A double click, F or F11 opens it. Fullscreen also has buttons for the next and the previous photo.</li>
+          <li>Zoom with the wheel, with two fingers or with a slider. vernicia loads the next photos before you need them.</li>
+          <li>HEIC, DNG and most other RAW photos. A RAW file and its JPEG are one photo.</li>
+          <li>The viewer goes through a burst series or the versions of a photo. You choose the main picture of a series.</li>
+          <li>Single shots that you take one after another are no burst series. You can split a series, or make one of the pictures that you select.</li>
+          <li>Pictures in the grid from 50 % to 400 % of the usual size, with a slider or with Ctrl and the wheel.</li>
+          <li>Dots and numbers on the pictures: not looked at, changed, series, versions, RAW. You can show only the new photos.</li>
+          <li>File details in cards, and a menu on each picture with the right mouse button or a long press.</li>
+          <li>Delete moves photos to the trash of the desktop. A new page shows this trash. There you restore, import or delete for good.</li>
+          <li>The page Events shows the last 20 imports.</li>
+          <li>Drag photos to another program, or show them on a device with the optional program sjurygg.</li>
+          <li>The report of an import has pictures. The bar at the bottom shows the current work.</li>
+          <li>The first start proposes the pictures folder of your desktop.</li>
+          <li>vernicia needs GTK 4.18 and libadwaita 1.7. The library database gets a new version, and vernicia makes a backup first. Version 0.1.2 cannot open the library after that.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-25">
       <description>
         <p>Fixes for Delete and Undo, and a new look of the photo grid.</p>

@@ -14,10 +14,6 @@ vernicia-platform.workspace = true
 gtk4.workspace = true
 glib-unix.workspace = true
 libadwaita.workspace = true
-libshumate.workspace = true
-soup3.workspace = true
-gstreamer.workspace = true
-gst-plugin-gtk4.workspace = true
 atspi = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -27,13 +23,17 @@ vernicia-testkit.workspace = true
 sha2.workspace = true
 
 [features]
+default = ["vault"]
+# The code of the locked pictures. Without it, the program has no store and no encryption crate, and it refuses a library
+# with a lock or an unlock that did not end.
+vault = ["vernicia-core/vault", "vernicia-viewmodel/vault"]
 # The tests of tools/test-it.sh: no route, private HOME.
 it = []
 # The AT-SPI tests of tools/test-ui.sh. They need a private session bus and a virtual X server.
-uitest = ["dep:atspi", "locked-pictures"]
+uitest = ["dep:atspi", "locked-pictures", "vernicia-core/it"]
 # The commands of the locked pictures (section 21 of the requirements). It is off until a run on a real
 # desktop showed that the view closes at each signal.
-locked-pictures = []
+locked-pictures = ["vault"]
 # The measuring hook of tools/test-perf.sh (src/perf.rs). It is off in each release build.
 perf = []
 

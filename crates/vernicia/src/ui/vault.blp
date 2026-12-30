@@ -576,6 +576,15 @@ Box locked_top {
 
 // The main menu of the locked view. The other commands do not work in it.
 menu locked_menu {
+  // Only with the program sjurygg.
+  section {
+    item {
+      label: _("Cast to Device");
+      action: "win.cast";
+      hidden-when: "action-missing";
+    }
+  }
+
   section {
     item {
       label: _("Unlock for Good…");
@@ -589,6 +598,42 @@ menu locked_menu {
   }
 
   section {
+    item {
+      label: _("Lock Again");
+      action: "win.close-locked-pictures";
+    }
+  }
+}
+
+// The menu on the pictures of the locked view (VIEW-015).
+menu locked_grid_menu {
+  section {
+    item {
+      label: _("Open");
+      action: "grid.open";
+    }
+
+    // Only with two or more selected pictures.
+    item {
+      label: _("Slideshow");
+      action: "win.slideshow";
+      hidden-when: "action-disabled";
+    }
+
+    // Only with the program sjurygg.
+    item {
+      label: _("Cast to Device");
+      action: "win.cast";
+      hidden-when: "action-missing";
+    }
+  }
+
+  section {
+    item {
+      label: _("Unlock for Good…");
+      action: "win.unlock-for-good";
+    }
+
     item {
       label: _("Lock Again");
       action: "win.close-locked-pictures";

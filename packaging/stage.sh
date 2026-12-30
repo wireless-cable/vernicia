@@ -4,12 +4,11 @@
 # of the installed files of a system package. The Flatpak manifest has its own list. It needs no network and no .git
 # folder.
 #
-# Build the programs with the default features only, never with --all-features or --features it: the features it, uitest
-# and perf add test hooks.
+# Build the programs with the default features, or with --no-default-features (DEVELOPING.md, section Packaging). Never
+# use --all-features or --features it: the features it, uitest and perf add test hooks.
 #
 # vernicia starts vernicia-helper from the folder of its own program, so both go into one folder.
-# vernicia-helper-heif and vernicia-helper-video are not in the list: they have no function yet, and vernicia does not
-# start them.
+# vernicia-helper-video is not in the list: it has no function yet, and vernicia does not start it.
 set -eu
 dest="${1:?usage: stage.sh DESTDIR [BINDIR]}"
 bins="${2:-target/release}"

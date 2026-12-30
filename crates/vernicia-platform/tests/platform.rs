@@ -11,8 +11,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 use vernicia_platform::channel::{Channel, ChannelError, Helper, MAX_FDS};
+use vernicia_platform::helper::MAX_THREADS;
 use vernicia_platform::outbuf::{OutBuf, OutMap, SEALS, SealError};
 use vernicia_platform::sandbox::{self, Applied, Policy};
 use vernicia_proto::{
@@ -23,7 +25,10 @@ const POLICY: Policy = Policy {
     address_space: 4 << 30,
     open_files: 256,
     read_dirs: &[],
+    threads: 1,
 };
+/// The threads of a child with threads, with its main thread.
+const THREADS: u8 = MAX_THREADS;
 const SIGSYS: i32 = 31;
 const SIGXFSZ: i32 = 25;
 const SIGKILL: i32 = 9;
@@ -38,7 +43,7 @@ type Test = (&'static str, fn() -> TestResult);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("child") {
-        child(&args[1..]);
+        child(args.leak()[1..].iter().map(String::as_str).collect());
         std::process::exit(0);
     }
     let tests: &[Test] = &[
@@ -51,11 +56,18 @@ fn main() {
         ("layer_landlock_read_dirs", layer_landlock_read_dirs),
         ("layer_rlimits_no_file_write", layer_rlimits_no_file_write),
         ("layer_seccomp_no_socket", layer_seccomp_no_socket),
+        ("layer_seccomp_refuses_a_read", layer_seccomp_refuses_a_read),
         ("layer_net_namespace", layer_net_namespace),
         ("layer_cleared_env", layer_cleared_env),
         ("apply_refuses_threads", apply_refuses_threads),
         ("clear_env_refuses_threads", clear_env_refuses_threads),
         ("apply_refuses_open_fd", apply_refuses_open_fd),
+        (
+            "each_thread_is_in_the_sandbox",
+            each_thread_is_in_the_sandbox,
+        ),
+        ("each_thread_has_landlock", each_thread_has_landlock),
+        ("apply_counts_the_threads", apply_counts_the_threads),
         ("all_layers_noop", all_layers_noop),
         ("fcntl_setown_attack", fcntl_setown_attack),
         ("apply_not_dumpable", apply_not_dumpable),
@@ -133,7 +145,12 @@ fn outcome(o: &Output) -> String {
 /// Runs `op` in a sandboxed child (`layers`) and in a control child with no layer. The control must succeed and
 /// the sandboxed try must end as `want`.
 fn sandboxed_fails(layers: &str, op: &[&str], want: &str) -> TestResult {
-    let mut control = vec!["try", "none"];
+    thread_fails(layers, "none", op, want)
+}
+
+/// As [`sandboxed_fails`], with the layers of the control.
+fn thread_fails(layers: &str, free: &str, op: &[&str], want: &str) -> TestResult {
+    let mut control = vec!["try", free];
     control.extend(op);
     let got = outcome(&run_child(&control));
     if got != "SUCCEEDED" {
@@ -254,6 +271,26 @@ fn layer_seccomp_no_socket() -> TestResult {
     sandboxed_fails("seccomp", &["connect", &port], &format!("signal {SIGSYS}"))
 }
 
+/// With no Landlock, seccomp alone stops a read: EACCES and no kill. An open for a write is a kill. The count of the CPUs
+/// works in the full sandbox, in the main thread and in the last thread of the pool, and the question for the CPUs of
+/// another process is a kill.
+fn layer_seccomp_refuses_a_read() -> TestResult {
+    let path = tmp("seccomp-read");
+    std::fs::write(&path, b"x").unwrap();
+    let path = path.to_str().unwrap();
+    let kill = format!("signal {SIGSYS}");
+    sandboxed_fails("seccomp", &["open-read", path], "FAILED: Permission denied")?;
+    sandboxed_fails("seccomp", &["open-write", path], &kill)?;
+    sandboxed_fails("all", &["cpus-of-pid"], &kill)?;
+    for layers in ["seccomp", "all", "threads:0", "threads:7"] {
+        let got = outcome(&run_child(&["try", layers, "cpus"]));
+        if got != "SUCCEEDED" {
+            return Err(format!("{layers} cpus: {got}"));
+        }
+    }
+    Ok(())
+}
+
 /// Best effort: the result goes into the output either way.
 fn layer_net_namespace() -> TestResult {
     let (_l, port) = listener();
@@ -293,6 +330,89 @@ fn apply_refuses_threads() -> TestResult {
         Ok(())
     } else {
         Err(format!("threaded: {got}, control: {control}"))
+    }
+}
+
+/// The probes of the sandbox in each thread of a helper with `THREADS` threads, 0 is the main thread. Also a new process,
+/// a new thread and a process in new namespaces. The control is the same probe in the same thread with no layer.
+fn each_thread_is_in_the_sandbox() -> TestResult {
+    let (_l, port) = listener();
+    let path = tmp("thread-write");
+    let path = path.to_str().unwrap();
+    let sigsys = format!("signal {SIGSYS}");
+    for k in 0..THREADS {
+        let fails = |op: &[&str], want: &str| {
+            thread_fails(&format!("threads:{k}"), &format!("free:{k}"), op, want)
+        };
+        fails(&["connect", &port], &sigsys)?;
+        fails(&["open-write", path], &sigsys)?;
+        fails(&["execve"], &sigsys)?;
+        fails(&["file-write", path], &format!("signal {SIGXFSZ}"))?;
+        fails(&["fork"], &sigsys)?;
+        fails(&["thread"], &sigsys)?;
+        let namespace = ["fork-namespace"];
+        let control = outcome(&run_child(&["try", &format!("free:{k}"), namespace[0]]));
+        if control == "SUCCEEDED" {
+            fails(&namespace, &sigsys)?;
+        } else {
+            println!("  no user namespace here: {control}");
+        }
+        // The layers let the threads work.
+        let got = outcome(&run_child(&["try", &format!("threads:{k}"), "noop"]));
+        if got != "SUCCEEDED" {
+            return Err(format!("noop in thread {k}: {got}"));
+        }
+    }
+    Ok(())
+}
+
+/// A thread with no Landlock is the risk of a helper with threads: Landlock restricts only the thread that asks for it.
+/// `apply` starts the threads after Landlock, so each one inherits it. The probe uses a policy with a read folder, because
+/// its seccomp filter lets a read open reach Landlock. Control: threads that start before Landlock can open the file.
+fn each_thread_has_landlock() -> TestResult {
+    let dir = tmp("thread-plugins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let inside = dir.join("lib.so");
+    let outside = tmp("thread-outside");
+    for f in [&inside, &outside] {
+        std::fs::write(f, b"x").unwrap();
+    }
+    let (inside, outside) = (inside.to_str().unwrap(), outside.to_str().unwrap());
+    for k in 0..THREADS {
+        let video = format!("video-threads:{k}:{}", dir.display());
+        let got = outcome(&run_child(&["try", &video, "open-read", inside]));
+        if got != "SUCCEEDED" {
+            return Err(format!("read inside: {got}"));
+        }
+        let op = ["open-read", outside];
+        let control = match k {
+            0 => "free:0".into(),
+            k => format!("late-landlock:{k}"),
+        };
+        thread_fails(&video, &control, &op, "FAILED: Permission denied")?;
+    }
+    Ok(())
+}
+
+/// Fail closed: a start that gives another count of threads than the policy, or that fails, gives no helper. The same is
+/// true when one thread cannot get the seccomp filter.
+fn apply_counts_the_threads() -> TestResult {
+    for (spec, want) in [
+        ("start:6", "Threads(7)"),
+        ("start:8", "Threads(9)"),
+        ("start:fails", "Check"),
+        ("own-filter", "failed: [(Seccomp, "),
+        ("own-filter", "ThreadSync("),
+    ] {
+        let got = outcome(&run_child(&["try", spec, "noop"]));
+        if !got.starts_with("FAILED layers") || !got.contains(want) {
+            return Err(format!("{spec}: {got}"));
+        }
+    }
+    let control = outcome(&run_child(&["try", "start:7", "noop"]));
+    match control == "SUCCEEDED" {
+        true => Ok(()),
+        false => Err(format!("control: {control}")),
     }
 }
 
@@ -679,6 +799,7 @@ fn hello_reply(applied: Applied) -> Vec<u8> {
             role: Role::Image,
             layers: Bounded::new(applied.layers).unwrap(),
             landlock_abi: applied.landlock_abi,
+            threads: applied.threads,
         })),
     })
     .unwrap()
@@ -686,10 +807,9 @@ fn hello_reply(applied: Applied) -> Vec<u8> {
 
 // ---- Child side ----
 
-fn child(args: &[String]) {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+fn child(args: Vec<&'static str>) {
     match args.as_slice() {
-        ["try", layers, op @ ..] => try_op(layers, op),
+        ["try", layers, op @ ..] => try_op(layers, op.to_vec()),
         ["helper", case] => helper(case),
         ["victim"] => loop {
             std::thread::park();
@@ -698,11 +818,96 @@ fn child(args: &[String]) {
     }
 }
 
-fn layers(spec: &str) -> Result<(), String> {
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Starts `n` threads that run each job that they get. Returns when each one is ready.
+fn start(n: u8) -> Vec<mpsc::Sender<Job>> {
+    let one = |_| {
+        let (tx, jobs) = mpsc::channel::<Job>();
+        std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
+        run_on(&tx, || ());
+        tx
+    };
+    (0..n).map(one).collect()
+}
+
+/// Runs `f` on the thread of `tx`, and waits for its end.
+fn run_on(tx: &mpsc::Sender<Job>, f: impl FnOnce() + Send + 'static) {
+    let (done, end) = mpsc::channel();
+    tx.send(Box::new(move || {
+        f();
+        done.send(()).unwrap();
+    }))
+    .unwrap();
+    end.recv().unwrap();
+}
+
+/// Applies the layers of `spec`. Gives the thread that runs the probe, or `None` for the main thread.
+fn layers(spec: &str) -> Result<Option<mpsc::Sender<Job>>, String> {
     let e = |e: std::io::Error| e.to_string();
+    // Applies all layers with `n` new threads, for a policy with `THREADS` threads.
+    let apply = |n: Result<u8, std::num::ParseIntError>, read_dirs: &[&Path]| {
+        let policy = Policy {
+            threads: THREADS,
+            read_dirs,
+            ..POLICY
+        };
+        let mut threads = vec![];
+        sandbox::apply(&policy, || {
+            threads = start(n.map_err(std::io::Error::other)?);
+            Ok(())
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        Ok::<_, String>(threads)
+    };
+    // The thread `k` of a spec: 0 is the main thread.
+    let pick = |mut t: Vec<mpsc::Sender<Job>>, k: &str| match k.parse::<usize>().unwrap() {
+        0 => None,
+        k => Some(t.swap_remove(k - 1)),
+    };
+    match spec.split_once(':').unwrap_or((spec, "")) {
+        ("threads", k) => return Ok(pick(apply(Ok(THREADS - 1), &[])?, k)),
+        ("video-threads", rest) => {
+            let (k, dir) = rest.split_once(':').unwrap();
+            return Ok(pick(apply(Ok(THREADS - 1), &[Path::new(dir)])?, k));
+        }
+        ("free", k) => return Ok(pick(start(THREADS - 1), k)),
+        ("late-landlock", k) => {
+            let threads = start(THREADS - 1);
+            sandbox::no_new_privs()
+                .and_then(|()| sandbox::landlock(&[]))
+                .map_err(e)?;
+            return Ok(pick(threads, k));
+        }
+        ("start", n) => return Ok(pick(apply(n.parse(), &[])?, "0")),
+        // One of the new threads has a filter of its own, so it cannot get the filter of the others.
+        ("own-filter", _) => {
+            let policy = Policy {
+                threads: 2,
+                ..POLICY
+            };
+            let mut threads = vec![];
+            sandbox::apply(&policy, || {
+                threads = start(1);
+                run_on(&threads[0], || {
+                    // SECCOMP_RET_ALLOW for each call.
+                    let allow = seccompiler::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: 0x7fff_0000,
+                    };
+                    seccompiler::apply_filter(&[allow]).unwrap();
+                });
+                Ok(())
+            })
+            .map_err(|e| format!("{e:?}"))?;
+        }
+        _ => {}
+    }
     match spec {
         "none" => {}
-        "all" => drop(sandbox::apply(&POLICY).map_err(|e| format!("{e:?}"))?),
+        "all" => drop(sandbox::apply(&POLICY, || Ok(())).map_err(|e| format!("{e:?}"))?),
         "landlock" => drop(sandbox::landlock(&[]).map_err(e)?),
         // No core file and no journal entry for the SIGXFSZ of this child.
         "rlimits" => sandbox::rlimits(POLICY.address_space, POLICY.open_files)
@@ -721,7 +926,7 @@ fn layers(spec: &str) -> Result<(), String> {
                     std::thread::park();
                 }
             });
-            drop(sandbox::apply(&POLICY).map_err(|e| format!("{e:?}"))?);
+            drop(sandbox::apply(&POLICY, || Ok(())).map_err(|e| format!("{e:?}"))?);
         }
         "threaded-env" => {
             std::thread::spawn(|| {
@@ -737,7 +942,7 @@ fn layers(spec: &str) -> Result<(), String> {
                 File::open("/dev/null").map_err(e)?,
                 File::open("/dev/null").map_err(e)?,
             ];
-            let r = sandbox::apply(&POLICY).map_err(|e| format!("{e:?}"));
+            let r = sandbox::apply(&POLICY, || Ok(())).map_err(|e| format!("{e:?}"));
             drop(fds);
             drop(r?);
         }
@@ -749,28 +954,43 @@ fn layers(spec: &str) -> Result<(), String> {
                 read_dirs: &[dir],
                 ..POLICY
             };
-            sandbox::apply(&policy).map_err(|e| format!("{e:?}"))?;
+            sandbox::apply(&policy, || Ok(())).map_err(|e| format!("{e:?}"))?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-fn try_op(spec: &str, op: &[&str]) {
+fn try_op(spec: &str, op: Vec<&'static str>) {
     // Opened before the layers: a write needs no path access.
-    let mut pre = match op {
+    let mut pre = match op.as_slice() {
         ["file-write", path] => Some(File::create(path).unwrap()),
         _ => None,
     };
-    let pair = match op {
+    let pair = match op.as_slice() {
         ["setown", _] => Some(Channel::pair().unwrap()),
         _ => None,
     };
-    match layers(spec) {
-        Ok(()) => {}
+    let thread = match layers(spec) {
+        Ok(t) => t,
         Err(e) if e.starts_with("SKIP") => return println!("{e}"),
         Err(e) => return println!("FAILED layers: {e}"),
+    };
+    let run = move || match probe(&op, pre.as_mut(), pair) {
+        Ok(()) => println!("SUCCEEDED"),
+        Err(e) => println!("FAILED: {e}"),
+    };
+    match thread {
+        Some(t) => run_on(&t, run),
+        None => run(),
     }
-    let result: std::io::Result<()> = match op {
+}
+
+fn probe(
+    op: &[&str],
+    pre: Option<&mut File>,
+    pair: Option<(Channel, OwnedFd)>,
+) -> std::io::Result<()> {
+    match op {
         ["connect", port] => TcpStream::connect(format!("127.0.0.1:{port}")).map(drop),
         ["open-write", path] => OpenOptions::new()
             .write(true)
@@ -779,8 +999,18 @@ fn try_op(spec: &str, op: &[&str]) {
             .open(path)
             .map(drop),
         ["open-read", path] => File::open(path).map(drop),
-        ["file-write", _] => pre.as_mut().unwrap().write_all(b"x"),
+        ["file-write", _] => pre.unwrap().write_all(b"x"),
         ["execve"] => exec_echo(),
+        ["fork"] => clone_process(0),
+        ["fork-namespace"] => clone_process(libc::CLONE_NEWUSER | libc::CLONE_NEWNET),
+        ["thread"] => std::thread::Builder::new().spawn(|| ()).map(drop),
+        ["cpus"] => std::thread::available_parallelism().map(drop),
+        ["cpus-of-pid"] => {
+            let me = rustix::process::getpid();
+            rustix::thread::sched_getaffinity(Some(me))
+                .map(drop)
+                .map_err(Into::into)
+        }
         ["noop"] => Ok(()),
         ["setown", pid] => {
             let (a, b) = pair.unwrap();
@@ -794,10 +1024,23 @@ fn try_op(spec: &str, op: &[&str]) {
             Some(_) => Err(ErrorKind::Other.into()),
         },
         _ => panic!("op {op:?}"),
+    }
+}
+
+/// Starts a process that ends at once, with `flags` for its namespaces.
+fn clone_process(flags: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: with a null stack and no CLONE_VM, `clone` works as `fork`. The new process calls only `_exit`.
+    #[expect(unsafe_code)]
+    let pid = unsafe {
+        let pid = libc::syscall(libc::SYS_clone, flags | libc::SIGCHLD, 0, 0, 0, 0);
+        if pid == 0 {
+            libc::_exit(0);
+        }
+        pid
     };
-    match result {
-        Ok(()) => println!("SUCCEEDED"),
-        Err(e) => println!("FAILED: {e}"),
+    match pid {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -840,7 +1083,7 @@ fn helper(case: &str) {
     let chan = Channel::from_helper_fd().unwrap();
     let applied = match case {
         "exit" | "silent" | "list-fds" | "env" | "fd-twice" | "echo-plain" => None,
-        _ => Some(sandbox::apply(&POLICY).unwrap()),
+        _ => Some(sandbox::apply(&POLICY, || Ok(())).unwrap()),
     };
     match case {
         "exit" => {}

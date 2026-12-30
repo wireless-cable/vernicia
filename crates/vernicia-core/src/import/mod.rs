@@ -1,7 +1,7 @@
 //! The import engine: a folder import in copy, move or adopt mode (IMP-002, IMP-003, IMP-050), the duplicate rules
 //! with exact hashes (LIB-014, LIB-016) and perceptual hashes (LIB-015, LIB-017), sidecars (IMP-017), edited
-//! versions and exports (IMP-018), the journal and its recovery (IMP-010, IMP-011), full disk and cancel (IMP-012,
-//! IMP-013), name collisions (IMP-014, LIB-013), and progress and report (IMP-040).
+//! versions and exports (IMP-018), RAW and JPEG pairs (LIB-050), the journal and its recovery (IMP-010, IMP-011),
+//! full disk and cancel (IMP-012, IMP-013), name collisions (IMP-014, LIB-013), and progress and report (IMP-040).
 //!
 //! [`start`] runs the import on its own thread and returns at once. The UI polls [`Import::progress`] or gets each
 //! change through the `notify` callback, and never waits for the import (PERF-007). The hash, the probe and the copy
@@ -9,7 +9,7 @@
 //!
 //! A batch of files goes through these stages, in this order (IMP-010):
 //!
-//! 1. Hash each file (pool).
+//! 1. Hash each file (pool). Copy and move leave a file that another program has open for a write.
 //! 2. Apply the duplicate rules and write the `planned` journal rows (one transaction).
 //! 3. Probe, copy to a temp file in `.vernicia/tmp`, flush, check the sha256 of the copy through its open descriptor
 //!    (pool). Then the perceptual hash rule (LIB-015).
@@ -18,8 +18,8 @@
 //!    check that the new name is the inode of the checked copy, flush the folders, write `renamed`, remove the temp
 //!    files.
 //! 6. Write the rows of each file and the step `recorded` (one transaction).
-//! 7. In move mode: delete each source that did not change and whose library file is still the checked copy, then
-//!    write `source_deleted`.
+//! 7. In move mode: delete each source that did not change, that no program has open for a write, and whose library file
+//!    is still the checked copy. Then write `source_deleted`.
 //!
 //! Adopt in place (IMP-050) has stages 1, 2, the probe and 6 only, and no journal: it changes no file.
 //!
@@ -27,14 +27,21 @@
 //! writes the step of the sidecar in the same transaction. The import reads no byte of a sidecar other than for its
 //! sha256 and its copy. Edited versions and exports (IMP-018) go after each other file, so the item of their stack is
 //! known: each gets a version row with `seq > 0` under that item, in the library folder of the original.
+//!
+//! A RAW file and the JPEG of the same shot are one item (LIB-050). In one import, the RAW file goes into the batch
+//! after the batch of its JPEG. Stage 3 gives it the stack of the item of the JPEG ([`Run::pair`]), after the probe
+//! told that it is a RAW file with the same capture second. A file whose partner is in the library already takes the
+//! same way.
 
+mod date;
 mod dedupe;
 mod fsx;
 mod group;
 mod journal;
+mod lease;
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -49,20 +56,24 @@ use std::time::{Duration, Instant};
 use rustix::fs::{AtFlags, FileType};
 use rustix::io::Errno;
 use vernicia_failpoint::failpoint;
-use vernicia_proto::{Motion, ProbeInfo};
+use vernicia_proto::{CaptureTime, Motion, ProbeInfo};
 
 use crate::db::{self, Db};
 use crate::pool::{Class, Pool};
+pub(crate) use date::seconds;
 pub use dedupe::{CAMERA_BURST_MAX, PHASH_DISTANCE};
 use dedupe::{Frame, Phashes};
 pub(crate) use fsx::{
-    TMP, ctime_ns, db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file,
-    split,
+    DB_PATH_MAX, Mounts, NO_CANCEL, TMP, VAULT_TEMP, ctime_ns, db_rel, delete_source, file_id,
+    is_file, mnt_id, open_beneath, open_dirs, open_dotv, open_file, open_root, place_file, sha256,
+    sha256_max, split, stat_beneath,
 };
+pub(crate) use group::BURST_MAX;
 use group::{EXPORTED, Unit, group, side_name};
-pub(crate) use group::{is_side_name, loose_sidecars, numbered_group};
-pub use journal::{Recovery, recover, shown};
-pub(crate) use journal::{bursts as group_bursts, has_owner, has_row};
+pub(crate) use group::{is_side_name, is_sidecar, loose_sidecars, numbered_group, stem_ext};
+pub(crate) use journal::{Found, bursts as group_bursts, has_owner, has_row, refresh, unread};
+pub use journal::{GROUPS_MAX, Recovery, recover, shown};
+pub(crate) use lease::is_written;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -91,6 +102,35 @@ pub enum Mode {
     Adopt,
 }
 
+/// The value of [`Probe::format`] and of the column `file.format` for a RAW file (LIB-050).
+pub const RAW: &str = "raw";
+
+/// The group of the pictures of one import (EVT-030). All folders of one import and each *Import anyway* of its report have the
+/// same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Group {
+    /// `None` before the first new picture.
+    pub id: Option<i64>,
+    /// The start of the import in milliseconds.
+    pub started_ts: i64,
+}
+
+impl Group {
+    /// The group of an import that starts now.
+    pub fn new() -> Self {
+        Self {
+            id: None,
+            started_ts: db::now_ms(),
+        }
+    }
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What to import.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -105,6 +145,12 @@ pub struct Request {
     /// Turns off the rules LIB-016 and LIB-015 (rule 3). The action *Import anyway* of a "deleted before" entry and of
     /// a near duplicate uses it with `only`.
     pub anyway: bool,
+    /// The file of `only` is in a trash ([`Request::from_trash`]): the name for the library.
+    pub trashed: Option<OsString>,
+    /// The file of `only` from the report. Another file at its path does not import.
+    pub file: Option<SourceFile>,
+    /// The group for the new pictures. `None`: they go into no group.
+    pub group: Option<Group>,
 }
 
 /// The device and inode of the folder `dir`, for [`Request::source_id`]. No folder has the value (0, 0) of a failed
@@ -121,7 +167,34 @@ impl Request {
             mode,
             only: None,
             anyway: false,
+            trashed: None,
+            file: None,
+            group: Some(Group::new()),
         }
+    }
+
+    /// The copy of the file `name` in the folder `files` of a trash with the device and inode `id` (LIB-051). It gets the
+    /// name `library_name` in the library. Files beside it in a trash are not of the same shot, so it goes alone. The
+    /// folder can be in the library folder: the own trash of vernicia, or the trash of a drive with the library at its top.
+    pub(crate) fn from_trash(
+        files: PathBuf,
+        id: (u64, u64),
+        name: &OsStr,
+        library_name: &OsStr,
+    ) -> Self {
+        Self {
+            only: Some(vec![name.into()]),
+            anyway: true,
+            trashed: Some(library_name.to_owned()),
+            // The user brings back one picture: that is no import for the groups.
+            group: None,
+            ..Self::new(files, id, Mode::Copy)
+        }
+    }
+
+    /// The name of the source file `rel` for the library.
+    fn name_of<'a>(&'a self, rel: &'a Path) -> &'a OsStr {
+        self.trashed.as_deref().unwrap_or(fsx::split(rel).1)
     }
 
     /// The action *Import anyway* (LIB-017) for the "deleted before" or near duplicate entry `entry` of an import of
@@ -150,7 +223,7 @@ pub enum MediaKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     pub kind: MediaKind,
-    /// The decoder name, for example `jpeg`.
+    /// The decoder name, for example `jpeg`, or [`RAW`]. For a video `video/` and the four letters of its format.
     pub format: String,
     pub info: ProbeInfo,
     /// The 64-bit perceptual hash of the decoded picture (LIB-015). The helper calculates it, never the thumbnail
@@ -171,6 +244,9 @@ pub struct Probe {
 pub enum ProbeError {
     /// No decoder reads the file. The import skips it (IMP-002).
     Unsupported,
+    /// A HEIC photo, and this build has no HEVC decoder ([`NO_HEIC`]). The import skips it ([`Skip::NoHeic`]). It says
+    /// nothing about the file.
+    NoHeic,
     /// The file is damaged. The import adds it with a failed mark (MED-004).
     Damaged(String),
     /// No helper read the file or looked for its video part, for this reason. It says nothing about the file. The
@@ -191,6 +267,9 @@ pub trait Media: Send + Sync {
     fn stop(&self) {}
 }
 
+/// The reason for the owner in a build without the Cargo feature `heic`.
+pub const NO_HEIC: &str = "this build of vernicia has no HEIC support";
+
 /// Why the import skipped a file. The file stays at the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Skip {
@@ -206,8 +285,15 @@ pub enum Skip {
     Unreadable(String),
     /// No decoder reads the file (IMP-002).
     Unsupported,
+    /// A Matroska, WebM or AVI video (MED-030).
+    LaterVideo,
     /// The helper gave no answer about the file ([`ProbeError::NotDone`]). A later import gets the file.
     NoAnswer,
+    /// Another program has the file open for a write, so the file can be incomplete. Or it has a file open that belongs to this
+    /// one: a sidecar, the other file of a RAW+JPEG pair, or the original of this version. A later import gets the file.
+    Open,
+    /// A HEIC photo, and this build has no HEVC decoder ([`ProbeError::NoHeic`]).
+    NoHeic,
     /// An XMP sidecar with no file (IMP-017). It stays at the source.
     Sidecar,
     /// An XMP sidecar larger than the cap. It stays at the source, and its file imports without it.
@@ -244,7 +330,7 @@ pub enum Outcome {
     NearDuplicate {
         item: i64,
     },
-    /// LIB-016. The entry has the action *Import anyway* ([`Request::import_anyway`]).
+    /// LIB-016, also when the photo is in the trash. The entry has the action *Import anyway* ([`Request::import_anyway`]).
     DeletedBefore,
     Skipped(Skip),
     Failed(String),
@@ -259,6 +345,54 @@ pub struct Entry {
     /// The sidecars of the file (IMP-017), below the source folder. They have the outcome of the file: imported
     /// next to it, or left at the source.
     pub sidecars: Vec<PathBuf>,
+    /// The file that the import hashed, for [`open_source`]. `None` when it hashed none, and for an imported file.
+    pub file: Option<SourceFile>,
+}
+
+/// How to find a source file again: its device and inode, its size and its modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceFile {
+    id: (u64, u64),
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+impl SourceFile {
+    fn of(st: &rustix::fs::Stat) -> Self {
+        Self {
+            id: fsx::file_id(st),
+            size: st.st_size as u64,
+            mtime_ns: fsx::mtime_ns(st),
+        }
+    }
+}
+
+/// Opens the file `rel` of an import again for a read, for the report (IMP-041). `source` and `source_id` are the ones of the
+/// [`Request`], and `file` is the one of the [`Entry`]. It follows no symlink below the folder. [`db::Kind::Io`]: the file is
+/// not there. [`db::Kind::Unsafe`]: another file is there, or it has other content. It is hostile input: only a helper
+/// decodes it.
+pub fn open_source(
+    source: &Path,
+    source_id: (u64, u64),
+    rel: &Path,
+    file: Option<&SourceFile>,
+) -> Result<(File, SourceFile), db::Error> {
+    let gone = |e: &dyn std::fmt::Display| db::Error::new(db::Kind::Io, e.to_string());
+    let root = fsx::open_root(source).map_err(|e| gone(&e))?;
+    let st = rustix::fs::fstat(&root).map_err(|e| gone(&e))?;
+    // Another drive can be at the path now.
+    if fsx::file_id(&st) != source_id {
+        return Err(gone(&"another folder is at the path"));
+    }
+    let changed = |why: &str| db::Error::new(db::Kind::Unsafe, why);
+    let st = fsx::stat_beneath(root.as_fd(), rel).map_err(|e| gone(&e))?;
+    let now = SourceFile::of(&st);
+    if file.is_some_and(|f| *f != now) {
+        return Err(changed("the file changed after the import"));
+    }
+    let open = fsx::open_file(root.as_fd(), rel, Some(now.id));
+    let (f, _) = open.map_err(|e| changed(&e.to_string()))?;
+    Ok((f, now))
 }
 
 /// The counts of IMP-040. Their sum is the number of source files.
@@ -297,6 +431,8 @@ pub struct Report {
     /// LIB-047: the imported files with a damaged video part: the path below the source folder and the reason. Each is
     /// a normal photo in the library. The reason can come from the helper: show it as plain text.
     pub parts: Vec<(PathBuf, String)>,
+    /// The group of the import, for the next import of the same report.
+    pub group: Option<Group>,
 }
 
 impl Counts {
@@ -418,10 +554,14 @@ pub fn start(
         counted: 0,
         phashes: Phashes::default(),
         sides: HashMap::new(),
+        files: HashMap::new(),
         stacks: HashMap::new(),
         stack_dirs: HashMap::new(),
+        raws: HashMap::new(),
+        stems: HashSet::new(),
         waiting: HashSet::new(),
         originals: HashSet::new(),
+        written: HashSet::new(),
         no_stack: HashMap::new(),
         frames: Vec::new(),
     };
@@ -455,14 +595,15 @@ pub fn old_temps_note(dir: &Path) -> String {
 /// the recovery calls this for a file that the import accepted before. The outer `Err` has the reason when two probes
 /// in a row were not done, and is `None` when the probe was stopped. There is no second probe when the first one takes
 /// `time` or longer.
-fn probe(
+pub(crate) fn probe(
     media: &dyn Media,
     file: &File,
+    name: &OsStr,
     time: Duration,
 ) -> Result<Result<Probe, String>, Option<String>> {
     let start = Instant::now();
-    let probe = match media.probe(file) {
-        Err(ProbeError::NotDone(_)) if start.elapsed() < time => media.probe(file),
+    let probe = match probe_named(media, file, name) {
+        Err(ProbeError::NotDone(_)) if start.elapsed() < time => probe_named(media, file, name),
         r => r,
     };
     match probe {
@@ -470,8 +611,23 @@ fn probe(
         Err(ProbeError::Unsupported) => Ok(Err("no decoder reads the file".into())),
         Err(ProbeError::Damaged(why)) => Ok(Err(why)),
         Err(ProbeError::NotDone(why)) => Err(Some(why)),
+        // A build with the decoder ends the job later.
+        Err(ProbeError::NoHeic) => Err(Some(NO_HEIC.into())),
         Err(ProbeError::Stopped) => Err(None),
     }
+}
+
+/// The probe of `file` with the name `name`. A video with no date of its own clock gets its capture time here: the
+/// helper knows no name and no time zone.
+fn probe_named(media: &dyn Media, file: &File, name: &OsStr) -> Result<Probe, ProbeError> {
+    let mut p = media.probe(file)?;
+    if let (None, Some(v)) = (p.info.capture_time, &p.info.video) {
+        p.info.capture_time = date::video(v, name).map(|local| CaptureTime {
+            local,
+            offset: None,
+        });
+    }
+    Ok(p)
 }
 
 /// The library folder of the files with no capture date (LIB-002).
@@ -528,6 +684,57 @@ fn can_hold_layout(rel: &Path) -> bool {
         .any(|rest| in_layout(&rel.join(rest)))
 }
 
+/// The two extensions of a TIFF file, and then the ones of the RAW files in a TIFF container. The
+/// helper decodes them, or shows the preview of `iiq` and `kdc`.
+const TIFF_EXTENSIONS: [&str; 18] = [
+    "tif", "tiff", "dng", "3fr", "arw", "cr2", "dcr", "erf", "iiq", "kdc", "mef", "mos", "nef",
+    "nrw", "pef", "sr2", "srf", "srw",
+];
+
+/// True for the name of a RAW file in [`TIFF_EXTENSIONS`].
+fn raw_extension(name: &OsStr) -> bool {
+    let ext = Path::new(name).extension().map(OsStr::to_ascii_lowercase);
+    ext.is_some_and(|e| TIFF_EXTENSIONS[2..].iter().any(|x| e == *x))
+}
+
+/// True for the name of a file that [`vernicia_proto::is_video`] can be true for. It gives the kind of a damaged file.
+fn video_name(name: &OsStr) -> bool {
+    let ext = Path::new(name).extension().map(OsStr::to_ascii_lowercase);
+    ext.is_some_and(|e| {
+        ["mp4", "m4v", "mov", "qt", "3gp", "3g2"]
+            .iter()
+            .any(|x| e == *x)
+    })
+}
+
+/// The kind of a file by the extension of its name, for a file that nothing reads: the trash shows each picture and each
+/// video. The import takes a file by its content ([`looks_supported`]) and knows fewer formats, so a file with a kind here
+/// can have no thumbnail and no import.
+pub fn kind_by_name(name: &OsStr) -> Option<MediaKind> {
+    const PHOTO: [&str; 21] = [
+        "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "heic", "heif", "hif", "avif",
+        "jxl", "cr3", "crw", "raf", "orf", "rw2", "rwl", "mrw", "x3f",
+    ];
+    const VIDEO: [&str; 10] = [
+        "mkv", "webm", "avi", "mts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogv",
+    ];
+    let ext = Path::new(name).extension()?.to_ascii_lowercase();
+    if video_name(name) || VIDEO.iter().any(|x| ext == *x) {
+        return Some(MediaKind::Video);
+    }
+    let photo = PHOTO.iter().chain(&TIFF_EXTENSIONS).any(|x| ext == *x);
+    photo.then_some(MediaKind::Photo)
+}
+
+/// True for the start of a Matroska, WebM or AVI file: the helper has no reader for them.
+fn later_video(file: &File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut head = [0u8; 12];
+    let n = file.read_at(&mut head, 0).unwrap_or(0);
+    head[..n].starts_with(b"\x1a\x45\xdf\xa3")
+        || head[..n].starts_with(b"RIFF") && head[8..] == *b"AVI "
+}
+
 /// True when `file` with the name `name` starts as a file of a format that the import helper decodes. The probe of the
 /// helper decides later whether the import takes the file. A RAW file can start as a TIFF file: its name tells it.
 pub fn looks_supported(file: &File, name: &OsStr) -> bool {
@@ -541,7 +748,10 @@ pub fn looks_supported(file: &File, name: &OsStr) -> bool {
         || is(b"GIF8")
         || is(b"BM")
         || is(b"RIFF") && head[8..] == *b"WEBP"
-        || (is(b"II*\0") || is(b"MM\0*")) && ext.is_some_and(|e| e == "tif" || e == "tiff")
+        || vernicia_proto::is_heif(&head[..n])
+        || vernicia_proto::is_video(&head[..n])
+        || (is(b"II*\0") || is(b"MM\0*"))
+            && ext.is_some_and(|e| TIFF_EXTENSIONS.iter().any(|x| e == *x))
 }
 
 /// True when the folder `library` has a file in the layout ([`in_layout`]) that is not hidden and that
@@ -613,6 +823,11 @@ struct Stack {
     item: i64,
     dir: Option<PathBuf>,
     export: bool,
+    /// LIB-050: the file is the RAW file or the JPEG of the photo `item`.
+    pair: bool,
+    /// LIB-050: the stem of the library name of the other file, when LIB-013 gave it a number. This file gets the same
+    /// one.
+    stem: Option<Vec<u8>>,
 }
 
 /// A source file after stage 1.
@@ -625,6 +840,8 @@ struct Prepared {
     size: u64,
     sides: Vec<Side>,
     stack: Option<Stack>,
+    /// [`Unit::jpeg`].
+    jpeg: Option<PathBuf>,
 }
 
 /// The temp file of a sidecar: its name, its journal row and its open copy with the device and inode.
@@ -698,13 +915,23 @@ struct Run {
     phashes: Phashes,
     /// The sidecars of each source file, for its entry.
     sides: HashMap<PathBuf, Vec<PathBuf>>,
+    /// The source files that the import hashed and that have no entry yet.
+    files: HashMap<PathBuf, SourceFile>,
     /// IMP-018: the item of each original of this import that a version names, and the library folder of its file
     /// when known.
     stacks: HashMap<PathBuf, (i64, Option<PathBuf>)>,
     /// IMP-018: the library folder of the original of each stack item that the import read from the database.
     stack_dirs: HashMap<i64, Option<PathBuf>>,
-    /// The originals that a version of this import names.
+    /// LIB-050: the library items of the RAW files beside each JPEG of this import, by the path of the JPEG.
+    /// A JPEG with a file beside it that is not in the library has an empty list.
+    raws: HashMap<PathBuf, Vec<i64>>,
+    /// LIB-050: the stem of each file of this import that is not a version or a video, and true for the name of a JPEG.
+    stems: HashSet<(Vec<u8>, bool)>,
+    /// The originals that a version of this import names, and each JPEG with a file that can be its RAW file.
     originals: HashSet<PathBuf>,
+    /// The files that stay at the source because a program writes them or a file that belongs to them. For a file beside a JPEG,
+    /// also the JPEG.
+    written: HashSet<PathBuf>,
     /// IMP-018: why an original that a version names has no stack, for the note of the version.
     no_stack: HashMap<PathBuf, String>,
     /// The files of other open jobs that wait for the next recovery ([`journal::waiting`]). Empty for an adopt.
@@ -769,10 +996,13 @@ impl Run {
 
     fn entry(&mut self, path: PathBuf, outcome: Outcome) {
         let sidecars = self.sides.get(&path).cloned().unwrap_or_default();
+        let file = self.files.remove(&path);
+        let file = file.filter(|_| !matches!(outcome, Outcome::Imported { .. }));
         self.report.entries.push(Entry {
             path,
             outcome,
             sidecars,
+            file,
         });
     }
 
@@ -806,6 +1036,15 @@ impl Run {
         let place = |fd| mounts.place(fd).map_err(|e| err(&e));
         let (src_place, lib_place, dotv_place) =
             (place(src_fd)?, place(lib_fd)?, place(dotv.as_fd())?);
+        // The import reads one file of a trash, and the id of the folder is the check.
+        if self.req.trashed.is_some() {
+            let guard = fsx::Guard {
+                mounts,
+                lib: lib_place,
+                dotv: dotv_place,
+            };
+            return Ok((None, lib_ids, guard));
+        }
         if canon.starts_with(lib.join(db::DIR))
             || under(src_fd, &lib_ids[1..])?
             || src_place.within(&dotv_place)
@@ -906,6 +1145,9 @@ impl Run {
             .reader()
             .map_err(|e| e.to_string())
             .and_then(|r| Phashes::load(&r).map_err(|e| e.to_string()))?;
+        // The pictures of a lost database are not new.
+        let pictures = self.req.group.filter(|_| !self.db.rebuilding());
+        self.report.group = pictures;
         // The last step that can stop the import before the walk: after the walk, each file goes into the report.
         let job = match tmp {
             Some(_) => {
@@ -916,8 +1158,10 @@ impl Run {
                     "copy"
                 };
                 Some(
-                    journal::call(&self.db, move |c| journal::insert_job(c, src, mode))
-                        .map_err(|e| e.to_string())?,
+                    journal::call(&self.db, move |c| {
+                        journal::insert_job(c, src, mode, pictures)
+                    })
+                    .map_err(|e| e.to_string())?,
                 )
             }
             None => None,
@@ -936,7 +1180,10 @@ impl Run {
             refused = &lib_ids[1..];
             guard.lib = guard.dotv.clone();
         }
-        let mut walk = fsx::walk(src_fd.as_fd(), near.as_ref(), refused, &guard, &self.cancel);
+        let mut walk = match (&self.req.trashed, &self.req.only) {
+            (Some(_), Some(only)) => fsx::one(src_fd.as_fd(), &only[0]),
+            _ => fsx::walk(src_fd.as_fd(), near.as_ref(), refused, &guard, &self.cancel),
+        };
         // A cancel stopped the walk: no file of the part that it read goes into the report.
         if self.cancel.load(Ordering::Relaxed) {
             walk = fsx::Walk::default();
@@ -967,6 +1214,8 @@ impl Run {
                 show(rel)
             ));
         }
+        // LIB-050: the files that wait for their JPEG, by the path of the JPEG.
+        let mut raws: BTreeMap<PathBuf, Vec<Unit>> = BTreeMap::new();
         for u in grouped.units {
             if !wanted(&u.f.rel) {
                 continue;
@@ -983,18 +1232,41 @@ impl Run {
                 self.originals.insert(o.clone());
                 versions.push_back(u);
             } else {
-                queue.push_back(u);
+                let name = self.req.name_of(&u.f.rel);
+                let stem = group::stem_ext(name.as_bytes()).0.to_vec();
+                if !video_name(name) {
+                    self.stems.insert((stem, group::is_jpeg_name(name)));
+                }
+                if let Some(j) = &u.jpeg {
+                    self.originals.insert(j.clone());
+                    self.raws.entry(j.clone()).or_default();
+                    raws.entry(j.clone()).or_default().push(u);
+                } else {
+                    queue.push_back(u);
+                }
             }
         }
+        // An adopt can find a pair by a number in one of the names. The pairs with equal names go before it, so each other
+        // file goes after the JPEG files and the files beside them.
+        if self.req.mode == Mode::Adopt {
+            let jpeg = |u: &Unit| group::is_jpeg_name(fsx::split(&u.f.rel).1);
+            queue.make_contiguous().sort_by_key(|u| !jpeg(u));
+        }
+        // Each such file goes directly after its JPEG, so a stop leaves few photos with only one of their files.
+        for u in std::mem::take(&mut queue) {
+            let rel = u.f.rel.clone();
+            queue.push_back(u);
+            queue.extend(raws.remove(&rel).unwrap_or_default());
+        }
+        queue.extend(raws.into_values().flatten());
         self.total = entries.len() + queue.len() + versions.len();
         for (p, o) in entries {
             self.entry(p, o);
         }
         if self.phashes.missing > 0 {
-            self.report.notes.push(format!(
-                "{} library items have no perceptual hash yet; a file that looks like one of them is not found",
-                self.phashes.missing
-            ));
+            self.report
+                .notes
+                .push(dedupe::not_compared(self.phashes.missing));
         }
         self.publish(false);
         let fds = Fds {
@@ -1038,7 +1310,8 @@ impl Run {
     /// has an item, the cause can be the helper or the drive. Then such files keep it open, so that no empty library
     /// looks complete. A folder or file of the layout that cannot be read always keeps it open: the photos below it are
     /// not known. One that cannot be in the layout, for example `lost+found`, is only in the report. A file for which
-    /// the helper gave no answer also always keeps it open: it can be a good photo.
+    /// the helper gave no answer also always keeps it open: it can be a good photo. So does a HEIC photo in a build without
+    /// the decoder.
     /// The list of these paths goes next to the mark, and the owner can open the library without them
     /// ([`db::How::Finish`]).
     fn end_rebuild(&mut self, fds: &Fds) {
@@ -1053,8 +1326,8 @@ impl Run {
             c.imported + c.duplicate + c.recorded == 0 && !self.report.entries.iter().any(changed);
         let keeps = |e: &Entry| match &e.outcome {
             Outcome::Skipped(Skip::Unreadable(_)) => can_hold_layout(&e.path),
-            Outcome::Skipped(Skip::NoAnswer) => true,
-            Outcome::Failed(_) | Outcome::Skipped(Skip::Unsupported) => no_item,
+            Outcome::Skipped(Skip::NoAnswer | Skip::NoHeic) => true,
+            Outcome::Failed(_) | Outcome::Skipped(Skip::Unsupported | Skip::LaterVideo) => no_item,
             _ => false,
         };
         let unread = self.report.entries.iter().filter(|e| keeps(e));
@@ -1111,9 +1384,35 @@ impl Run {
                 return Ok(());
             }
             let mut batch = std::mem::take(later);
-            let n = BATCH.saturating_sub(batch.len()).min(queue.len());
-            let units: Vec<_> = queue.drain(..n).collect();
+            // LIB-050: the item of a JPEG is known after its batch, so the files beside it wait for the next one. They
+            // get their hash now: the JPEG must know a RAW file that is in the library already.
+            let mut now: HashSet<PathBuf> = batch.iter().map(|p| p.rel.clone()).collect();
+            let waits =
+                |j: &Option<PathBuf>, now: &HashSet<_>| j.as_ref().is_some_and(|j| now.contains(j));
+            later.extend(batch.extract_if(.., |p| waits(&p.jpeg, &now)));
+            let (mut units, mut beside) = (Vec::new(), Vec::new());
+            while let Some(u) = queue.pop_front() {
+                let wait = waits(&u.jpeg, &now);
+                if wait && beside.len() < BATCH {
+                    beside.push(u);
+                } else if !wait && batch.len() + units.len() < BATCH {
+                    now.insert(u.f.rel.clone());
+                    units.push(u);
+                } else {
+                    queue.push_front(u);
+                    break;
+                }
+            }
             batch.extend(self.prepare(fds, units));
+            let mut beside = self.prepare(fds, beside);
+            self.leave_written(&mut batch);
+            self.leave_written(&mut beside);
+            let found = self.find_raws(&beside);
+            later.extend(beside);
+            if let Err(e) = found {
+                later.extend(batch);
+                return Err(e);
+            }
             let rels: Vec<PathBuf> = batch.iter().map(|p| p.rel.clone()).collect();
             let mark = (self.report.entries.len(), self.report.not_done.len());
             let r = self.batch(fds, batch, later);
@@ -1193,7 +1492,111 @@ impl Run {
     fn stack_of(&mut self, rel: &Path, export: bool) -> Option<Stack> {
         let (item, dir) = self.stacks.get(rel)?.clone();
         let dir = dir.or_else(|| self.stack_dir(item));
-        Some(Stack { item, dir, export })
+        Some(Stack {
+            item,
+            dir,
+            export,
+            pair: false,
+            stem: None,
+        })
+    }
+
+    /// LIB-050: keeps the library item of each file of `beside` that is in the library already, for its JPEG.
+    fn find_raws(&mut self, beside: &[Prepared]) -> Result<(), String> {
+        if beside.is_empty() {
+            return Ok(());
+        }
+        let reader = self.db.reader().map_err(|e| e.to_string())?;
+        for p in beside {
+            let item = journal::item_of(&reader, &p.sha).map_err(|e| e.to_string())?;
+            if let (Some(item), Some(jpeg)) = (item, &p.jpeg) {
+                self.raws.entry(jpeg.clone()).or_default().push(item);
+            }
+        }
+        Ok(())
+    }
+
+    /// LIB-050: the stack that the file `p` joins, when it and the original of a photo are the RAW file and the JPEG of
+    /// one shot. Both have the capture second `ts`, and they do not name two cameras. In one source folder, the names
+    /// tell the pair ([`Unit::jpeg`]). For another photo of the library, the perceptual hashes must be near, and the
+    /// stems must be equal. A photo in the trash gets no file. Adopt in place moves no file, so there the two must be in
+    /// one folder.
+    ///
+    /// The library can also give a number to a name (LIB-013). A file joins such a photo only when exactly one photo
+    /// fits, the two files are not of one burst, and no other file or photo can be its partner: see `alone` and `exact`.
+    /// Else a file could go into the stack of another frame, for example `F1.dng` to `F1-1.jpg`.
+    fn pair(
+        &self,
+        reader: &rusqlite::Connection,
+        base: Option<&Path>,
+        p: &Prepared,
+        probe: &Probe,
+        ts: i64,
+    ) -> Result<Option<Stack>, String> {
+        let (name, raw) = (self.req.name_of(&p.rel), probe.format == RAW);
+        // A video can have the name of a JPEG.
+        if raw == group::is_jpeg_name(name) || probe.kind == MediaKind::Video {
+            return Ok(None);
+        }
+        let stem = group::stem_ext(name.as_bytes()).0;
+        let beside: Vec<i64> = match &p.jpeg {
+            Some(j) => self.stacks.get(j).map(|s| s.0).into_iter().collect(),
+            None => self.raws.get(&p.rel).cloned().unwrap_or_default(),
+        };
+        let frame = Frame::of(Some(probe));
+        let near = (probe.phash).map_or(Vec::new(), |ph| self.phashes.shots(ts, ph, &frame, raw));
+        let camera = [&probe.info.make, &probe.info.model].map(|t| t.as_deref().unwrap_or(""));
+        // The file has no partner with its name in this import. An adopt sees each photo, also of other days, so there only
+        // the folder counts. A JPEG beside the file with another capture second is not its partner.
+        let mut alone = match (base, &p.jpeg) {
+            (None, _) => !self.stems.contains(&(stem.to_vec(), raw)),
+            (Some(_), None) => !self.raws.contains_key(&p.rel),
+            (Some(_), Some(_)) => false,
+        };
+        let mut exact = false;
+        let mut numbered = Vec::new();
+        for (item, named, one) in (beside.into_iter().map(|item| (item, true, true)))
+            .chain(near.into_iter().map(|(item, one)| (item, false, one)))
+        {
+            let Some(other) =
+                journal::partner(reader, item, name, raw).map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let (dir, file) = fsx::split(&other.path);
+            let its = group::stem_ext(file.as_bytes()).0;
+            if other.ts != Some(ts) {
+                alone |= named && raw && base.is_some();
+                continue;
+            }
+            exact |= its == stem;
+            if !other.fits
+                || other.trashed
+                || group::other_camera(camera, other.camera.each_ref().map(String::as_str))
+                || base.is_some_and(|b| fsx::split(&b.join(&p.rel)).0 != dir)
+            {
+                continue;
+            }
+            let stack = Stack {
+                item,
+                dir: Some(dir.to_owned()),
+                export: false,
+                pair: true,
+                stem: group::is_numbered(its, stem).then(|| its.to_owned()),
+            };
+            if named || its == stem {
+                return Ok(Some(stack));
+            }
+            // In a copy, only the library gives numbers. In an adopt, each of the two names is in the library.
+            if one
+                && (group::is_numbered(its, stem)
+                    || base.is_some() && group::is_numbered(stem, its))
+            {
+                numbered.push(stack);
+            }
+        }
+        let stack = numbered.pop();
+        Ok(stack.filter(|_| numbered.is_empty() && alone && !exact))
     }
 
     /// IMP-018: the library folder of the original of `item`, read one time for each import. For an original that was
@@ -1218,10 +1621,36 @@ impl Run {
         dir
     }
 
+    /// LIB-050: takes each file out of `files` whose partner a program still writes. The two files of a pair go into the library
+    /// together, because a file that comes alone can become a photo of its own.
+    fn leave_written(&mut self, files: &mut Vec<Prepared>) {
+        let written = &self.written;
+        let open = |p: &mut Prepared| {
+            written.contains(&p.rel) || p.jpeg.as_ref().is_some_and(|j| written.contains(j))
+        };
+        for p in files.extract_if(.., open).collect::<Vec<_>>() {
+            self.leave(p.rel);
+        }
+    }
+
+    /// The file `rel` is not ready: it stays at the source.
+    fn leave(&mut self, rel: PathBuf) {
+        self.written.insert(rel.clone());
+        self.entry(rel, Outcome::Skipped(Skip::Open));
+    }
+
     /// Stage 1: opens each file and its sidecars again (each must be the file of the walk) and hashes them.
-    fn prepare(&mut self, fds: &Fds, units: Vec<Unit>) -> Vec<Prepared> {
+    fn prepare(&mut self, fds: &Fds, mut units: Vec<Unit>) -> Vec<Prepared> {
         let (src, cancel) = (Arc::clone(&fds.src), Arc::clone(&self.cancel));
-        let rels: Vec<PathBuf> = units.iter().map(|u| u.f.rel.clone()).collect();
+        // An adopt copies and deletes no file, and a later scan finds the change.
+        let copies = fds.tmp.is_some();
+        // IMP-018: a version whose original waits for its writer waits too.
+        let waits = |u: &mut Unit| u.of.as_ref().is_some_and(|(o, _)| self.written.contains(o));
+        let left: Vec<Unit> = units.extract_if(.., waits).collect();
+        left.into_iter().for_each(|u| self.leave(u.f.rel));
+        let rels: Vec<(PathBuf, Option<PathBuf>)> = (units.iter())
+            .map(|u| (u.f.rel.clone(), u.jpeg.clone()))
+            .collect();
         let mut stacks = Vec::with_capacity(units.len());
         for u in &units {
             let stack = u.of.as_ref().and_then(|(o, e)| self.stack_of(o, *e));
@@ -1237,6 +1666,7 @@ impl Run {
             }
             stacks.push(stack);
         }
+        let shown = self.req.file;
         let results = par(&self.pool, units, move |u| {
             let open = |f: &fsx::Found,
                         max: u64|
@@ -1246,6 +1676,9 @@ impl Run {
                 Ok((file, st, sha, size))
             };
             let (file, st, sha, size) = open(&u.f, u64::MAX)?;
+            if shown.is_some_and(|f| f != SourceFile::of(&st)) {
+                return Err(std::io::Error::other("the file changed after the report"));
+            }
             let mut sides = Vec::new();
             for s in &u.sides {
                 // B7: a sidecar can grow after the walk. The hash reads at most SIDECAR_MAX + 1 bytes.
@@ -1264,7 +1697,15 @@ impl Run {
                     size,
                 });
             }
-            Ok::<_, std::io::Error>(Prepared {
+            // After the hash: a later write gives the copy another hash, so the copy fails.
+            if copies {
+                for f in std::iter::once(&file).chain(sides.iter().map(|s| &s.file)) {
+                    if is_written(f)? {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok::<_, std::io::Error>(Some(Prepared {
                 rel: u.f.rel,
                 file,
                 st,
@@ -1272,14 +1713,24 @@ impl Run {
                 size,
                 sides,
                 stack: None,
-            })
+                jpeg: u.jpeg,
+            }))
         });
         let mut out = Vec::new();
-        for ((rel, r), stack) in rels.into_iter().zip(results).zip(stacks) {
+        for (((rel, jpeg), r), stack) in rels.into_iter().zip(results).zip(stacks) {
+            if let Some(Ok(Some(p))) = &r {
+                self.files.insert(rel.clone(), SourceFile::of(&p.st));
+            }
             match r {
+                Some(Ok(None)) => {
+                    self.written.extend(jpeg);
+                    self.leave(rel);
+                }
                 // LIB-014: the file is in the library folder, and it gets its rows at the next open.
-                Some(Ok(p)) if self.waiting.contains(&p.sha) => self.entry(rel, Outcome::Waits),
-                Some(Ok(p)) => out.push(Prepared { stack, ..p }),
+                Some(Ok(Some(p))) if self.waiting.contains(&p.sha) => {
+                    self.entry(rel, Outcome::Waits)
+                }
+                Some(Ok(Some(p))) => out.push(Prepared { stack, ..p }),
                 Some(Err(e)) if fsx::is_cancelled(&e) => self.report.not_done.push(rel),
                 Some(Err(e)) => self.entry(rel, Outcome::Failed(e.to_string())),
                 None => self.entry(rel, Outcome::Failed("the hash job failed".into())),
@@ -1335,14 +1786,11 @@ impl Run {
         })
         .map_err(|e| e.to_string())?;
         // IMP-050: the record of the path of each file of an adopt, when it has one.
-        let reader = match &fds.base {
-            Some(base) => Some((self.db.reader().map_err(|e| e.to_string())?, base)),
-            None => None,
-        };
+        let reader = self.db.reader().map_err(|e| e.to_string())?;
         let mut accepted = Vec::new();
         for ((p, d), temp) in batch.into_iter().zip(decisions).zip(temps) {
-            let recorded = match &reader {
-                Some((r, base)) => journal::recorded_at(r, &base.join(&p.rel), &p.sha)
+            let recorded = match &fds.base {
+                Some(base) => journal::recorded_at(&reader, &base.join(&p.rel), &p.sha)
                     .map_err(|e| e.to_string())?,
                 None => None,
             };
@@ -1366,9 +1814,37 @@ impl Run {
                     };
                     self.entry(p.rel, outcome)
                 }
-                journal::Decision::DeletedBefore => self.entry(p.rel, Outcome::DeletedBefore),
+                journal::Decision::DeletedBefore(item) => {
+                    // IMP-018: a version of a photo in the trash stays at the source.
+                    if let (Some(i), true) = (item, self.originals.contains(&p.rel)) {
+                        self.stacks.insert(p.rel.clone(), (i, None));
+                    }
+                    self.entry(p.rel, Outcome::DeletedBefore)
+                }
                 journal::Decision::Later => later.push(p),
-                journal::Decision::Accept(op, side_ops) => accepted.push((p, op, temp, side_ops)),
+                journal::Decision::Accept(op, side_ops) => {
+                    let mut p = p;
+                    // LIB-012: a new file at its library path would take the photo out of the trash at the next start.
+                    if let Some(item) = p.stack.as_ref().map(|s| s.item)
+                        && journal::trashed(&reader, item).map_err(|e| e.to_string())?
+                    {
+                        let adopt = fds.tmp.is_none();
+                        let what = match adopt {
+                            true => "it is its own photo",
+                            false => "it stays at the source",
+                        };
+                        self.report.notes.push(format!(
+                            "{}: its original is in the trash, so {what}",
+                            show(&p.rel)
+                        ));
+                        if !adopt {
+                            self.entry(p.rel, Outcome::NearDuplicate { item });
+                            continue;
+                        }
+                        p.stack = None;
+                    }
+                    accepted.push((p, op, temp, side_ops))
+                }
             }
         }
         failpoint!("import-after-planned");
@@ -1381,6 +1857,7 @@ impl Run {
             Arc::clone(&self.cancel),
         );
         let base = fds.base.clone();
+        let req = self.req.clone();
         let results = par(
             &self.pool,
             accepted,
@@ -1388,7 +1865,7 @@ impl Run {
                 if cancel.load(Ordering::Relaxed) {
                     return CopyResult::Cancelled(p);
                 }
-                let probe = match media.probe(&p.file) {
+                let probe = match probe_named(&*media, &p.file, req.name_of(&p.rel)) {
                     // IMP-050: the folder `undated` tells that the date is not known, also when the metadata has a
                     // date. The rows are then the rows of a copy import of a file with no capture time.
                     Ok(mut probe)
@@ -1400,7 +1877,14 @@ impl Run {
                         Ok(probe)
                     }
                     Ok(probe) => Ok(probe),
-                    Err(ProbeError::Unsupported) => return CopyResult::Skip(p, Skip::Unsupported),
+                    Err(ProbeError::Unsupported) => {
+                        let why = match later_video(&p.file) {
+                            true => Skip::LaterVideo,
+                            false => Skip::Unsupported,
+                        };
+                        return CopyResult::Skip(p, why);
+                    }
+                    Err(ProbeError::NoHeic) => return CopyResult::Skip(p, Skip::NoHeic),
                     Err(ProbeError::NotDone(_)) => return CopyResult::Skip(p, Skip::NoAnswer),
                     Err(ProbeError::Stopped) => return CopyResult::Cancelled(p),
                     Err(ProbeError::Damaged(why)) => Err(why),
@@ -1518,24 +2002,66 @@ impl Run {
         // earlier file of this batch can be such an original: it has no item yet, so the file goes into the next
         // batch. Versions of a stack and *Import anyway* skip the rule. Adopt in place never skips a supported file
         // in the library: it records the file, and the report lists it as a possible duplicate.
-        let mut batch_dated: Vec<(i64, u64, Frame)> = Vec::new();
+        //
+        // LIB-050 goes first: the RAW file or the JPEG of a photo joins its stack, in each mode.
+        let mut batch_dated: Vec<(i64, u64, Frame, PathBuf, bool)> = Vec::new();
+        let mut joined = HashSet::new();
         let mut kept = Vec::with_capacity(copied.len());
-        for c in copied {
+        for mut c in copied {
             let probe = c.probe.as_ref().ok();
             let (ts, known) = journal::capture(probe, fsx::mtime_ns(&c.p.st));
-            let ph = match probe.and_then(|p| p.phash) {
-                Some(ph)
-                    if known && c.p.stack.is_none() && !self.req.anyway && fds.tmp.is_some() =>
-                {
-                    ph
-                }
-                _ => {
-                    kept.push(c);
-                    continue;
-                }
+            // Versions of a stack skip each rule.
+            let (Some(probe), true) = (probe, known && c.p.stack.is_none()) else {
+                kept.push(c);
+                continue;
             };
-            let frame = Frame::of(probe);
-            if let Some(item) = self.phashes.same(ts, ph, &frame) {
+            let (raw, frame) = (probe.format == RAW, Frame::of(Some(probe)));
+            let ph = probe.phash;
+            let name = self.req.name_of(&c.p.rel).to_owned();
+            let name = &*name;
+            let stem = group::stem_ext(name.as_bytes()).0;
+            // The other file of the shot can be in this batch. It comes first: a photo of the library can be near too.
+            let other_waits = batch_dated.iter().any(|(t, h, f, rel, r)| {
+                let other = fsx::split(rel).1;
+                let its = group::stem_ext(other.as_bytes()).0;
+                *t == ts
+                    && ph.is_some_and(|ph| dedupe::near(*h, ph))
+                    && group::raw_and_jpeg((other, *r), (name, raw))
+                    && (its == stem && f.may_be_one_shot(&frame)
+                        || fds.base.is_some()
+                            && f.may_match(&frame)
+                            && group::one_is_numbered(its, stem))
+            });
+            if other_waits {
+                drop_temps(fds.tmp.as_ref(), &c);
+                later.push(c.p);
+                continue;
+            }
+            if let Some(s) = self.pair(&reader, fds.base.as_deref(), &c.p, probe, ts)? {
+                // A second file of this batch for the same photo sees the first one in the next batch.
+                if joined.insert(s.item) {
+                    // The JPEG becomes the original, so a later file of this batch can be a copy of it.
+                    if let (Some(ph), false) = (ph, raw) {
+                        batch_dated.push((ts, ph, frame, c.p.rel.clone(), raw));
+                    }
+                    c.p.stack = Some(s);
+                    kept.push(c);
+                } else {
+                    drop_temps(fds.tmp.as_ref(), &c);
+                    later.push(c.p);
+                }
+                continue;
+            }
+            let Some(ph) = ph else {
+                kept.push(c);
+                continue;
+            };
+            let rule_three = !self.req.anyway && fds.tmp.is_some();
+            let waits = rule_three
+                && batch_dated
+                    .iter()
+                    .any(|(t, h, f, ..)| *t == ts && dedupe::near(*h, ph) && f.may_match(&frame));
+            if let (Some(item), true) = (self.phashes.same(ts, ph, &frame), rule_three) {
                 drop_temps(fds.tmp.as_ref(), &c);
                 // B1: a forged hash can match any item. A version follows only an original with the same bytes.
                 if self.originals.contains(&c.p.rel) {
@@ -1545,14 +2071,11 @@ impl Run {
                     );
                 }
                 self.entry(c.p.rel, Outcome::NearDuplicate { item });
-            } else if batch_dated
-                .iter()
-                .any(|(t, h, f)| *t == ts && dedupe::near(*h, ph) && f.may_match(&frame))
-            {
+            } else if waits {
                 drop_temps(fds.tmp.as_ref(), &c);
                 later.push(c.p);
             } else {
-                batch_dated.push((ts, ph, frame));
+                batch_dated.push((ts, ph, frame, c.p.rel.clone(), raw));
                 kept.push(c);
             }
         }
@@ -1562,7 +2085,6 @@ impl Run {
         match &fds.tmp {
             None => {
                 let base = fds.base.clone().unwrap_or_default();
-                let reader = self.db.reader().map_err(|e| e.to_string())?;
                 for c in copied {
                     let rel = base.join(&c.p.rel);
                     let bytes = rel.as_os_str().as_bytes().to_vec();
@@ -1599,6 +2121,7 @@ impl Run {
         // Stage 6.
         let mut hashes = Vec::with_capacity(recs.len());
         let mut damaged = Vec::with_capacity(recs.len());
+        let unseen = !self.db.rebuilding();
         let rows: Vec<journal::Record> = recs
             .iter_mut()
             .map(|r| {
@@ -1606,7 +2129,8 @@ impl Run {
                 let mtime_ns = fsx::mtime_ns(&r.p.st);
                 hashes.push(probe.as_ref().ok().and_then(|p| p.phash).map(|ph| {
                     let (ts, known) = journal::capture(probe.as_ref().ok(), mtime_ns);
-                    (ph, ts, known, Frame::of(probe.as_ref().ok()))
+                    let raw = probe.as_ref().is_ok_and(|p| p.format == RAW);
+                    (ph, ts, known, Frame::of(probe.as_ref().ok()), raw)
                 }));
                 damaged.push(journal::part(probe.as_ref().ok(), r.p.size).err());
                 journal::Record {
@@ -1617,6 +2141,7 @@ impl Run {
                     probe,
                     op: r.op,
                     stack: r.p.stack.as_ref().map(|s| s.item),
+                    unseen,
                     sides: r
                         .sides
                         .iter()
@@ -1630,8 +2155,15 @@ impl Run {
                 }
             })
             .collect();
-        let items = match journal::call(&self.db, move |c| journal::record(c, rows)) {
-            Ok(items) => items,
+        let (job, mut group) = (fds.job, self.report.group);
+        let recorded = journal::call(&self.db, move |c| {
+            Ok((journal::record(c, rows, job, &mut group)?, group))
+        });
+        let items = match recorded {
+            Ok((items, group)) => {
+                self.report.group = group;
+                items
+            }
             Err(e) => {
                 self.after_record_error(fds, recs);
                 return Err(e.to_string());
@@ -1647,21 +2179,28 @@ impl Run {
                 );
                 continue;
             };
-            if r.p.stack.is_none() {
+            let stack = r.p.stack.as_ref().filter(|s| s.item == item);
+            if let (Some(Stack { pair: true, .. }), Some((ph, ts, _, frame, false))) =
+                (stack, &hash)
+            {
+                self.phashes.set_jpeg(item, *ts, *ph, frame.clone());
+            }
+            if stack.is_none() {
                 // LIB-015: the possible duplicates, then the file joins the check for the next files.
-                if let Some((ph, ts, known, frame)) = hash {
+                if let Some((ph, ts, known, frame, raw)) = hash {
                     if let Some(like) = self.phashes.like(ts, known, ph, &frame) {
                         self.report.possible.push((r.p.rel.clone(), like));
                     }
-                    self.phashes.add(item, ts, known, ph, frame);
+                    self.phashes.add(item, ts, known, ph, frame, raw);
                 }
                 self.frames.push(item);
-                if self.originals.contains(&r.p.rel) {
-                    let dir = fsx::split(Path::new(OsStr::from_bytes(&r.rel)))
-                        .0
-                        .to_owned();
-                    self.stacks.insert(r.p.rel.clone(), (item, Some(dir)));
-                }
+            }
+            // Also the second file of a pair (LIB-050): an edited version can name it.
+            if self.originals.contains(&r.p.rel) {
+                let dir = fsx::split(Path::new(OsStr::from_bytes(&r.rel)))
+                    .0
+                    .to_owned();
+                self.stacks.insert(r.p.rel.clone(), (item, Some(dir)));
             }
             if let Some(why) = damaged {
                 self.report.parts.push((r.p.rel.clone(), why));
@@ -1678,9 +2217,15 @@ impl Run {
                     copy.as_ref()
                         .is_some_and(|(_, id)| lib_file_is(fds.lib.as_fd(), rel, *id))
                 };
+                // The bytes that a program writes after the delete are lost, so the question comes directly before it.
+                let closed = |f: &File| match is_written(f) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => Err("another program writes it now".to_owned()),
+                    Err(e) => Err(e.to_string()),
+                };
                 let mut res = match r.keep_source {
                     true => Err("a sidecar is not in the library".to_owned()),
-                    false => Ok(()),
+                    false => closed(&r.p.file),
                 };
                 for s in &r.sides {
                     if res.is_err() {
@@ -1688,7 +2233,9 @@ impl Run {
                     }
                     let side = &r.p.sides[s.index];
                     res = match ours(&s.rel, &s.copy) {
-                        true => fsx::delete_source(fds.src.as_fd(), &side.rel, &side.st),
+                        true => closed(&side.file).and_then(|()| {
+                            fsx::delete_source(fds.src.as_fd(), &side.rel, &side.st)
+                        }),
                         false => Err("the library file is not the checked copy".into()),
                     }
                     .map(|()| deleted.extend(s.op.map(|op| (op, None))))
@@ -1696,7 +2243,8 @@ impl Run {
                 }
                 if res.is_ok() {
                     res = match ours(&r.rel, &r.copy) {
-                        true => fsx::delete_source(fds.src.as_fd(), &r.p.rel, &r.p.st),
+                        true => closed(&r.p.file)
+                            .and_then(|()| fsx::delete_source(fds.src.as_fd(), &r.p.rel, &r.p.st)),
                         false => Err("the library file is not the checked copy".into()),
                     };
                     if res.is_ok() {
@@ -1793,8 +2341,15 @@ impl Run {
                 c.op.map(|op| (op, path(rel))).into_iter().chain(sides)
             })
             .collect();
-        journal::call(&self.db, move |c| journal::set_step(c, steps, "verified"))
-            .map_err(|e| e.to_string())?;
+        // LIB-050: the recovery must put the second file of a pair into the stack of its photo.
+        let pairs = named
+            .iter()
+            .filter_map(|(c, ..)| Some((c.op?, c.p.stack.as_ref().filter(|s| s.pair)?.item)))
+            .collect();
+        journal::call(&self.db, move |c| {
+            journal::set_step_in_stack(c, steps, "verified", pairs)
+        })
+        .map_err(|e| e.to_string())?;
         failpoint!("import-after-verified");
         let mut linked = Vec::new();
         for (mut c, rel, side_rels) in named {
@@ -1954,7 +2509,17 @@ impl Run {
             dirs.insert(dir_rel.clone(), fd);
         }
         let dir = &dirs[&dir_rel];
-        let name = fsx::split(&c.p.rel).1;
+        let name = self.req.name_of(&c.p.rel);
+        // LIB-050: the two files of a pair keep one stem in the library.
+        let first = match c.p.stack.as_ref().and_then(|s| s.stem.clone()) {
+            Some(mut stem) => {
+                stem.extend_from_slice(
+                    &name.as_bytes()[group::stem_ext(name.as_bytes()).0.len()..],
+                );
+                std::ffi::OsString::from_vec(stem)
+            }
+            None => name.to_owned(),
+        };
         let taken_row = |rel: &Path| -> Result<bool, fsx::CopyError> {
             let b = rel.as_os_str().as_bytes();
             Ok(journal::rel_path_taken(reader, b).map_err(db_err)?
@@ -1962,9 +2527,9 @@ impl Run {
         };
         'cand: for n in 0..10_000u32 {
             let cand = if n == 0 {
-                name.to_owned()
+                first.clone()
             } else {
-                fsx::numbered(name, n)
+                fsx::numbered(&first, n)
             };
             let rel = dir_rel.join(&cand);
             if taken.contains(&rel) || taken_row(&rel)? {
@@ -2019,6 +2584,44 @@ fn lib_file_is(lib: std::os::fd::BorrowedFd<'_>, rel: &[u8], id: (u64, u64)) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kinds_of_names() {
+        let kind = |ext: &str| kind_by_name(OsStr::new(&format!("a.b.{ext}")));
+        for ext in [
+            "jpg", "JPEG", "jpe", "jfif", "png", "gif", "bmp", "webp", "heic", "HEIF", "hif",
+            "avif", "jxl", "tif", "tiff", "dng", "nef", "cr2", "arw", "cr3", "crw", "raf", "orf",
+            "rw2", "rwl", "mrw", "x3f",
+        ] {
+            assert_eq!(kind(ext), Some(MediaKind::Photo), "{ext}");
+        }
+        for ext in [
+            "mp4", "MOV", "m4v", "qt", "3gp", "3g2", "mkv", "webm", "avi", "mts", "m2ts", "mpg",
+            "mpeg", "wmv", "flv", "ogv",
+        ] {
+            assert_eq!(kind(ext), Some(MediaKind::Video), "{ext}");
+        }
+        for ext in [
+            "",
+            "txt",
+            "ts",
+            "raw",
+            "dat",
+            "psd",
+            "svg",
+            "xmp",
+            "jpg2",
+            "trashinfo",
+            "2",
+        ] {
+            assert_eq!(kind(ext), None, "{ext}");
+        }
+        for name in ["jpg", ".jpg", ""] {
+            assert_eq!(kind_by_name(OsStr::new(name)), None, "{name}");
+        }
+        // The import does not read these videos: their names do not go into its rules.
+        assert!(!video_name(OsStr::new("a.mkv")) && !raw_extension(OsStr::new("a.cr3")));
+    }
 
     #[test]
     fn civil_dates() {

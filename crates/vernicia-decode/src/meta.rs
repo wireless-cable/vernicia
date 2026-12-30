@@ -44,6 +44,8 @@ pub struct Meta {
     pub burst_id: Option<String>,
     /// The frame number in a burst series (Panasonic SequenceNumber). 0 is no series and is `None`.
     pub seq_no: Option<u32>,
+    /// The camera was not in a mode for a series (Canon ContinuousDrive).
+    pub single_shot: bool,
     /// BodySerialNumber.
     pub body_serial: Option<String>,
 }
@@ -130,14 +132,15 @@ pub fn exif_block<R: Read + Seek>(r: &mut R, max: u64) -> Option<Vec<u8>> {
     None
 }
 
-#[derive(Clone, Copy)]
-struct Tiff {
+/// The byte order of a TIFF structure.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tiff {
     le: bool,
 }
 
 impl Tiff {
     /// The byte order and the offset of IFD0 of a classic TIFF header.
-    fn header(h: &[u8]) -> Option<(Tiff, u32)> {
+    pub fn header(h: &[u8]) -> Option<(Tiff, u32)> {
         let t = match h.get(..4)? {
             b"II*\0" => Tiff { le: true },
             b"MM\0*" => Tiff { le: false },
@@ -145,7 +148,7 @@ impl Tiff {
         };
         Some((t, t.u32(h.get(4..8)?)))
     }
-    fn u16(self, b: &[u8]) -> u16 {
+    pub fn u16(self, b: &[u8]) -> u16 {
         let b = [b[0], b[1]];
         if self.le {
             u16::from_le_bytes(b)
@@ -153,13 +156,17 @@ impl Tiff {
             u16::from_be_bytes(b)
         }
     }
-    fn u32(self, b: &[u8]) -> u32 {
+    pub fn u32(self, b: &[u8]) -> u32 {
         let b = [b[0], b[1], b[2], b[3]];
         if self.le {
             u32::from_le_bytes(b)
         } else {
             u32::from_be_bytes(b)
         }
+    }
+    pub fn f64(self, b: &[u8]) -> f64 {
+        let (a, b) = (u64::from(self.u32(b)), u64::from(self.u32(&b[4..])));
+        f64::from_bits(if self.le { b << 32 | a } else { a << 32 | b })
     }
 }
 
@@ -295,13 +302,22 @@ fn meta(exif: &Exif) -> Meta {
             offset,
         })
     });
+    let make = text(field(Tag::Make));
+    let mut single_shot = false;
     let (burst_id, seq_no) = match field(Tag::MakerNote).map(|f| &f.value) {
-        Some(Value::Undefined(note, _)) => maker_note(note, exif.little_endian()),
+        Some(Value::Undefined(note, _)) => {
+            let t = Tiff {
+                le: exif.little_endian(),
+            };
+            let canon = make.as_deref().is_some_and(|m| m.starts_with("Canon"));
+            single_shot = canon && canon_single(exif.buf(), note, t) == Some(true);
+            maker_note(note, exif.little_endian())
+        }
         _ => (None, None),
     };
     Meta {
         capture,
-        make: text(field(Tag::Make)),
+        make,
         model: text(field(Tag::Model)),
         lens: text(field(Tag::LensModel)),
         exposure_time: ratio(Tag::ExposureTime),
@@ -314,6 +330,7 @@ fn meta(exif: &Exif) -> Meta {
             .and_then(subsec_ms),
         burst_id,
         seq_no,
+        single_shot,
         body_serial: field(Tag::BodySerialNumber).and_then(ascii).and_then(id),
     }
 }
@@ -349,6 +366,19 @@ fn note_entry(note: &[u8], t: Tiff, at: usize, tag: u16) -> Option<(u16, u32, [u
         (t.u16(&e[..2]) == tag)
             .then(|| (t.u16(&e[2..4]), t.u32(&e[4..8]), [e[8], e[9], e[10], e[11]]))
     })
+}
+
+/// True when a Canon camera was in a mode for single pictures. The MakerNote `note` has no head: its IFD is at byte 0, and offsets
+/// count from the start of the EXIF block `exif`. CameraSettings is tag 1, a list of SHORT. Its value 5 is ContinuousDrive: 0 is
+/// a single picture, and so are the silent modes 6 and 9. `None` without this value.
+fn canon_single(exif: &[u8], note: &[u8], t: Tiff) -> Option<bool> {
+    let (typ, count, v) = note_entry(note, t, 0, 0x0001)?;
+    if typ != 3 || count < 6 {
+        return None;
+    }
+    let at = usize::try_from(t.u32(&v)).ok()?.checked_add(2 * 5)?;
+    let drive = t.u16(exif.get(at..at.checked_add(2)?)?);
+    Some(matches!(drive, 0 | 6 | 9))
 }
 
 /// The burst identifier and the frame number of a MakerNote:
@@ -466,7 +496,7 @@ fn days_in_month(year: i64, month: u8) -> u8 {
 
 /// Seconds since 1970-01-01 of the date and time as they are, or `None` when a part is out of range. A leap
 /// second (60) counts as 59.
-fn unix_seconds(dt: &DateTime) -> Option<i64> {
+pub(crate) fn unix_seconds(dt: &DateTime) -> Option<i64> {
     let year = i64::from(dt.year);
     let ok = (1..=12).contains(&dt.month)
         && (1..=days_in_month(year, dt.month)).contains(&dt.day)
@@ -933,6 +963,65 @@ mod tests {
         assert_eq!(serial("a b"), None);
         assert_eq!(burst(b"a\x1bb"), None);
         assert_eq!(burst(b""), None);
+    }
+
+    /// The drive mode of a whole file: the offset in a Canon MakerNote counts from the start of the EXIF block. Controls: a mode for
+    /// a series, and the same note of another maker.
+    #[test]
+    fn canon_single_shot_of_a_file() {
+        const MARK: [u8; 10] = *b"\x00\x0cdrivemod";
+        let file = |make: &str, at: u32, mode: u8| {
+            let data = [&MARK[..], &[0, mode]].concat();
+            jpeg_bytes(
+                8,
+                8,
+                &Fx {
+                    make: Some(make.into()),
+                    maker_note: Some(maker_note_ifd(&[], &[(1, 3, 6, at.to_be_bytes())], &data)),
+                    ..Fx::default()
+                },
+            )
+        };
+        let place = |b: &[u8], what: &[u8]| b.windows(what.len()).position(|w| w == what);
+        let first = file("Canon", 0, 0);
+        let at = place(&first, &MARK).unwrap() - place(&first, b"MM\0*").unwrap();
+        let single = |make, mode| {
+            read_exif(&mut Cursor::new(file(make, at as u32, mode)), u64::MAX).single_shot
+        };
+        assert!(single("Canon", 0));
+        assert!(!single("Canon", 5));
+        assert!(!single("Sonya", 0));
+    }
+
+    /// Canon ContinuousDrive in both byte orders: single, silent single and series. Controls: a list that is too
+    /// short, another type, an offset past the end and the largest offset, and an IFD that is cut.
+    #[test]
+    fn canon_drive_mode() {
+        let drive = |le: bool, typ: u16, count: u32, at: u32, mode: u16| {
+            let b16 = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let b32 = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            let mut exif = vec![0xff; 20];
+            exif.extend([0, 7, 7, 7, 7].map(b16).concat());
+            exif.extend(b16(mode));
+            let mut note = [b16(1), b16(1), b16(typ)].concat();
+            note.extend([b32(count), b32(at)].concat());
+            (canon_single(&exif, &note, Tiff { le }), note, exif)
+        };
+        for le in [true, false] {
+            let single = |m: &u16| drive(le, 3, 6, 20, *m).0 == Some(true);
+            let modes: Vec<u16> = (0..11).filter(single).collect();
+            assert_eq!(modes, [0, 6, 9], "{le}");
+            assert_eq!(drive(le, 3, 6, 20, 5).0, Some(false));
+            assert_eq!(drive(le, 3, 5, 20, 0).0, None);
+            assert_eq!(drive(le, 4, 6, 20, 0).0, None);
+            for at in [21, 22, 0x7fff_ffff, u32::MAX] {
+                assert_eq!(drive(le, 3, 6, at, 0).0, None, "{at}");
+            }
+            let (_, note, exif) = drive(le, 3, 6, 20, 0);
+            for n in 0..note.len() {
+                assert_eq!(canon_single(&exif, &note[..n], Tiff { le }), None);
+            }
+        }
     }
 
     /// The BurstUUID entry of an Apple MakerNote with its value outside the MakerNote: an offset past the end, a

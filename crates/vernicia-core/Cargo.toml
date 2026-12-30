@@ -11,18 +11,21 @@ vernicia-proto.workspace = true
 # hooks: the progress handler that bounds a call of the thumbnail cache.
 rusqlite = { workspace = true, features = ["hooks"] }
 sha2.workspace = true
-quick-xml.workspace = true
-notify.workspace = true
 toml.workspace = true
-age.workspace = true
-zeroize.workspace = true
+age = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 # The NFC form of a password.
-unicode-normalization.workspace = true
+unicode-normalization = { workspace = true, optional = true }
 serde.workspace = true
 rustix.workspace = true
+# The lease of a file (`import::lease`): rustix has no call for it.
+libc.workspace = true
 vernicia-failpoint.workspace = true
 
 [features]
+default = ["vault"]
+# The store of locked pictures. Without it, the build has no code of the store and no encryption crate.
+vault = ["dep:age", "dep:zeroize", "dep:unicode-normalization"]
 # Failpoints for the crash tests of the IT tier.
 it = []
 

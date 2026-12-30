@@ -2,13 +2,14 @@
 //! IT-LIB-013 to IT-LIB-017, and the B6 and B7 rows of the import: the journal, the temp folder, sidecars and
 //! changes by another program during an import.
 //!
-//! Each test makes its source tree and its library below the build output, and opens the library with
-//! `Db::open_at` and a state folder there. No test reads or writes a folder of the user. A fake `Media` reads the
-//! first line of a file: `FAKE <capture time or -> <tag>` is a photo, `BAD` is a damaged file, each other file is not
-//! supported. A word `ph=<hex>` in the first line is the perceptual hash of the photo. The words `sub=<ms>`,
-//! `seq=<n>` and `burst=<id>` give the milliseconds of the capture time, the sequence number and the burst identifier
-//! of the camera, and `cam=<model>` gives another camera model. The word `mp=<offset>:<length>:<still or ->` gives the
-//! video part of a motion photo, and `mp=cut` a damaged part.
+//! Each test makes its source tree and its library below the build output, and opens the library with `Db::open_at` and
+//! a state folder there. No test reads or writes a folder of the user. A fake `Media` reads the first line of a file:
+//! `FAKE <capture time or -> <tag>` is a photo, `BAD` is a damaged file, each other file is not supported. A word
+//! `ph=<hex>` in the first line is the perceptual hash of the photo. The words `sub=<ms>`, `seq=<n>` and `burst=<id>`
+//! give the milliseconds of the capture time, the sequence number and the burst identifier of the camera, and
+//! `cam=<model>` gives another camera model. The word `raw` makes the photo a RAW file. The word
+//! `mp=<offset>:<length>:<still or ->` gives the video part of a motion photo, and `mp=cut` a damaged part. The word `vid=<header time or ->:<ms>`
+//! makes the file a video.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -27,6 +28,7 @@ use vernicia_core::import::{
     self, Media, MediaKind, Mode, Outcome, Probe, ProbeError, Report, Request, Skip,
 };
 use vernicia_core::pool::Pool;
+use vernicia_core::trash::{self, Desk};
 use vernicia_proto::{CaptureTime, Motion, ProbeInfo, Ratio, Size};
 
 /// 2024-05-01 12:00:00 on the camera clock.
@@ -113,6 +115,7 @@ impl Media for Fake {
         match words.next() {
             Some("FAKE") => {}
             Some("BAD") => return Err(ProbeError::Damaged("bad header".into())),
+            Some("HEIC") => return Err(ProbeError::NoHeic),
             _ => return Err(ProbeError::Unsupported),
         }
         if self.no_motion && word("mp=").is_some() {
@@ -125,9 +128,23 @@ impl Media for Fake {
             reached.send(()).unwrap();
             go.lock().unwrap().recv().unwrap();
         }
+        let video = word("vid=").map(|w| {
+            let (utc, ms) = w.split_once(':').unwrap();
+            vernicia_proto::Video {
+                duration_ms: ms.parse().ok(),
+                utc: utc.parse().ok(),
+                ..Default::default()
+            }
+        });
         Ok(Probe {
-            kind: MediaKind::Photo,
-            format: "fake".into(),
+            kind: match video {
+                Some(_) => MediaKind::Video,
+                None => MediaKind::Photo,
+            },
+            format: match line.split_whitespace().any(|w| w == "raw") {
+                true => import::RAW.into(),
+                false => "fake".into(),
+            },
             info: ProbeInfo {
                 size: Size {
                     width: 100,
@@ -148,10 +165,13 @@ impl Media for Fake {
                 focal_length: None,
                 iso: Some(0),
                 embedded_preview: None,
+                raw: false,
                 subsec_ms: None,
                 burst_id: None,
                 seq_no: None,
+                single_shot: word("single").is_some(),
                 body_serial: None,
+                video,
             },
             phash,
             subsec_ms: word("sub=").and_then(|w| w.parse().ok()),
@@ -366,7 +386,7 @@ fn check_hashes(
             .is_some_and(|n| {
                 n.is_empty()
                     || n.strip_prefix('-')
-                        .is_some_and(|n| n.parse::<u32>().is_ok())
+                        .is_some_and(|n| n.split('-').all(|n| n.parse::<u32>().is_ok()))
             })
     };
     let mut new = library_files(&d.lib);
@@ -688,14 +708,14 @@ fn a_second_adopt_adds_only_the_files_with_no_record() {
     // The owner puts a photo of the trash back by hand: it is not the file of the record.
     let item = item_of(&r, "2022/01/01/new.jpg");
     assert_eq!(
-        vernicia_core::item::trash(&db, &[item]).unwrap().done,
+        trash::trash(&db, &Desk::none(), &[item]).unwrap().done,
         [item]
     );
     put(&d.lib, "2022/01/01/new.jpg", &photo(None, "new"));
     let r = run(&db, request(&d.lib, Mode::Adopt));
     assert_eq!(
         r.outcome("2022/01/01/new.jpg"),
-        Some(&Outcome::Duplicate { item: Some(item) })
+        Some(&Outcome::DeletedBefore)
     );
     assert_eq!(r.counts().imported, 0);
 }
@@ -716,8 +736,11 @@ fn an_adopt_reports_changed_and_trashed_files() {
     assert_eq!(first.counts().imported, 7, "{first:#?}");
     assert_eq!(run(&db, request(&d.lib, Mode::Adopt)).counts().recorded, 7);
     let ids = ["trash", "gone", "bin"].map(|n| item_of(&first, &rel(n)));
-    assert_eq!(vernicia_core::item::trash(&db, &ids).unwrap().done.len(), 3);
-    fs::remove_dir_all(d.lib.join(format!(".vernicia/trash/{}", ids[1]))).unwrap();
+    assert_eq!(
+        trash::trash(&db, &Desk::none(), &ids).unwrap().done.len(),
+        3
+    );
+    fs::remove_file(d.lib.join(".vernicia/trash/files/gone.jpg")).unwrap();
     put(&d.lib, rel("new"), &photo(None, "changed"));
     put(&d.lib, rel("other"), &photo(None, "same"));
     put(&d.lib, rel("text"), b"no photo");
@@ -726,19 +749,74 @@ fn an_adopt_reports_changed_and_trashed_files() {
     put(&d.lib, rel("bin"), &photo(None, "another"));
     let (rows, files) = (library_rows(&db), originals(&d.lib));
     let r = run(&db, request(&d.lib, Mode::Adopt));
-    let dup = |i: usize| Outcome::Duplicate { item: Some(ids[i]) };
     for (n, want) in [
         ("same", Outcome::Recorded),
         ("new", Outcome::Skipped(Skip::Changed)),
         ("other", Outcome::Skipped(Skip::Changed)),
         ("text", Outcome::Skipped(Skip::Changed)),
-        ("trash", dup(0)),
-        ("gone", dup(1)),
+        ("trash", Outcome::DeletedBefore),
+        ("gone", Outcome::DeletedBefore),
         ("bin", Outcome::Skipped(Skip::InLibrary)),
     ] {
         assert_eq!(r.outcome(rel(n)), Some(&want), "{n}");
     }
     assert_eq!((library_rows(&db), originals(&d.lib)), (rows, files));
+}
+
+/// IT-LIB-016: the bytes of a photo in the trash are "deleted before", not a duplicate. *Import anyway* makes a second photo with its own path. Then
+/// the old one comes back to its first path, or its record goes: no file is replaced, and each photo keeps its rating. In move mode, the source
+/// goes only for *Import anyway*. Control: with the photo out of the trash, the same bytes are a duplicate.
+#[test]
+fn a_photo_in_the_trash_is_deleted_before() {
+    for (mode, back) in [(Mode::Copy, true), (Mode::Move, true), (Mode::Copy, false)] {
+        let d = dirs(&format!("trashed-before-{mode:?}-{back}"));
+        let bytes = photo(Some(MAY_1), "a");
+        let src = put(&d.src, "a.jpg", &bytes);
+        let db = open(&d);
+        let desk = Desk::none();
+        let old = item_of(&run(&db, request(&d.src, Mode::Copy)), "a.jpg");
+        let rate = |item: i64, n: i64| {
+            let q = "UPDATE item SET rating = ?2 WHERE id = ?1";
+            let job = db.writer().call(move |c| c.execute(q, [item, n]));
+            assert_eq!(job.recv().unwrap().unwrap(), 1);
+        };
+        rate(old, 4);
+        assert_eq!(trash::trash(&db, &desk, &[old]).unwrap().done, [old]);
+        let r = run(&db, request(&d.src, mode));
+        assert_eq!(r.outcome("a.jpg"), Some(&Outcome::DeletedBefore));
+        assert!(src.exists());
+        let id = import::folder_id(&d.src);
+        let r = run(&db, Request::import_anyway(&d.src, id, mode, "a.jpg"));
+        let new = item_of(&r, "a.jpg");
+        rate(new, 2);
+        assert_eq!(src.exists(), mode == Mode::Copy);
+        if !back {
+            for p in ["files/a.jpg", "info/a.jpg.trashinfo"] {
+                fs::remove_file(d.lib.join(".vernicia/trash").join(p)).unwrap();
+            }
+        }
+        let r = trash::refresh(&db, &desk).unwrap();
+        // The second photo has the same content, so the thumbnail stays.
+        assert_eq!((r.moved.done.len(), r.gone.len()), (0, 0));
+        let items = count(&db, "SELECT count(*) FROM item");
+        assert_eq!(items, 1 + i64::from(back));
+        if back {
+            assert_eq!(trash::restore(&db, &desk, &[old]).unwrap().done, [old]);
+        }
+        let live = "SELECT count(*) FROM item WHERE trashed_at IS NULL AND rating = ";
+        assert_eq!(count(&db, &format!("{live} 2")), 1);
+        assert_eq!(count(&db, &format!("{live} 4")), i64::from(back));
+        let files = library_files(&d.lib);
+        assert_eq!(files.len(), 1 + usize::from(back), "{files:?}");
+        assert_eq!(files, library_rows(&db));
+        assert_eq!(files.contains_key(&b"2024/05/01/a.jpg"[..]), back);
+        put(&d.src, "a.jpg", &bytes);
+        let r = run(&db, request(&d.src, Mode::Copy));
+        assert!(matches!(
+            r.outcome("a.jpg"),
+            Some(Outcome::Duplicate { .. })
+        ));
+    }
 }
 
 /// IT-IMP-050: an adopt of files of one folder (files that the owner dropped) records these files only. B7: it refuses
@@ -796,6 +874,73 @@ fn a_rebuild_with_each_file_recorded_ends() {
         assert_eq!(r.counts().recorded, recorded as usize, "{r:#?}");
         assert_eq!(r.rebuild_open, !recorded, "{r:#?}");
     }
+}
+
+/// VIEW-016, LIB-001: a folder with photos becomes the library. Its photos are not new, also after a cancel or a stop and the
+/// second try. Control: a later import gives a new picture.
+#[test]
+fn the_photos_of_an_existing_folder_are_not_new() {
+    let d = dirs("existing-unseen");
+    let new = |db: &Db| {
+        let items = count(db, "SELECT count(*) FROM item");
+        (
+            items,
+            count(db, "SELECT count(*) FROM item WHERE unseen = 1"),
+        )
+    };
+    put(&d.lib, "2024/05/01/a.jpg", &photo(Some(MAY_1), "a"));
+    // The open looks for the first bytes of a real photo.
+    put(&d.lib, "2024/05/03/real.jpg", b"\xff\xd8\xff\xe0");
+    let db = open_how(&d, How::New).unwrap();
+    assert_eq!(new(&db), (0, 0));
+    // The adopt of one folder is a part of it, and then the program stops.
+    run(&db, request(d.lib.join("2024/05"), Mode::Adopt));
+    assert_eq!(new(&db), (1, 0));
+    drop(db);
+    put(
+        &d.lib,
+        "2024/05/02/b.jpg",
+        &photo(Some(MAY_1 + 86_400), "b"),
+    );
+    let db = open_how(&d, How::Rebuild).unwrap();
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert!(!r.rebuild_open, "{r:#?}");
+    assert_eq!(new(&db), (2, 0));
+    put(&d.src, "c.jpg", &photo(Some(MAY_1 + 9), "c"));
+    run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(new(&db), (3, 1));
+}
+
+/// VIEW-016: the pictures of an import are new. After a rebuild of a lost database, no picture is new. The control: an
+/// import after the rebuild gives a new picture.
+#[test]
+fn a_rebuild_shows_no_new_pictures() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dirs("rebuild-unseen");
+    let unseen = |db: &Db| count(db, "SELECT count(*) FROM item WHERE unseen = 1");
+    put(&d.src, "a.jpg", &photo(Some(MAY_1), "a"));
+    let db = open(&d);
+    run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(unseen(&db), 1);
+    db.library_id().unwrap();
+    drop(db);
+    fs::remove_file(d.lib.join(".vernicia/vernicia.db")).unwrap();
+    let db = open_how(&d, How::Rebuild).unwrap();
+    // A folder of the layout with no permission to read keeps the rebuild open.
+    let items = |db: &Db| (count(db, "SELECT count(*) FROM item"), unseen(db));
+    let closed = d.lib.join("2023");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    fs::remove_dir(&closed).unwrap();
+    assert!(r.rebuild_open, "{r:#?}");
+    assert_eq!(items(&db), (1, 0));
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert!(!r.rebuild_open, "{r:#?}");
+    assert_eq!(items(&db), (1, 0));
+    put(&d.src, "b.jpg", &photo(Some(MAY_1 + 9), "b"));
+    run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(unseen(&db), 1);
 }
 
 /// LIB-048, IMP-050: a file that changed after its record has an item, so a file that no decoder reads next to it does
@@ -1028,6 +1173,33 @@ fn a_file_with_no_motion_answer_stays_at_its_source() {
     }
 }
 
+/// MED-020: in a build with no HEVC decoder, a HEIC photo stays at its source in each mode, with its own reason and with no
+/// row and no temp file. The rebuild of a lost database stays open for it. Control: the photo next to it imports.
+#[test]
+fn a_heic_photo_with_no_decoder_stays_at_its_source() {
+    for mode in [Mode::Copy, Mode::Move, Mode::Adopt] {
+        let d = dirs(&format!("no-heic-{mode:?}"));
+        let from = match mode {
+            Mode::Adopt => d.lib.join("2024/05/01"),
+            _ => d.src.clone(),
+        };
+        put(&from, "a.heic", b"HEIC");
+        put(&from, "n.jpg", &photo(Some(MAY_1), "n"));
+        let db = open(&d);
+        let r = run(&db, request(&from, mode));
+        assert_eq!(r.outcome("a.heic"), Some(&Outcome::Skipped(Skip::NoHeic)));
+        assert!(item_of(&r, "n.jpg") > 0);
+        assert!(from.join("a.heic").is_file());
+        assert_eq!(count(&db, "SELECT count(*) FROM file"), 1);
+        assert_eq!(tmp_entries(&d.lib), 0);
+    }
+    let (d, _) = lost_library("no-heic-rebuild");
+    put(&d.lib, "2024/05/09/a.heic", b"HEIC");
+    let db = open_how(&d, How::Rebuild).unwrap();
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert!(r.counts().imported > 0 && db.rebuilding());
+}
+
 /// LIB-012: a motion photo goes to the trash and back with the same part, the same bytes and the same time.
 #[test]
 fn motion_photo_goes_to_the_trash_and_back() {
@@ -1037,11 +1209,11 @@ fn motion_photo_goes_to_the_trash_and_back() {
     let item = item_of(&run(&db, request(&d.src, Mode::Copy)), "a.jpg");
     let (rows, files) = (parts(&db), originals(&d.lib));
     assert_eq!(rows["a.jpg"], [Some(120), Some(80), Some(7)]);
-    let moved = vernicia_core::item::trash(&db, &[item]).unwrap();
+    let moved = trash::trash(&db, &Desk::none(), &[item]).unwrap();
     assert_eq!(moved.done, [item]);
     assert!(library_files(&d.lib).is_empty());
     assert_eq!(parts(&db), rows);
-    let moved = vernicia_core::item::restore(&db, &[item]).unwrap();
+    let moved = trash::restore(&db, &Desk::none(), &[item]).unwrap();
     assert_eq!(moved.done, [item]);
     assert_eq!((parts(&db), originals(&d.lib)), (rows, files));
     check_library(&db, &d.lib);
@@ -1223,10 +1395,30 @@ fn deleted_before_and_import_anyway() {
         Some(Outcome::Imported { .. })
     ));
     assert!(d.src.join("b.jpg").exists() && d.src.join("c.jpg").exists());
-    let anyway = run(
-        &db,
-        Request::import_anyway(&d.src, import::folder_id(&d.src), Mode::Copy, "b.jpg"),
+    // The request takes only the file that the report showed. A file that is gone gives an empty report.
+    let entry = r.entries.iter().find(|e| e.path == Path::new("b.jpg"));
+    let shown = |mode| Request {
+        file: entry.unwrap().file,
+        ..Request::import_anyway(&d.src, import::folder_id(&d.src), mode, "b.jpg")
+    };
+    fs::rename(d.src.join("b.jpg"), d.root.join("b.jpg")).unwrap();
+    let gone = run(&db, shown(Mode::Copy));
+    let nothing = gone.entries.is_empty() && gone.not_done.is_empty();
+    assert!(
+        nothing && gone.stopped.is_none() && !gone.cancelled,
+        "{gone:?}"
     );
+    for mode in [Mode::Copy, Mode::Move] {
+        put(&d.src, "b.jpg", &photo(Some(MAY_1), "other"));
+        let other = run(&db, shown(mode));
+        assert_eq!(
+            other.outcome("b.jpg"),
+            Some(&Outcome::Failed("the file changed after the report".into()))
+        );
+        assert!(d.src.join("b.jpg").exists());
+    }
+    fs::rename(d.root.join("b.jpg"), d.src.join("b.jpg")).unwrap();
+    let anyway = run(&db, shown(Mode::Copy));
     assert_eq!(anyway.entries.len(), 1, "{anyway:#?}");
     let nb = item_of(&anyway, "b.jpg");
     let (rows_b, rows_c): (i64, i64) = (
@@ -1698,6 +1890,125 @@ fn move_keeps_a_source_written_in_place() {
         library_files(&d.lib).get(&b"2024/05/01/a.jpg"[..]),
         Some(&sha(&a))
     );
+    assert!(!d.src.join("w.jpg").exists());
+    check_library(&db, &d.lib);
+}
+
+/// IT-IMP-010: a program stops in the middle of a write of `a.jpg`, with the file open and an old modification time, and it ends the
+/// write after the import. The import leaves the file with a reason, and the next import gets the full file. `b.jpg` is the same
+/// with its sidecar. The controls: a program has `c.jpg` open for a read only, and the import takes it.
+#[test]
+fn a_source_that_a_program_still_writes_is_not_ready() {
+    for mode in [Mode::Copy, Mode::Move] {
+        let d = dirs(&format!("open-source-{mode:?}"));
+        let db = open(&d);
+        let full = photo(Some(MAY_1), "a-with-a-long-end");
+        let (half, rest) = full.split_at(full.len() - 4);
+        let a = put(&d.src, "a.jpg", half);
+        let b = put(&d.src, "b.jpg", &photo(Some(MAY_1), "b"));
+        let side = put(&d.src, "b.jpg.xmp", b"<x/>");
+        let c = put(&d.src, "c.jpg", &photo(Some(MAY_1), "c"));
+        for p in [&a, &b, &side, &c] {
+            set_old_time(p);
+        }
+        let append = |p: &Path| fs::File::options().append(true).open(p).unwrap();
+        let (mut writer, side_writer) = (append(&a), append(&side));
+        let _reader = fs::File::open(&c).unwrap();
+        let r = run(&db, request(&d.src, mode));
+        for name in ["a.jpg", "b.jpg"] {
+            assert_eq!(r.outcome(name), Some(&Outcome::Skipped(Skip::Open)));
+        }
+        assert!(item_of(&r, "c.jpg") > 0);
+        assert!(a.exists() && b.exists() && side.exists(), "{mode:?}");
+        assert_eq!(c.exists(), mode == Mode::Copy);
+        assert_eq!(library_files(&d.lib).len(), 1);
+        writer.write_all(rest).unwrap();
+        drop((writer, side_writer));
+        let r = run(&db, request(&d.src, mode));
+        assert!(item_of(&r, "a.jpg") > 0 && item_of(&r, "b.jpg") > 0);
+        let library = library_files(&d.lib);
+        assert_eq!(library.get(&b"2024/05/01/a.jpg"[..]), Some(&sha(&full)));
+        assert_eq!(a.exists(), mode == Mode::Copy);
+        check_library(&db, &d.lib);
+    }
+}
+
+/// IT-IMP-010, IT-LIB-050, IMP-018: a program has one file of a RAW+JPEG pair open for a write. Both files and the edited version of
+/// the JPEG stay at the source, and the next import makes one photo of them. The control: with no open file, the first import makes
+/// it. `Y.jpg` is another photo, and each import takes it.
+#[test]
+fn a_pair_with_a_file_that_a_program_writes_waits_as_a_whole() {
+    for mode in [Mode::Copy, Mode::Move] {
+        for written in [None, Some("X.dng"), Some("X.JPG")] {
+            let what = format!("{mode:?} {written:?}");
+            let d = dirs(&format!("open-pair-{mode:?}-{}", written.unwrap_or("none")));
+            let db = open(&d);
+            let pair = ["X.dng", "X.JPG", "X_modified.jpg"];
+            put(&d.src, pair[0], &raw_ph(MAY_1, "X", 1));
+            put(&d.src, pair[1], &photo_ph(Some(MAY_1), "X", 0));
+            put(&d.src, pair[2], &photo_ph(Some(MAY_1), "edit", 0));
+            put(&d.src, "Y.jpg", &photo_ph(Some(MAY_1 + 5), "Y", 0));
+            let writer = written.map(|name| {
+                let path = d.src.join(name);
+                fs::File::options().append(true).open(path).unwrap()
+            });
+            let r = run(&db, request(&d.src, mode));
+            assert_eq!(r.entries.len(), 4, "{what} {r:#?}");
+            assert!(item_of(&r, "Y.jpg") > 0, "{what}");
+            for name in pair {
+                let open = r.outcome(name) == Some(&Outcome::Skipped(Skip::Open));
+                assert_eq!(open, written.is_some(), "{what} {name} {r:#?}");
+                assert!(!open || d.src.join(name).exists(), "{what} {name}");
+            }
+            drop(writer);
+            if written.is_some() {
+                assert_eq!(library_files(&d.lib).len(), 1, "{what}");
+                run(&db, request(&d.src, mode));
+            }
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 2, "{what}");
+            assert_eq!(count(&db, "SELECT count(*) FROM version"), 4, "{what}");
+            check_library(&db, &d.lib);
+        }
+    }
+}
+
+/// IT-IMP-010: a program opens `a.jpg` and the sidecar of `b.jpg` for a write after their copies, and it writes after the import.
+/// The two photos are in the library, and the move keeps their sources with a note, so the write is not lost. The control:
+/// `w.jpg` goes. The gate: the probe of `w.jpg` holds the batch.
+#[test]
+fn move_keeps_a_source_that_a_program_opens_after_the_copy() {
+    let d = dirs("open-late");
+    let bytes = photo(Some(MAY_1), "a");
+    let a = put(&d.src, "a.jpg", &bytes);
+    let b = put(&d.src, "b.jpg", &photo(Some(MAY_1), "b"));
+    let side = put(&d.src, "b.jpg.xmp", b"<x/>");
+    put(&d.src, "w.jpg", &photo(Some(MAY_1), "WAIT"));
+    let db = open(&d);
+    let (media, reached, go) = gated();
+    let req = request(&d.src, Mode::Move);
+    let imp = import::start(Arc::clone(&db), pool(), media, req, None).unwrap();
+    // The probe comes after the hash of each file of the batch, and so after the first question.
+    reached.recv_timeout(PATIENCE).unwrap();
+    let append = |p: &Path| fs::File::options().append(true).open(p).unwrap();
+    let (mut writer, side_writer) = (append(&a), append(&side));
+    go.send(()).unwrap();
+    let r = imp.wait();
+    for name in ["a.jpg", "b.jpg", "w.jpg"] {
+        assert!(item_of(&r, name) > 0, "{name}");
+    }
+    let mut notes = r.notes.clone();
+    notes.sort();
+    assert_eq!(
+        notes,
+        [
+            "a.jpg: the source stays: another program writes it now",
+            "b.jpg: the source stays: the sidecar b.jpg.xmp: another program writes it now"
+        ]
+    );
+    writer.write_all(b"more").unwrap();
+    drop((writer, side_writer));
+    assert_eq!(fs::read(&a).unwrap(), [&bytes[..], b"more"].concat());
+    assert!(b.exists() && side.exists());
     assert!(!d.src.join("w.jpg").exists());
     check_library(&db, &d.lib);
 }
@@ -2533,6 +2844,14 @@ fn crash_at_each_step() {
             (finished, rolled_back, 0),
             "{point:?} {rec:?}"
         );
+        // EVT-030: the pictures that the import and the recovery added are in one group. The job of the import is gone.
+        let added = file_rows(&db).len() as i64 - 1;
+        let groups: Vec<u64> = groups(&db).iter().map(|g| g.pictures).collect();
+        match added {
+            0 => assert_eq!(groups, [1], "{point:?}"),
+            n => assert_eq!(groups, [n as u64, 1], "{point:?}"),
+        }
+        assert_eq!(count(&db, "SELECT count(*) FROM import_job"), 0);
         check_library(&db, &d.lib);
         check_hashes(&d, &db, &sources, &old);
         // The second move finishes the import: each file is in the library once.
@@ -2739,10 +3058,11 @@ fn full_disk_stops_cleanly() {
             &photo(Some(MAY_1), &format!("{i}{}", "s".repeat(10_000))),
         );
     }
-    for i in 0..3 {
-        let mut big = photo(Some(MAY_1), &format!("big{i}"));
+    // LIB-050: the first large file is the RAW file of the last small one. It stays when its JPEG is moved.
+    for (name, tag) in [("a063.dng", "raw"), ("z1.jpg", "big1"), ("z2.jpg", "big2")] {
+        let mut big = photo(Some(MAY_1), tag);
         big.resize(3 << 20, b'b');
-        put(&d.src, format!("z{i}.jpg"), &big);
+        put(&d.src, name, &big);
     }
     let out = Command::new("unshare")
         .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o size=8m tmpfs \"$1\" && exec \"$2\" --exact full_disk_child --nocapture --test-threads=1", "sh"])
@@ -2760,7 +3080,7 @@ fn full_disk_stops_cleanly() {
 }
 
 /// The source folder of the tests with random points: more than one batch, with files of several units of 256 KiB,
-/// sidecars, equal names in two folders and two equal files.
+/// sidecars, equal names in two folders, two equal files, and RAW files with their JPEG.
 #[cfg(feature = "it")]
 fn put_random_source(src: &Path) {
     for i in 0..150 {
@@ -2776,6 +3096,11 @@ fn put_random_source(src: &Path) {
                 format!("side {i}").as_bytes(),
             );
         }
+    }
+    // LIB-050: RAW files with their JPEG, over the batches.
+    for i in (5..150).step_by(15) {
+        let raw = photo(Some(MAY_1 + i % 3 * 86_400), &format!("raw r{i}"));
+        put(src, format!("d{}/p{}.dng", i % 2, i / 2), &raw);
     }
     put(src, "equal.jpg", &photo(Some(MAY_1), "r3"));
 }
@@ -2973,10 +3298,13 @@ fn a_deleted_database_loses_no_original() {
     let r = run(&db, request(&d.src, Mode::Move));
     assert_eq!(r.counts().imported, 4, "{r:#?}");
     let bin = item_of(&r, "bin.jpg");
-    assert_eq!(vernicia_core::item::trash(&db, &[bin]).unwrap().done, [bin]);
+    assert_eq!(
+        trash::trash(&db, &Desk::none(), &[bin]).unwrap().done,
+        [bin]
+    );
     drop(db);
     let dir = d.lib.join(".vernicia");
-    let before = (originals(&d.lib), originals(&dir.join("trash")));
+    let before = (originals(&d.lib), originals(&dir.join("trash/files")));
     assert_eq!((before.0.len(), before.1.len()), (4, 1));
     let mut kept: Vec<_> = (before.0.values().chain(before.1.values()))
         .map(|v| v.0.clone())
@@ -2987,7 +3315,10 @@ fn a_deleted_database_loses_no_original() {
     fs::remove_file(dir.join("vernicia.db")).unwrap();
     let e = Db::open_at(&d.lib, &d.state).err().expect("no database");
     assert_eq!(e.kind, vernicia_core::db::Kind::Lost, "{e}");
-    assert_eq!((originals(&d.lib), originals(&dir.join("trash"))), before);
+    assert_eq!(
+        (originals(&d.lib), originals(&dir.join("trash/files"))),
+        before
+    );
 
     let away = d.root.join("away");
     fs::rename(&dir, &away).unwrap();
@@ -2995,10 +3326,67 @@ fn a_deleted_database_loses_no_original() {
     assert_eq!(count(&db, "SELECT count(*) FROM item"), 0);
     let r = run(&db, request(&d.lib, Mode::Adopt));
     assert_eq!(r.stopped, None);
-    assert_eq!((originals(&d.lib), originals(&away.join("trash"))), before);
+    assert_eq!(
+        (originals(&d.lib), originals(&away.join("trash/files"))),
+        before
+    );
     let files = library_files(&d.lib);
     assert_eq!(files.len(), 4);
     assert_eq!(library_rows(&db), files, "{r:#?}");
+}
+
+/// VLT-006, VLT-007: an import, the trash, an adopt and a rebuild of the database never read or change the folder of the
+/// store, and the bytes of a locked picture are "deleted before". Here the files of the store have the plain bytes: an
+/// adopt that read the folder would add them. The control: the same bytes in the library folder get a record.
+#[test]
+fn the_folder_of_the_store_stays_as_it_is() {
+    let d = dirs("store");
+    let locked = photo(Some(MAY_1), "locked");
+    put(&d.src, "locked.jpg", &locked);
+    put(&d.src, "other.jpg", &photo(Some(MAY_1), "other"));
+    let db = open(&d);
+    let first = run(&db, request(&d.src, Mode::Copy));
+    let (id, other) = (item_of(&first, "locked.jpg"), item_of(&first, "other.jpg"));
+    // What a lock leaves: no row of the item, no plain file, and the files of the store.
+    db.writer()
+        .call(move |c| c.execute("DELETE FROM item WHERE id = ?1", [id]))
+        .recv()
+        .unwrap()
+        .unwrap();
+    fs::remove_file(d.lib.join("2024/05/01/locked.jpg")).unwrap();
+    let store = d.lib.join(".vernicia/vault");
+    put(&store, "format", b"vernicia-vault 1\n");
+    put(&store, "slots/00", b"slot");
+    for f in ["tmp/00", "00/00.m", "00/00.0", "2024/05/01/locked.jpg"] {
+        put(&store, f, &locked);
+    }
+    let before = originals(&store);
+    assert_eq!(before.len(), 6);
+
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(r.outcome("locked.jpg"), Some(&Outcome::DeletedBefore));
+    assert_eq!(
+        trash::trash(&db, &Desk::none(), &[other]).unwrap().done,
+        [other]
+    );
+    assert_eq!(
+        trash::restore(&db, &Desk::none(), &[other]).unwrap().done,
+        [other]
+    );
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_eq!((r.counts().imported, r.counts().recorded), (0, 1), "{r:#?}");
+    drop(db);
+    assert_eq!(originals(&store), before);
+
+    fs::remove_file(d.lib.join(".vernicia/vernicia.db")).unwrap();
+    let db = open_how(&d, How::Rebuild).expect("rebuild");
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_eq!(r.counts().imported, 1, "{r:#?}");
+    assert!(!db.rebuilding());
+    assert_eq!(originals(&store), before);
+    put(&d.lib, "2024/05/01/locked.jpg", &locked);
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_eq!(r.counts().imported, 1, "the control: {r:#?}");
 }
 
 /// Opens the library of `d` with `how`.
@@ -3044,7 +3432,10 @@ fn lost_library(name: &str) -> (Dirs, String) {
     let r = run(&db, request(&d.src, Mode::Copy));
     assert_eq!(r.counts().imported, 72, "{r:#?}");
     let (bin, item) = (item_of(&r, "bin.jpg"), item_of(&r, "p00.jpg"));
-    assert_eq!(vernicia_core::item::trash(&db, &[bin]).unwrap().done, [bin]);
+    assert_eq!(
+        trash::trash(&db, &Desk::none(), &[bin]).unwrap().done,
+        [bin]
+    );
     let dir = d.lib.join(".vernicia");
     db.writer()
         .call(move |c| {
@@ -3072,7 +3463,11 @@ fn lost_library(name: &str) -> (Dirs, String) {
     put(&dir, "backup/vernicia-v3.db", b"old backup");
     put(&dir, "library-id.0123456789abcdef.tmp", b"old id");
     put(&dir, "notes.txt", b"of the owner");
+    // The numbered folder of an older version.
     let rel = format!(".vernicia/trash/{bin}/2024/05/01/bin.jpg");
+    fs::create_dir_all(d.lib.join(&rel).parent().unwrap()).unwrap();
+    fs::rename(dir.join("trash/files/bin.jpg"), d.lib.join(&rel)).unwrap();
+    fs::remove_file(dir.join("trash/info/bin.jpg.trashinfo")).unwrap();
     assert!(d.lib.join(&rel).is_file());
     (d, rel)
 }
@@ -3135,10 +3530,9 @@ fn check_rebuilt(d: &Dirs, old: &BTreeMap<Vec<u8>, State>, photos: &BTreeMap<Vec
 /// IT-LIB-048 (core): the rebuild of a lost database. The open refuses the library and changes nothing: that is the
 /// control run with the declined offer. `How::Rebuild` makes the new database, and the adopt in place records each
 /// file. The old files keep their bytes, the trash keeps its paths, and the recoveries of the start and a new trash do
-/// not touch them. A new item in the trash gets a folder that no old item has.
+/// not touch them. A new item gets an id that no old folder in the trash has.
 #[test]
 fn a_lost_database_is_made_again() {
-    use vernicia_core::item;
     let (d, bin) = lost_library("rebuild");
     let dir = d.lib.join(".vernicia");
     let (photos, old) = (originals(&d.lib), originals(&dir));
@@ -3156,7 +3550,10 @@ fn a_lost_database_is_made_again() {
     assert_eq!(count(&db, "SELECT count(*) FROM item"), 0, "no old -wal");
     // The recoveries of the start of a library.
     assert_eq!(db.library_id().unwrap().len(), 16);
-    assert_eq!(item::finish_trash(&db).unwrap().done, [0i64; 0]);
+    assert_eq!(
+        trash::refresh(&db, &Desk::none()).unwrap().moved.done,
+        [0i64; 0]
+    );
     import::recover(&db, &Fake::default()).unwrap();
     // An adopt of one folder does not end the rebuild.
     run(&db, request(d.lib.join("undated"), Mode::Adopt));
@@ -3184,8 +3581,14 @@ fn a_lost_database_is_made_again() {
     let first = count(&db, "SELECT min(id) FROM item");
     let old_id: i64 = bin.split('/').nth(2).unwrap().parse().unwrap();
     assert!(first > old_id, "{first} {old_id}");
-    assert_eq!(item::trash(&db, &[first]).unwrap().done, [first]);
-    assert_eq!(item::restore(&db, &[first]).unwrap().done, [first]);
+    assert_eq!(
+        trash::trash(&db, &Desk::none(), &[first]).unwrap().done,
+        [first]
+    );
+    assert_eq!(
+        trash::restore(&db, &Desk::none(), &[first]).unwrap().done,
+        [first]
+    );
     drop(db);
     check_rebuilt(&d, &old, &photos);
 
@@ -3777,7 +4180,7 @@ fn rebuild_child() {
     };
     let db = open_how(&d, how).unwrap();
     db.library_id().unwrap();
-    vernicia_core::item::finish_trash(&db).unwrap();
+    trash::refresh(&db, &Desk::none()).unwrap();
     import::recover(&db, &Fake::default()).unwrap();
     run(&db, request(&d.lib, Mode::Adopt));
 }
@@ -4146,7 +4549,7 @@ fn perceptual_duplicates() {
     assert!(
         r.notes
             .iter()
-            .any(|n| n.starts_with("1 library items have no perceptual hash")),
+            .any(|n| n.starts_with("One photo of the library was not compared yet.")),
         "{:?}",
         r.notes
     );
@@ -5087,6 +5490,55 @@ fn bursts_by_tag_and_by_time() {
     check_library(&db, &d.lib);
 }
 
+/// LIB-046: pictures that somebody took one after another are no burst. The camera tells that they are single shots, or there are
+/// only two of them, or half a second is between them. A later import does not join the single shots, and a series that the user
+/// split or made stays as it is. The controls: the same times without the word of the camera are a burst, and so are single
+/// shots with one burst identifier.
+#[test]
+fn single_shots_are_no_burst() {
+    let d = dirs("single-shots");
+    let put_all = |dir: &str, base: i64, name: &str, ms: &[i64], more: &str| {
+        for (i, ms) in ms.iter().enumerate() {
+            let text = format!("{name}{i} sub={ms} {more}");
+            put(
+                &d.root,
+                format!("{dir}/{name}{i}.jpg"),
+                &photo(Some(MAY_1 + base), &text),
+            );
+        }
+    };
+    let fast = [0, 100, 200];
+    put_all("1", 0, "s", &fast, "single");
+    put_all("1", 100, "c", &fast, "");
+    put_all("1", 200, "p", &[0, 100], "");
+    put_all("1", 300, "g", &[0, 100, 600], "");
+    put_all("1", 400, "t", &fast, "burst=T1 single");
+    let db = open(&d);
+    let r = run(&db, request(d.root.join("1"), Mode::Copy));
+    let of = |n: &str| {
+        (0..3)
+            .map(|i| item_of(&r, &format!("{n}{i}.jpg")))
+            .collect::<Vec<_>>()
+    };
+    let (c, t) = (of("c"), of("t"));
+    let pair = [item_of(&r, "p0.jpg"), item_of(&r, "p1.jpg")];
+    let set = |items: &[i64]| (items[0], items.to_vec());
+    assert_eq!(burst_sets(&db), [set(&c), set(&t)]);
+
+    vernicia_core::series::split(&db, vec![c[0]]).unwrap();
+    vernicia_core::series::make(&db, pair.to_vec()).unwrap();
+    // One frame near each: with a frame of the user, it would be a burst.
+    put_all("2", 200, "u", &[150], "");
+    put_all("2", 0, "w", &[150], "");
+    put_all("2", 100, "v", &[150], "");
+    let r = run(&db, request(d.root.join("2"), Mode::Copy));
+    assert_eq!(r.counts().imported, 3, "{r:#?}");
+    let mut want = [set(&pair), set(&t)];
+    want.sort();
+    assert_eq!(burst_sets(&db), want);
+    check_library(&db, &d.lib);
+}
+
 /// IT-LIB-046: a burst of 5 frames with the files 63 to 67 of an import: the batch of 64 files ends in the burst.
 /// The import groups it as one set. The control: the 62 other files, 10 s apart, are in no set.
 #[test]
@@ -5531,7 +5983,7 @@ fn a_file_at_the_path_of_a_trashed_item_is_unrecorded() {
     let db = open(&d);
     let r = run(&db, request(&d.src, Mode::Copy));
     let gone = item_of(&r, "gone.jpg");
-    let m = vernicia_core::item::trash(&db, &[gone]).unwrap();
+    let m = trash::trash(&db, &Desk::none(), &[gone]).unwrap();
     assert_eq!(m.done, [gone]);
     let new = photo(Some(MAY_1), "new");
     put(&d.lib, "2024/05/01/gone.jpg", &new);
@@ -6101,11 +6553,17 @@ fn a_sidecar_that_waits_stays_with_its_file() {
 /// Runs the import of `sidecar_crash_child` in `mode` and stops it at the failpoint `point`.
 #[cfg(feature = "it")]
 fn crash_import(d: &Dirs, mode: &str, point: &str) {
+    crash_import_at(d, mode, point, 1);
+}
+
+/// [`crash_import`], at the time number `times` that the import comes to the failpoint.
+#[cfg(feature = "it")]
+fn crash_import_at(d: &Dirs, mode: &str, point: &str, times: u32) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "sidecar_crash_child", "--nocapture"])
         .env(CHILD, &d.root)
         .env("VERNICIA_IMPORT_TEST_MODE", mode)
-        .env(vernicia_failpoint::ENV, point)
+        .env(vernicia_failpoint::ENV, format!("{point}#{times}"))
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
@@ -6408,8 +6866,12 @@ fn v1_library_migrates() {
     assert_eq!(grid(&db), [3, 2, 4, 1]);
     check_library(&db, &d.lib);
     // A burst import into the migrated library.
-    put(&d.src, "f0.jpg", &photo(Some(MAY_1 + 7), "f0 sub=0"));
-    put(&d.src, "f1.jpg", &photo(Some(MAY_1 + 7), "f1 sub=500"));
+    put(&d.src, "f0.jpg", &photo(Some(MAY_1 + 7), "f0 sub=0 seq=1"));
+    put(
+        &d.src,
+        "f1.jpg",
+        &photo(Some(MAY_1 + 7), "f1 sub=500 seq=2"),
+    );
     let imp = run(&db, request(&d.src, Mode::Copy));
     let f0 = item_of(&imp, "f0.jpg");
     assert_eq!(burst_sets(&db), [(f0, vec![f0, item_of(&imp, "f1.jpg")])]);
@@ -6574,7 +7036,7 @@ fn later_frames_join_a_library_set() {
     put(
         &d.root,
         "card3/f5.jpg",
-        &photo(Some(MAY_1 + 1), "f5 sub=500"),
+        &photo(Some(MAY_1 + 1), "f5 sub=299"),
     );
     put(
         &d.root,
@@ -6613,13 +7075,13 @@ fn later_frames_join_a_library_set() {
 #[test]
 fn a_bridge_frame_merges_two_sets() {
     let d = dirs("burst-merge");
-    for (name, ms) in [("a0", 0), ("a1", 200), ("b0", 1400), ("b1", 1600)] {
+    for (seq, (name, ms)) in (1..).zip([("a0", 0), ("a1", 200), ("b0", 1400), ("b1", 1600)]) {
         put(
             &d.root,
             format!("card1/{name}.jpg"),
             &photo(
                 Some(MAY_1 + ms / 1000),
-                &format!("{name} sub={}", ms % 1000),
+                &format!("{name} sub={} seq={seq}", ms % 1000),
             ),
         );
     }
@@ -6634,7 +7096,11 @@ fn a_bridge_frame_merges_two_sets() {
             r.get(0)
         })
         .unwrap();
-    put(&d.root, "card2/m.jpg", &photo(Some(MAY_1), "m sub=800"));
+    put(
+        &d.root,
+        "card2/m.jpg",
+        &photo(Some(MAY_1), "m sub=800 seq=9"),
+    );
     let r2 = run(&db, request(d.root.join("card2"), Mode::Copy));
     assert_eq!(r2.bursts, [(a0, 5)]);
     assert_eq!(count(&db, "SELECT count(*) FROM burst"), 1);
@@ -6780,7 +7246,7 @@ fn crafted_burst_sets_are_dissolved() {
         put(
             &d.root,
             format!("first/p{i}.jpg"),
-            &photo(Some(MAY_1 + 100 * i), &format!("p{i} sub=0")),
+            &photo(Some(MAY_1 + 100 * i), &format!("p{i} sub=0 seq=1")),
         );
     }
     let db = open(&d);
@@ -6821,7 +7287,11 @@ fn crafted_burst_sets_are_dissolved() {
         0
     );
     // A frame 0.5 s after p3.
-    put(&d.src, "n.jpg", &photo(Some(MAY_1 + 300), "n sub=500"));
+    put(
+        &d.src,
+        "n.jpg",
+        &photo(Some(MAY_1 + 300), "n sub=500 seq=2"),
+    );
     let r2 = run(&db, request(&d.src, Mode::Copy));
     assert!(
         !r2.notes.iter().any(|n| n.contains("not grouped")),
@@ -6838,21 +7308,29 @@ fn crafted_burst_sets_are_dissolved() {
 #[test]
 fn a_new_set_gets_its_first_frame_as_the_cover() {
     let d = dirs("burst-first-cover");
-    put(&d.root, "first/a.jpg", &photo(Some(MAY_1), "a sub=500"));
+    put(
+        &d.root,
+        "first/a.jpg",
+        &photo(Some(MAY_1), "a sub=500 seq=2"),
+    );
     let db = open(&d);
     let r1 = run(&db, request(d.root.join("first"), Mode::Copy));
     let a = item_of(&r1, "a.jpg");
     assert!(r1.bursts.is_empty());
-    put(&d.root, "second/f.jpg", &photo(Some(MAY_1), "f sub=100"));
+    put(
+        &d.root,
+        "second/f.jpg",
+        &photo(Some(MAY_1), "f sub=100 seq=1"),
+    );
     put(
         &d.root,
         "second/g0.jpg",
-        &photo(Some(MAY_1 + 50), "g0 sub=100"),
+        &photo(Some(MAY_1 + 50), "g0 sub=100 seq=1"),
     );
     put(
         &d.root,
         "second/g1.jpg",
-        &photo(Some(MAY_1 + 50), "g1 sub=300"),
+        &photo(Some(MAY_1 + 50), "g1 sub=300 seq=2"),
     );
     let r2 = run(&db, request(d.root.join("second"), Mode::Copy));
     let (f, g0) = (item_of(&r2, "f.jpg"), item_of(&r2, "g0.jpg"));
@@ -6965,4 +7443,1857 @@ fn crash_before_the_grouping() {
     );
     assert_eq!(grid(&db).len(), 1);
     check_library(&db, &d.lib);
+}
+
+/// The RAW file of a shot for the fake media, with the perceptual hash `ph`.
+fn raw_ph(ts: i64, tag: &str, ph: u64) -> Vec<u8> {
+    photo_ph(Some(ts), &format!("raw {tag}"), ph)
+}
+
+/// The stack of `item`: the number and the library path of each version, and true for the current one.
+fn stack_of(db: &Db, item: i64) -> Vec<(i64, String, bool)> {
+    let c = db.reader().unwrap();
+    let mut s = c
+        .prepare(
+            "SELECT v.seq, CAST(f.rel_path AS TEXT), v.id IS i.current_version_id FROM item i \
+             JOIN version v ON v.item_id = i.id JOIN file f ON f.id = v.file_id WHERE i.id = ?1 ORDER BY v.seq",
+        )
+        .unwrap();
+    s.query_map([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The one photo with the JPEG `jpeg` as its original and its current version and the RAW file `raw`, both below the
+/// day folder. Gives its item.
+fn check_pair(db: &Db, jpeg: &str, raw: &str) -> i64 {
+    let day = "2024/05/01";
+    let path = format!("{day}/{jpeg}");
+    let item: i64 = db
+        .reader()
+        .unwrap()
+        .query_row(
+            "SELECT v.item_id FROM version v JOIN file f ON f.id = v.file_id WHERE f.rel_path = CAST(?1 AS BLOB)",
+            [&path],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stack_of(db, item),
+        [(0, path.clone(), true), (1, format!("{day}/{raw}"), false)]
+    );
+    let rows = vernicia_core::grid::rows(&db.reader().unwrap(), &[item]).unwrap();
+    let marks = (rows[0].versions, rows[0].raw);
+    assert_eq!(marks, (1, true), "the RAW file is no version");
+    let file = rows[0].file.as_ref().unwrap();
+    assert_eq!(file.rel_path, Path::new(&path), "the grid shows the JPEG");
+    item
+}
+
+/// IT-LIB-050, IMP-017: a RAW file and the JPEG of the same shot become one photo that shows the JPEG, in each order:
+/// both in one import, the JPEG first, and the RAW file first. In copy and in move mode. `X.dng.xmp` and `X.xmp` belong
+/// to the RAW file, and `X.JPG.xmp` to the JPEG. A move deletes each source. A new import finds both files as
+/// duplicates of the one photo. The control: `Y.jpg`, a photo of another second, is its own item.
+#[test]
+fn a_raw_file_and_its_jpeg_are_one_photo() {
+    let files = [
+        ("X.dng", raw_ph(MAY_1, "X", 1)),
+        ("X.dng.xmp", b"dng side".to_vec()),
+        ("X.xmp", b"side".to_vec()),
+        ("X.JPG", photo_ph(Some(MAY_1), "X", 0)),
+        ("X.JPG.xmp", b"jpg side".to_vec()),
+        ("Y.jpg", photo_ph(Some(MAY_1 + 5), "Y", 0)),
+    ];
+    for mode in [Mode::Copy, Mode::Move] {
+        // The files of each import.
+        for (order, parts) in [
+            ("both", vec![&files[..]]),
+            ("jpeg-first", vec![&files[3..], &files[..3]]),
+            ("raw-first", vec![&files[..3], &files[3..]]),
+        ] {
+            let what = format!("{mode:?} {order}");
+            let d = dirs(&format!("pair-{mode:?}-{order}"));
+            let db = open(&d);
+            let mut all = BTreeMap::new();
+            for part in parts {
+                for (rel, bytes) in part {
+                    put(&d.src, rel, bytes);
+                }
+                all.extend(library_files(&d.src));
+                let r = run(&db, request(&d.src, mode));
+                assert_eq!((&r.stopped, r.counts().failed), (&None, 0), "{what} {r:#?}");
+                assert!(r.possible.is_empty(), "{what} {r:#?}");
+                check_library(&db, &d.lib);
+                check_hashes(&d, &db, &all, &BTreeMap::new());
+            }
+            let left = library_files(&d.src).len();
+            assert_eq!(left, if mode == Mode::Move { 0 } else { 6 }, "{what}");
+            let item = check_pair(&db, "X.JPG", "X.dng");
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 2, "{what}");
+            let sides = rows_of(
+                &db,
+                "SELECT s.rel_path, f.rel_path FROM sidecar s JOIN file f ON f.id = s.file_id",
+            );
+            for (side, file) in [
+                ("X.dng.xmp", "X.dng"),
+                ("X.xmp", "X.dng"),
+                ("X.JPG.xmp", "X.JPG"),
+            ] {
+                let at = |n: &str| format!("2024/05/01/{n}").into_bytes();
+                assert_eq!(sides.get(&at(side)), Some(&at(file)), "{what} {side}");
+            }
+            for (rel, bytes) in &files {
+                put(&d.src, rel, bytes);
+            }
+            let again = run(&db, request(&d.src, mode));
+            for rel in ["X.dng", "X.JPG"] {
+                let want = Outcome::Duplicate { item: Some(item) };
+                assert_eq!(again.outcome(rel), Some(&want), "{what} {rel}");
+            }
+            assert_eq!(library_files(&d.src).len(), 6, "{what}");
+            check_library(&db, &d.lib);
+        }
+    }
+}
+
+/// IT-LIB-050, LIB-015: the files that are no pair follow the other rules, and no file goes to a wrong photo. The
+/// library has the JPEG files `A.jpg` and `B.jpg`. In a later import, these files stay at the source as near
+/// duplicates: a RAW file with another name, a file with the name of a RAW file that is none, and a second RAW file of
+/// one photo. These become their own photo: a RAW file of another second, one with a far hash, and one with other
+/// milliseconds. The control: `A.arw` joins `A.jpg`.
+#[test]
+fn a_raw_file_of_another_shot_joins_no_photo() {
+    let d = dirs("pair-controls");
+    let db = open(&d);
+    let first = d.root.join("first");
+    put(&first, "A.jpg", &photo_ph(Some(MAY_1), "A sub=100", 0));
+    put(&first, "B.jpg", &photo_ph(Some(MAY_1 + 9), "B", 0));
+    let r = run(&db, request(&first, Mode::Copy));
+    let (a, b) = (item_of(&r, "A.jpg"), item_of(&r, "B.jpg"));
+    for (rel, bytes) in [
+        ("1/A.arw", raw_ph(MAY_1, "a1 sub=100", 1)),
+        ("2/A.dng", raw_ph(MAY_1, "a2", 1)),
+        ("3/A.dng", raw_ph(MAY_1, "a3 sub=200", 0b1110)),
+        ("4/C.dng", raw_ph(MAY_1 + 9, "c", 1)),
+        ("5/B.dng", photo_ph(Some(MAY_1 + 9), "no-r", 1)),
+        ("6/B.dng", raw_ph(MAY_1 + 10, "b6", 1)),
+        ("7/B.dng", raw_ph(MAY_1 + 9, "b7", u64::MAX)),
+    ] {
+        put(&d.src, rel, &bytes);
+    }
+    let r = run(&db, request(&d.src, Mode::Move));
+    assert_eq!(r.stopped, None, "{r:#?}");
+    check_counts(&r, 7);
+    assert_eq!(item_of(&r, "1/A.arw"), a);
+    for (rel, item) in [("2/A.dng", a), ("4/C.dng", b), ("5/B.dng", b)] {
+        assert_eq!(
+            r.outcome(rel),
+            Some(&Outcome::NearDuplicate { item }),
+            "{rel}"
+        );
+        assert!(d.src.join(rel).exists(), "{rel}");
+    }
+    for rel in ["3/A.dng", "6/B.dng", "7/B.dng"] {
+        assert!(![a, b].contains(&item_of(&r, rel)), "{rel}");
+    }
+    check_pair(&db, "A.jpg", "A.arw");
+    assert_eq!(stack_of(&db, b).len(), 1);
+    // A second JPEG with the name of the pair does not replace the first one.
+    put(
+        &d.src,
+        "8/A.jpg",
+        &photo_ph(Some(MAY_1), "small sub=100", 3),
+    );
+    let r = run(&db, request(&d.src, Mode::Move));
+    assert_eq!(
+        r.outcome("8/A.jpg"),
+        Some(&Outcome::NearDuplicate { item: a })
+    );
+    check_pair(&db, "A.jpg", "A.arw");
+    check_library(&db, &d.lib);
+}
+
+/// IT-LIB-050: in one folder, the names and the capture second tell the pair, also with far hashes. The controls: with
+/// another second, with no RAW data or with no capture time, the two are two photos.
+#[test]
+fn the_names_tell_a_pair_in_one_folder() {
+    let d = dirs("pair-folder");
+    let db = open(&d);
+    for (dir, jpeg, other) in [
+        (
+            "1",
+            photo_ph(Some(MAY_1), "1", 0),
+            raw_ph(MAY_1, "1", u64::MAX),
+        ),
+        (
+            "2",
+            photo_ph(Some(MAY_1 + 10), "2", 0),
+            raw_ph(MAY_1 + 11, "2", 0),
+        ),
+        (
+            "3",
+            photo_ph(Some(MAY_1 + 20), "3", 0),
+            photo_ph(Some(MAY_1 + 20), "n3", u64::MAX),
+        ),
+        ("4", photo(None, "4"), photo(None, "raw 4")),
+    ] {
+        put(&d.src, format!("{dir}/P{dir}.jpeg"), &jpeg);
+        put(&d.src, format!("{dir}/P{dir}.DNG"), &other);
+    }
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(r.counts().imported, 8, "{r:#?}");
+    check_pair(&db, "P1.jpeg", "P1.DNG");
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 7);
+    check_library(&db, &d.lib);
+}
+
+/// IT-LIB-050, LIB-046: the frames of a burst have one second and near hashes. Each RAW file joins the JPEG with its
+/// name, in one folder, in two folders of one import and in a later import. The set has one frame for each shot. The
+/// control: a frame with only a RAW file is its own photo in the set.
+#[test]
+fn raw_files_of_a_burst_join_their_own_frame() {
+    for tag in ["burst=U", "seq"] {
+        for order in ["one-folder", "two-folders", "jpeg-first", "raw-first"] {
+            let d = dirs(&format!("pair-burst-{}-{order}", tag.len()));
+            let db = open(&d);
+            let (jpegs, raws) = match order {
+                "one-folder" => ("src", "src"),
+                "two-folders" => ("src/a", "src/b"),
+                _ => ("jpegs", "raws"),
+            };
+            let word = |i: u64| match tag {
+                "seq" => format!("seq={}", i + 1),
+                tag => tag.to_owned(),
+            };
+            for i in 0..5 {
+                let raw = raw_ph(MAY_1, &format!("{i} {}", word(i)), i);
+                put(&d.root.join(raws), format!("F{i}.dng"), &raw);
+                if i < 4 {
+                    let jpeg = photo_ph(Some(MAY_1), &format!("{i} {}", word(i)), i);
+                    put(&d.root.join(jpegs), format!("F{i}.jpg"), &jpeg);
+                }
+            }
+            for dir in match order {
+                "jpeg-first" => vec![jpegs, raws],
+                "raw-first" => vec![raws, jpegs],
+                _ => vec!["src"],
+            } {
+                let r = run(&db, request(d.root.join(dir), Mode::Copy));
+                assert_eq!(r.counts().duplicate, 0, "{tag} {order} {r:#?}");
+            }
+            for i in 0..4 {
+                check_pair(&db, &format!("F{i}.jpg"), &format!("F{i}.dng"));
+            }
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 5, "{tag} {order}");
+            let sets = burst_sets(&db);
+            assert_eq!(sets.len(), 1, "{tag} {order}");
+            assert_eq!(sets[0].1.len(), 5, "{tag} {order}");
+            check_library(&db, &d.lib);
+        }
+    }
+}
+
+/// IT-LIB-050, LIB-013: other photos have the names of the pair. Both files of the pair get the same number, and also
+/// the sidecar. The control: the other photos stay as they are.
+#[test]
+fn a_pair_with_taken_names_keeps_one_stem() {
+    let d = dirs("pair-names");
+    let db = open(&d);
+    let first = d.root.join("first");
+    put(&first, "X.jpg", &photo_ph(Some(MAY_1 + 50), "other", 0));
+    run(&db, request(&first, Mode::Copy));
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    put(&d.src, "X.dng", &raw_ph(MAY_1, "X", 0));
+    put(&d.src, "X.xmp", b"side");
+    let old = library_files(&d.lib);
+    let sources = library_files(&d.src);
+    let r = run(&db, request(&d.src, Mode::Move));
+    assert_eq!(r.counts().imported, 2, "{r:#?}");
+    check_pair(&db, "X-1.jpg", "X-1.dng");
+    assert!(d.lib.join("2024/05/01/X-1.xmp").exists());
+    check_library(&db, &d.lib);
+    check_hashes(&d, &db, &sources, &old);
+}
+
+/// IT-LIB-050, IMP-018: the edits and the exports of each file of a pair go into its one stack, and the JPEG stays the
+/// original and the current version. The same is true when the RAW file with an export was in the library first.
+#[test]
+fn versions_of_a_pair_join_its_stack() {
+    let d = dirs("pair-versions");
+    let db = open(&d);
+    let first = d.root.join("first");
+    let dng = raw_ph(MAY_1, "X", 0);
+    let export = photo_ph(Some(MAY_1), "export", 0);
+    put(&first, "X.dng", &dng);
+    put(&first, "darktable_exported/X.jpg", &export);
+    let r = run(&db, request(&first, Mode::Copy));
+    let item = item_of(&r, "X.dng");
+    let day = |n: &str| format!("2024/05/01/{n}");
+    assert_eq!(
+        stack_of(&db, item),
+        [
+            (0, day("X.dng"), true),
+            (1, day("darktable_exported/X.jpg"), false)
+        ],
+        "an export is not the JPEG of the camera"
+    );
+    put(&d.src, "X.dng", &dng);
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    put(&d.src, "X_modified.jpg", &photo_ph(Some(MAY_1), "Xm", 0));
+    put(&d.src, "X_modified.dng", &raw_ph(MAY_1, "Xr", 0));
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(r.counts().imported, 3, "{r:#?}");
+    assert_eq!(
+        stack_of(&db, item),
+        [
+            (0, day("X.jpg"), true),
+            (1, day("darktable_exported/X.jpg"), false),
+            (2, day("X.dng"), false),
+            (3, day("X_modified.dng"), false),
+            (4, day("X_modified.jpg"), false),
+        ]
+    );
+    check_library(&db, &d.lib);
+    // Control: an edit of a copy of the export goes into the stack of the RAW file. It has another stem, so it is not
+    // the JPEG of the camera.
+    let d = dirs("pair-versions-edit");
+    let db = open(&d);
+    let first = d.root.join("first");
+    put(&first, "X.dng", &dng);
+    put(&first, "darktable_exported/X.jpg", &export);
+    let item = item_of(&run(&db, request(&first, Mode::Copy)), "X.dng");
+    put(&d.src, "Z.jpg", &export);
+    put(&d.src, "Z_modified.jpg", &photo_ph(Some(MAY_1), "Zm", 0));
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(item_of(&r, "Z_modified.jpg"), item);
+    assert_eq!(stack_of(&db, item)[0], (0, day("X.dng"), true));
+    // Both files are new, and the versions name the two of them.
+    let d = dirs("pair-versions-new");
+    let db = open(&d);
+    for (rel, bytes) in [
+        ("X.dng", dng),
+        ("X.jpg", photo_ph(Some(MAY_1), "X", 0)),
+        ("X_modified.dng", raw_ph(MAY_1, "Xr", 0)),
+        ("X_modified.jpg", photo_ph(Some(MAY_1), "Xm", 0)),
+        ("darktable_exported/X.jpg", export),
+    ] {
+        put(&d.src, rel, &bytes);
+    }
+    let r = run(&db, request(&d.src, Mode::Copy));
+    let item = item_of(&r, "X.jpg");
+    assert_eq!(stack_of(&db, item).len(), 5, "{r:#?}");
+    assert_eq!(stack_of(&db, item)[0], (0, day("X.jpg"), true));
+    check_library(&db, &d.lib);
+}
+
+/// IT-LIB-050, LIB-012, LIB-016: the trash and the restore move both files. A RAW file does not join a photo in the
+/// trash: it stays at the source, and the trash keeps its photo at the next start. After *Empty trash*, a new import
+/// lists both files as deleted before. *Import anyway* on each gives the one photo again, in each order.
+#[test]
+fn a_pair_goes_to_the_trash_and_back() {
+    let (jpeg, raw) = (photo_ph(Some(MAY_1), "X", 0), raw_ph(MAY_1, "X", 0));
+    for order in [["X.jpg", "X.dng"], ["X.dng", "X.jpg"]] {
+        let d = dirs("pair-trash");
+        let db = open(&d);
+        put(&d.src, "X.jpg", &jpeg);
+        put(&d.src, "X.dng", &raw);
+        run(&db, request(&d.src, Mode::Copy));
+        let item = check_pair(&db, "X.jpg", "X.dng");
+        let files = library_files(&d.lib);
+        assert_eq!(
+            trash::trash(&db, &Desk::none(), &[item]).unwrap().done,
+            [item]
+        );
+        assert!(library_files(&d.lib).is_empty());
+        assert_eq!(
+            trash::restore(&db, &Desk::none(), &[item]).unwrap().done,
+            [item]
+        );
+        assert_eq!(library_files(&d.lib), files);
+        check_pair(&db, "X.jpg", "X.dng");
+        trash::trash(&db, &Desk::none(), &[item]).unwrap();
+        db.writer()
+            .call(move |c| c.execute("DELETE FROM item WHERE id = ?1", [item]))
+            .recv()
+            .unwrap()
+            .unwrap();
+        let r = run(&db, request(&d.src, Mode::Move));
+        for rel in order {
+            assert_eq!(r.outcome(rel), Some(&Outcome::DeletedBefore), "{rel}");
+        }
+        for rel in order {
+            let id = import::folder_id(&d.src);
+            let r = run(&db, Request::import_anyway(&d.src, id, Mode::Copy, rel));
+            assert_eq!(r.counts().imported, 1, "{r:#?}");
+        }
+        check_pair(&db, "X.jpg", "X.dng");
+        check_library(&db, &d.lib);
+    }
+    let d = dirs("pair-in-trash");
+    let db = open(&d);
+    put(&d.src, "X.jpg", &jpeg);
+    let r = run(&db, request(&d.src, Mode::Move));
+    let item = item_of(&r, "X.jpg");
+    trash::trash(&db, &Desk::none(), &[item]).unwrap();
+    put(&d.src, "X.dng", &raw);
+    let r = run(&db, request(&d.src, Mode::Move));
+    assert_eq!(r.outcome("X.dng"), Some(&Outcome::NearDuplicate { item }));
+    assert!(d.src.join("X.dng").exists());
+    assert_eq!(
+        trash::refresh(&db, &Desk::none()).unwrap().moved,
+        Default::default()
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM item WHERE trashed_at IS NULL"),
+        0
+    );
+}
+
+/// IT-LIB-050, IMP-050, LIB-048: adopt in place makes one photo of a pair in one folder, also when only one file has
+/// its record already. After the loss of the database, the new one has the same photo. No file changes. The control:
+/// the photos of an older version, one for each file, stay as they are.
+#[test]
+fn adopt_and_a_rebuild_find_a_pair() {
+    let d = dirs("pair-adopt");
+    let day = d.lib.join("2024/05/01");
+    let (jpeg, raw) = (photo_ph(Some(MAY_1), "X", 0), raw_ph(MAY_1, "X", 0));
+    let adopt = |db: &Arc<Db>| run(db, request(&d.lib, Mode::Adopt));
+    for order in [["X.jpg", "X.dng"], ["X.dng", "X.jpg"]] {
+        let _ = fs::remove_dir_all(&d.lib);
+        let _ = fs::remove_dir_all(&d.state);
+        fs::create_dir_all(&d.lib).unwrap();
+        let db = open(&d);
+        for rel in order {
+            put(&day, rel, if rel == "X.jpg" { &jpeg } else { &raw });
+            let r = adopt(&db);
+            assert!(r.possible.is_empty(), "{r:#?}");
+        }
+        check_pair(&db, "X.jpg", "X.dng");
+        assert_eq!(count(&db, "SELECT count(*) FROM item"), 1);
+        check_library(&db, &d.lib);
+    }
+    let old = originals(&d.lib);
+    fs::remove_dir_all(d.lib.join(".vernicia")).unwrap();
+    fs::remove_dir_all(&d.state).unwrap();
+    let db = open(&d);
+    adopt(&db);
+    check_pair(&db, "X.jpg", "X.dng");
+    assert_eq!(originals(&d.lib), old);
+    // Two photos, as an older version recorded them.
+    db.writer()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO item (kind, capture_ts, date_known, day) SELECT kind, capture_ts, 1, day FROM item; \
+                 UPDATE version SET item_id = (SELECT max(id) FROM item), seq = 0 WHERE seq = 1;",
+            )
+        })
+        .recv()
+        .unwrap()
+        .unwrap();
+    let r = adopt(&db);
+    assert_eq!(r.counts().recorded, 2, "{r:#?}");
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 2);
+}
+
+/// IT-LIB-050, IT-IMP-040: the write of the rows of a batch fails. The recovery of the batch can write the RAW file of
+/// a pair, but not the other new photo. The report has the RAW file as imported into its photo, and its source stays.
+/// The control: the other photo is not done.
+#[test]
+fn a_record_error_reports_the_raw_file_of_a_pair() {
+    let d = dirs("pair-record-error");
+    let db = open(&d);
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    let item = item_of(&run(&db, request(&d.src, Mode::Move)), "X.jpg");
+    put(&d.src, "X.dng", &raw_ph(MAY_1, "X", 0));
+    put(&d.src, "b.jpg", &photo(Some(MAY_1 + 9), "b"));
+    arm_record_failure(&db);
+    let r = run(&db, request(&d.src, Mode::Move));
+    disarm_record_failure(&db);
+    assert!(r.stopped.is_some(), "{r:#?}");
+    assert_eq!(r.outcome("X.dng"), Some(&Outcome::Imported { item }));
+    assert_eq!(r.not_done, [PathBuf::from("b.jpg")]);
+    check_counts(&r, 2);
+    assert_eq!(library_files(&d.src).len(), 2);
+    check_pair(&db, "X.jpg", "X.dng");
+}
+
+/// IT-LIB-050, IMP-013: a cancel after the JPEG of a pair is in the library and before its RAW file. In move mode, the
+/// source of the RAW file stays. The next import gives the one photo.
+#[test]
+fn a_cancel_between_the_files_of_a_pair_loses_none() {
+    let d = dirs("pair-cancel");
+    let db = open(&d);
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    // The copy of a file of more than one unit stops at a cancel.
+    let mut raw = photo_ph(Some(MAY_1), "WAIT raw X", 0);
+    raw.resize(1 << 20, b'r');
+    put(&d.src, "X.dng", &raw);
+    let sources = library_files(&d.src);
+    let (media, reached, go) = gated();
+    let req = request(&d.src, Mode::Move);
+    let imp = import::start(Arc::clone(&db), pool(), media, req, None).unwrap();
+    reached.recv_timeout(PATIENCE).unwrap();
+    assert!(!d.src.join("X.jpg").exists(), "the JPEG is moved first");
+    imp.cancel();
+    go.send(()).unwrap();
+    let r = imp.wait();
+    assert!(r.cancelled);
+    assert_eq!(r.not_done, [PathBuf::from("X.dng")], "{r:#?}");
+    check_library(&db, &d.lib);
+    check_hashes(&d, &db, &sources, &BTreeMap::new());
+    run(&db, request(&d.src, Mode::Move));
+    check_pair(&db, "X.jpg", "X.dng");
+    check_hashes(&d, &db, &sources, &BTreeMap::new());
+}
+
+/// IT-LIB-050, IT-IMP-010, IT-IMP-011: a crash at each step of a move with the second file of a pair, then the recovery
+/// and a second move. The library or the source has each file after each step, and the end is one photo that shows the
+/// JPEG. `first` is in the library before the move: with none, the move has both files, and the crash comes in the
+/// batch of the JPEG or in the batch of the RAW file. The control: each child stops at its failpoint.
+#[cfg(feature = "it")]
+#[test]
+fn a_crash_at_each_step_of_a_pair_loses_no_file() {
+    // The failpoint, and true when the recovery finishes the batch.
+    let points = [
+        ("import-after-planned", false),
+        ("import-after-copy", false),
+        ("import-after-flush", false),
+        ("import-after-verified", false),
+        ("import-after-file-link", true),
+        ("import-after-link", true),
+        ("import-after-renamed", true),
+        ("import-after-recorded", true),
+        ("import-after-source-delete", true),
+    ];
+    let files = [
+        ("X.jpg", photo_ph(Some(MAY_1), "X", 0)),
+        ("X.dng", raw_ph(MAY_1, "X", 0)),
+    ];
+    for (first, batch) in [(Some(0), 1), (Some(1), 1), (None, 1), (None, 2)] {
+        for (point, finishes) in points {
+            let what = format!("{first:?} batch {batch} {point}");
+            let d = dirs("pair-crash");
+            let db = open(&d);
+            if let Some(i) = first {
+                put(&d.src, files[i].0, &files[i].1);
+                run(&db, request(&d.src, Mode::Move));
+            }
+            drop(db);
+            let old = library_files(&d.lib);
+            for (i, (rel, bytes)) in files.iter().enumerate() {
+                if first != Some(i) {
+                    put(&d.src, rel, bytes);
+                    put(&d.src, format!("{rel}.xmp"), rel.as_bytes());
+                }
+            }
+            let sources = library_files(&d.src);
+            // The copies and the checks of the pool come to their failpoint one time for each file and each sidecar.
+            let times = match (batch, point) {
+                (1, _) => 1,
+                (_, "import-after-copy") => 3,
+                _ => 2,
+            };
+            crash_import_at(&d, "move", point, times);
+            let db = open(&d);
+            let rec = import::recover(&db, &Fake::default()).unwrap();
+            assert_eq!((rec.refused, rec.waiting), (0, 0), "{what} {rec:?}");
+            assert!(rec.unrecorded.is_empty(), "{what} {rec:?}");
+            check_library(&db, &d.lib);
+            check_hashes(&d, &db, &sources, &old);
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM item"),
+                i64::from(finishes || first.is_some() || batch == 2),
+                "{what}"
+            );
+            if finishes && (first.is_some() || batch == 2) {
+                check_pair(&db, "X.jpg", "X.dng");
+            }
+            let r = run(&db, request(&d.src, Mode::Move));
+            assert_eq!(r.stopped, None, "{what}");
+            check_pair(&db, "X.jpg", "X.dng");
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 1, "{what}");
+            check_library(&db, &d.lib);
+            check_hashes(&d, &db, &sources, &old);
+        }
+    }
+}
+
+/// IT-LIB-050, LIB-012: a crash leaves a RAW file at `renamed`, and its photo goes to the trash before the recovery.
+/// The RAW file becomes its own photo, and the photo stays in the trash at the next start. The control is
+/// `a_crash_at_each_step_of_a_pair_loses_no_file`: with the photo out of the trash, the RAW file joins it.
+#[cfg(feature = "it")]
+#[test]
+fn a_recovered_raw_file_leaves_the_trash_alone() {
+    let d = dirs("pair-crash-trash");
+    let db = open(&d);
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    let r = run(&db, request(&d.src, Mode::Move));
+    let item = item_of(&r, "X.jpg");
+    drop(db);
+    put(&d.src, "X.dng", &raw_ph(MAY_1, "X", 0));
+    crash_import_at(&d, "move", "import-after-renamed", 1);
+    let db = open(&d);
+    trash::trash(&db, &Desk::none(), &[item]).unwrap();
+    let rec = import::recover(&db, &Fake::default()).unwrap();
+    assert_eq!(rec.finished, 1, "{rec:?}");
+    assert_eq!(
+        trash::refresh(&db, &Desk::none()).unwrap().moved,
+        Default::default()
+    );
+    assert_eq!(stack_of(&db, item).len(), 1);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM item WHERE trashed_at IS NULL"),
+        1
+    );
+    assert_eq!(library_files(&d.lib).len(), 1);
+}
+
+/// The stacks of the library: the file names of each item, sorted. The first one is the original.
+fn stacks_of(db: &Db) -> Vec<Vec<String>> {
+    let c = db.reader().unwrap();
+    let mut s = c.prepare("SELECT id FROM item").unwrap();
+    let ids: Vec<i64> = s
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let name = |p: String| p.rsplit('/').next().unwrap().to_owned();
+    let mut out: Vec<Vec<String>> = ids
+        .into_iter()
+        .map(|id| stack_of(db, id).into_iter().map(|v| name(v.1)).collect())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Loses the database of `d` and makes it again from the library folder (LIB-048).
+fn rebuild(d: &Dirs, db: Arc<Db>) -> Arc<Db> {
+    drop(db);
+    fs::remove_dir_all(d.lib.join(".vernicia")).unwrap();
+    fs::remove_dir_all(&d.state).unwrap();
+    let db = open(d);
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_eq!(r.stopped, None, "{r:#?}");
+    db
+}
+
+/// IT-LIB-050: one source folder has 70 pairs with far hashes, so the pairs go over the batches. The order of the files
+/// does not change the photos: both in one import, the JPEG files first, or the RAW files first. In copy mode and in
+/// adopt in place. The control: `Z.jpg` has another second than `Z.dng`, so the two are two photos.
+#[test]
+fn far_pairs_of_one_folder_join_in_each_order() {
+    for mode in [Mode::Copy, Mode::Adopt] {
+        for first in [None, Some("jpg"), Some("dng")] {
+            let what = format!("{mode:?} {first:?}");
+            let d = dirs("pair-far");
+            let db = open(&d);
+            let (root, day) = match mode {
+                Mode::Adopt => (&d.lib, "2024/05/01/"),
+                _ => (&d.src, ""),
+            };
+            for ext in first.into_iter().chain([""]) {
+                for i in 0..70 {
+                    if ext != "dng" {
+                        let jpeg = photo_ph(Some(MAY_1 + i), &i.to_string(), 0);
+                        put(root, format!("{day}P{i}.jpg"), &jpeg);
+                    }
+                    if ext != "jpg" {
+                        let raw = raw_ph(MAY_1 + i, &i.to_string(), u64::MAX);
+                        put(root, format!("{day}P{i}.dng"), &raw);
+                    }
+                }
+                if ext != "dng" {
+                    put(
+                        root,
+                        format!("{day}Z.jpg"),
+                        &photo_ph(Some(MAY_1 + 100), "Z", 0),
+                    );
+                }
+                if ext != "jpg" {
+                    put(root, format!("{day}Z.dng"), &raw_ph(MAY_1 + 101, "Z", 0));
+                }
+                let r = run(&db, request(root, mode));
+                assert_eq!((&r.stopped, r.counts().failed), (&None, 0), "{what} {r:#?}");
+            }
+            assert_eq!(count(&db, "SELECT count(*) FROM item"), 72, "{what}");
+            for i in 0..70 {
+                check_pair(&db, &format!("P{i}.jpg"), &format!("P{i}.dng"));
+            }
+            check_library(&db, &d.lib);
+        }
+    }
+}
+
+/// IT-LIB-050, LIB-013, LIB-048: one file of a pair has a number in the library, because another photo or another
+/// sidecar had its name. A new database after a loss has the same photos. The control: the other photos stay on their
+/// own.
+#[test]
+fn a_rebuild_finds_a_pair_with_a_number() {
+    let jpeg = photo_ph(Some(MAY_1), "X", 0);
+    let raw = raw_ph(MAY_1, "X", 1);
+    let other = |ext: &str| (format!("X.{ext}"), photo_ph(Some(MAY_1 + 50), "o", 0));
+    // The files of the library before, then the two files of the pair in order, and the names of the pair.
+    for (before, pair, names) in [
+        (vec![other("dng")], ["jpg", "dng"], ["X.jpg", "X-1.dng"]),
+        (vec![other("jpg")], ["dng", "jpg"], ["X-1.jpg", "X.dng"]),
+        (
+            vec![other("png"), ("X.xmp".into(), b"other".to_vec())],
+            ["jpg", "dng"],
+            ["X.jpg", "X-1.dng"],
+        ),
+    ] {
+        let d = dirs("pair-rebuild-number");
+        let db = open(&d);
+        let mut parts = vec![before];
+        for ext in pair {
+            let bytes = if ext == "jpg" { &jpeg } else { &raw };
+            let mut part = vec![(format!("X.{ext}"), bytes.clone())];
+            if ext == "dng" {
+                part.push(("X.xmp".into(), b"side".to_vec()));
+            }
+            parts.push(part);
+        }
+        for part in parts {
+            for (name, bytes) in part {
+                put(&d.src, name, &bytes);
+            }
+            let r = run(&db, request(&d.src, Mode::Move));
+            assert_eq!(library_files(&d.src).len(), 0, "{r:#?}");
+        }
+        let stacks = stacks_of(&db);
+        assert_eq!(stacks.len(), 2);
+        assert!(
+            stacks.contains(&names.map(str::to_owned).to_vec()),
+            "{stacks:?}"
+        );
+        let db = rebuild(&d, db);
+        assert_eq!(stacks_of(&db), stacks);
+        check_library(&db, &d.lib);
+    }
+}
+
+/// IT-LIB-050, LIB-013: a library JPEG has a number in its name. The RAW file with the name of the camera joins it in a
+/// later import. The controls join no photo: a RAW file of a burst frame with a numbered name, one with another
+/// sequence number, and one that fits two numbered photos.
+#[test]
+fn a_numbered_name_finds_its_photo_and_no_burst_frame() {
+    let d = dirs("pair-number");
+    let db = open(&d);
+    let import = |files: &[(&str, Vec<u8>)]| {
+        let _ = fs::remove_dir_all(&d.src);
+        for (name, bytes) in files {
+            put(&d.src, name, bytes);
+        }
+        let r = run(&db, request(&d.src, Mode::Copy));
+        assert_eq!(r.stopped, None, "{r:#?}");
+        r
+    };
+    import(&[("X.jpg", photo_ph(Some(MAY_1 + 50), "other", 0))]);
+    let item = item_of(
+        &import(&[("X.jpg", photo_ph(Some(MAY_1), "X", 0))]),
+        "X.jpg",
+    );
+    let r = import(&[("X.dng", raw_ph(MAY_1, "X", 1))]);
+    assert_eq!(item_of(&r, "X.dng"), item);
+    check_pair(&db, "X-1.jpg", "X-1.dng");
+    for (n, tag) in [(1, ["burst=U", "burst=U"]), (2, ["seq=1", "seq=2"])] {
+        let ts = MAY_1 + 100 * n;
+        let (jpeg, raw) = (format!("F{n}.jpg"), format!("F{n}-1.dng"));
+        let r = import(&[(&jpeg, photo_ph(Some(ts), tag[0], 0))]);
+        let frame = item_of(&r, &jpeg);
+        let r = import(&[(&raw, raw_ph(ts, tag[1], 1))]);
+        assert_ne!(item_of(&r, &raw), frame, "{tag:?}");
+    }
+    let ts = MAY_1 + 300;
+    import(&[
+        ("T-1.jpg", photo_ph(Some(ts), "a sub=100", 0)),
+        ("T-2.jpg", photo_ph(Some(ts), "b sub=200", 0)),
+    ]);
+    let r = import(&[("T.dng", raw_ph(ts, "t", 1))]);
+    assert!(
+        matches!(r.outcome("T.dng"), Some(Outcome::NearDuplicate { .. })),
+        "{r:#?}"
+    );
+    check_library(&db, &d.lib);
+}
+
+/// IT-LIB-050: two files that name different cameras are no pair, in one folder and in a later import. The controls
+/// join: the maker in the name of the model, and the same camera.
+#[test]
+fn files_of_two_cameras_are_no_pair() {
+    let d = dirs("pair-cameras");
+    let db = open(&d);
+    for (n, cam) in [(1, "cam=A7"), (2, "cam=Maker-A7"), (3, "cam=B9")] {
+        let ts = MAY_1 + n * 10;
+        put(
+            &d.src,
+            format!("P{n}.jpg"),
+            &photo_ph(Some(ts), "cam=A7", 0),
+        );
+        put(&d.src, format!("P{n}.dng"), &raw_ph(ts, cam, u64::MAX));
+        put(
+            &d.root.join("jpegs"),
+            format!("Q{n}.jpg"),
+            &photo_ph(Some(ts + 1000), "cam=A7", 0),
+        );
+        put(
+            &d.root.join("raws"),
+            format!("Q{n}.dng"),
+            &raw_ph(ts + 1000, cam, 1),
+        );
+    }
+    run(&db, request(&d.src, Mode::Copy));
+    run(&db, request(d.root.join("jpegs"), Mode::Copy));
+    run(&db, request(d.root.join("raws"), Mode::Copy));
+    let pair = |n: &str| vec![format!("{n}.jpg"), format!("{n}.dng")];
+    let one = |n: &str| vec![n.to_owned()];
+    assert_eq!(
+        stacks_of(&db),
+        [
+            one("P3.dng"),
+            pair("P1"),
+            pair("P2"),
+            one("P3.jpg"),
+            pair("Q1"),
+            pair("Q2"),
+            one("Q3.jpg")
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+}
+
+/// IT-LIB-050, LIB-015: the JPEG joins its RAW file, and the hashes are far. Then a copy of the JPEG is a near
+/// duplicate of the photo, in the same import and in a later one. The control: a photo with a far hash imports.
+#[test]
+fn a_copy_of_the_jpeg_of_a_pair_is_a_near_duplicate() {
+    let d = dirs("pair-copy");
+    let db = open(&d);
+    put(&d.src, "X.dng", &raw_ph(MAY_1, "X", u64::MAX));
+    let item = item_of(&run(&db, request(&d.src, Mode::Copy)), "X.dng");
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    put(&d.src, "Y.jpg", &photo_ph(Some(MAY_1), "copy", 1));
+    put(&d.src, "Z.jpg", &photo_ph(Some(MAY_1), "far", 0xffff_ffff));
+    for _ in 0..2 {
+        let r = run(&db, request(&d.src, Mode::Copy));
+        assert_eq!(
+            r.outcome("Y.jpg"),
+            Some(&Outcome::NearDuplicate { item }),
+            "{r:#?}"
+        );
+    }
+    check_pair(&db, "X.jpg", "X.dng");
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 2);
+}
+
+/// IT-LIB-050: 64 pairs are two full batches: the JPEG files, then the RAW files. The child stops after the rows of the
+/// second batch. The control: it comes to this batch.
+#[cfg(feature = "it")]
+#[test]
+fn pairs_fill_the_batches() {
+    let d = dirs("pair-batches");
+    drop(open(&d));
+    for i in 0..64 {
+        put(
+            &d.src,
+            format!("P{i}.jpg"),
+            &photo_ph(Some(MAY_1 + i), &i.to_string(), 0),
+        );
+        put(
+            &d.src,
+            format!("P{i}.dng"),
+            &raw_ph(MAY_1 + i, &i.to_string(), 0),
+        );
+    }
+    crash_import_at(&d, "copy", "import-after-recorded", 2);
+    let db = open(&d);
+    assert_eq!(count(&db, "SELECT count(*) FROM file"), 128);
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 64);
+}
+
+/// IMP-018, LIB-012: the original of an edited version is in the trash. The version stays at the source with a note,
+/// and the photo stays in the trash at the next start. Adopt in place skips no file of the library, so there the
+/// version is its own photo. The control: after the restore, the version joins the photo.
+#[test]
+fn a_version_of_a_photo_in_the_trash_stays_at_the_source() {
+    let d = dirs("version-trash");
+    let db = open(&d);
+    let (original, edit) = (
+        photo_ph(Some(MAY_1), "X", 0),
+        photo_ph(Some(MAY_1), "Xm", 0),
+    );
+    put(&d.src, "X.jpg", &original);
+    let item = item_of(&run(&db, request(&d.src, Mode::Copy)), "X.jpg");
+    trash::trash(&db, &Desk::none(), &[item]).unwrap();
+    put(&d.src, "X_modified.jpg", &edit);
+    let r = run(&db, request(&d.src, Mode::Move));
+    assert_eq!(
+        r.outcome("X_modified.jpg"),
+        Some(&Outcome::NearDuplicate { item }),
+        "{r:#?}"
+    );
+    assert!(d.src.join("X_modified.jpg").exists());
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("X_modified.jpg") && n.contains("trash")),
+        "{r:#?}"
+    );
+    let live = "SELECT count(*) FROM item WHERE trashed_at IS NULL";
+    assert_eq!(
+        trash::refresh(&db, &Desk::none()).unwrap().moved,
+        Default::default()
+    );
+    assert_eq!(count(&db, live), 0);
+    trash::restore(&db, &Desk::none(), &[item]).unwrap();
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(item_of(&r, "X_modified.jpg"), item);
+    let d = dirs("version-trash-adopt");
+    let db = open(&d);
+    put(&d.src, "X.jpg", &original);
+    let item = item_of(&run(&db, request(&d.src, Mode::Copy)), "X.jpg");
+    trash::trash(&db, &Desk::none(), &[item]).unwrap();
+    put(&d.lib, "2024/05/01/X.jpg", &original);
+    put(&d.lib, "2024/05/01/X_modified.jpg", &edit);
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_ne!(item_of(&r, "2024/05/01/X_modified.jpg"), item);
+    assert_eq!(count(&db, live), 1);
+}
+
+/// The mode of an import, and the name and the bytes of each file.
+type Step<'a> = (Mode, Vec<(&'a str, Vec<u8>)>);
+
+/// Imports each set of files from its own folder, one after the other.
+fn import_steps(db: &Arc<Db>, d: &Dirs, steps: &[Step]) -> Vec<Report> {
+    let _ = fs::remove_dir_all(d.root.join("steps"));
+    let mut out = Vec::new();
+    for (i, (mode, files)) in steps.iter().enumerate() {
+        let src = d.root.join(format!("steps/{i}"));
+        for (name, bytes) in files {
+            put(&src, name, bytes);
+        }
+        let r = run(db, request(&src, *mode));
+        assert_eq!((&r.stopped, r.counts().failed), (&None, 0), "{r:#?}");
+        check_counts(&r, files.len());
+        out.push(r);
+    }
+    check_library(db, &d.lib);
+    out
+}
+
+/// IT-LIB-050: the library has the RAW file with another name. The source folder has the same RAW file with the name of
+/// its JPEG. The JPEG becomes the original and the current version, also when the recovery writes its rows after a crash.
+/// The control is `versions_of_a_pair_join_its_stack`: an edited version does not become the original.
+#[test]
+fn the_jpeg_is_the_original_with_another_name() {
+    let raw = raw_ph(MAY_1, "X", 0);
+    let setup = || {
+        let d = dirs("pair-other-name");
+        let db = open(&d);
+        import_steps(&db, &d, &[(Mode::Copy, vec![("R.dng", raw.clone())])]);
+        put(&d.src, "X.dng", &raw);
+        put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 1));
+        (d, db)
+    };
+    let (d, db) = setup();
+    run(&db, request(&d.src, Mode::Copy));
+    check_pair(&db, "X.jpg", "R.dng");
+    #[cfg(feature = "it")]
+    {
+        let (d, db) = setup();
+        drop(db);
+        crash_import_at(&d, "copy", "import-after-renamed", 1);
+        let db = open(&d);
+        assert_eq!(import::recover(&db, &Fake::default()).unwrap().finished, 1);
+        check_pair(&db, "X.jpg", "R.dng");
+    }
+}
+
+/// IT-LIB-050, LIB-015: the RAW file has no perceptual hash. After its JPEG joins it, a copy of the JPEG in the same
+/// import is a near duplicate. The control: a photo with a far hash imports.
+#[test]
+fn the_jpeg_of_a_raw_file_with_no_hash_is_in_the_check() {
+    let d = dirs("pair-no-hash");
+    let db = open(&d);
+    put(&d.src, "X.dng", &photo(Some(MAY_1), "raw X"));
+    let item = item_of(&run(&db, request(&d.src, Mode::Copy)), "X.dng");
+    put(&d.src, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+    put(&d.src, "Y.jpg", &photo_ph(Some(MAY_1), "copy", 1));
+    put(&d.src, "Z.jpg", &photo_ph(Some(MAY_1), "far", u64::MAX));
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(
+        r.outcome("Y.jpg"),
+        Some(&Outcome::NearDuplicate { item }),
+        "{r:#?}"
+    );
+    check_pair(&db, "X.jpg", "X.dng");
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 2);
+}
+
+/// IT-LIB-050, LIB-015: a photo of the library is near a RAW file, and the JPEG of the RAW file is in the same batch. The
+/// RAW file waits for its JPEG and joins it. The control: a RAW file with no JPEG is a near duplicate of the library
+/// photo.
+#[test]
+fn a_raw_file_waits_for_the_jpeg_of_its_batch() {
+    let d = dirs("pair-wait");
+    let db = open(&d);
+    let r = import_steps(
+        &db,
+        &d,
+        &[
+            (
+                Mode::Copy,
+                vec![("C.jpg", photo_ph(Some(MAY_1), "c sub=2", 0))],
+            ),
+            (
+                Mode::Copy,
+                vec![
+                    ("a/A.jpg", photo_ph(Some(MAY_1), "a sub=1", 0)),
+                    ("b/A.dng", raw_ph(MAY_1, "a", 0)),
+                    ("b/D.dng", raw_ph(MAY_1, "d", 0)),
+                ],
+            ),
+        ],
+    );
+    check_pair(&db, "A.jpg", "A.dng");
+    assert!(matches!(
+        r[1].outcome("b/D.dng"),
+        Some(Outcome::NearDuplicate { .. })
+    ));
+}
+
+/// IT-LIB-050, LIB-046: a file goes into no stack of another frame because of a number in a name. The frames have near
+/// hashes and one second. In each case the last file stays at the source as a near duplicate, and the photo with the
+/// number has one file:
+///
+/// - the number is in the name of the new file, and not in the library;
+/// - the other file with its name is beside it, or in another folder of the import;
+/// - the photo with the name of the file has a RAW file already;
+/// - the photo with the name of the file is in the trash.
+///
+/// The control: with no such photo or file, the RAW file joins the photo with the number.
+#[test]
+fn a_number_never_joins_another_frame() {
+    let j = |tag: &str, ph| photo_ph(Some(MAY_1), tag, ph);
+    let r = |tag: &str, ph| raw_ph(MAY_1, tag, ph);
+    let (c, m) = (Mode::Copy, Mode::Move);
+    let one = |n: &str| vec![n.to_owned()];
+    let two = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+    for (what, steps, file, stacks) in [
+        (
+            "number in the source",
+            vec![
+                (c, vec![("F1.jpg", j("a", 0))]),
+                (m, vec![("F1-1.dng", r("b", 1))]),
+            ],
+            "F1-1.dng",
+            vec![one("F1.jpg")],
+        ),
+        (
+            "number in the source of a JPEG",
+            vec![
+                (c, vec![("F1.dng", r("a", 0))]),
+                (m, vec![("F1-1.jpg", j("b", 1))]),
+            ],
+            "F1-1.jpg",
+            vec![one("F1.dng")],
+        ),
+        (
+            "own JPEG beside",
+            vec![(
+                m,
+                vec![
+                    ("F1-1.jpg", j("a", 0)),
+                    ("F1.jpg", j("b", 1)),
+                    ("F1.dng", r("c", 1)),
+                ],
+            )],
+            "F1.dng",
+            vec![one("F1-1.jpg")],
+        ),
+        (
+            "own RAW file beside",
+            vec![
+                (c, vec![("F1-1.dng", r("a sub=1", 0))]),
+                (
+                    m,
+                    vec![("F1.jpg", j("b", 1)), ("F1.dng", r("c sub=2", u64::MAX))],
+                ),
+            ],
+            "F1.jpg",
+            vec![one("F1-1.dng"), one("F1.dng")],
+        ),
+        (
+            "full",
+            vec![
+                (
+                    c,
+                    vec![
+                        ("F1.jpg", j("a sub=1", 0)),
+                        ("F1.dng", r("a", 0)),
+                        ("F1-1.jpg", j("b sub=2", 1)),
+                    ],
+                ),
+                (m, vec![("F1.dng", r("a2", 0))]),
+            ],
+            "F1.dng",
+            vec![one("F1-1.jpg"), two("F1.jpg", "F1.dng")],
+        ),
+        (
+            "full, with a second JPEG",
+            vec![
+                (
+                    c,
+                    vec![
+                        ("F1.jpg", j("a sub=1", 0)),
+                        ("F1.dng", r("a", 0)),
+                        ("F1-1.dng", r("b sub=2", 1)),
+                    ],
+                ),
+                (m, vec![("F1.jpg", j("a2", 0))]),
+            ],
+            "F1.jpg",
+            vec![one("F1-1.dng"), two("F1.jpg", "F1.dng")],
+        ),
+    ] {
+        let d = dirs("pair-frames");
+        let db = open(&d);
+        let last = import_steps(&db, &d, &steps).pop().unwrap();
+        assert_eq!(stacks_of(&db), stacks, "{what} {last:#?}");
+        let near = matches!(last.outcome(file), Some(Outcome::NearDuplicate { .. }));
+        assert!(near, "{what} {last:#?}");
+        let left = d.root.join(format!("steps/{}", steps.len() - 1)).join(file);
+        assert!(left.exists(), "{what}");
+    }
+    // The JPEG comes from another folder of the same import, before or after its RAW file.
+    for (jpeg, raw) in [("a/F1.jpg", "b/F1.dng"), ("b/F1.jpg", "a/F1.dng")] {
+        let d = dirs("pair-frames-folders");
+        let db = open(&d);
+        let r = import_steps(
+            &db,
+            &d,
+            &[
+                (c, vec![("F1-1.jpg", j("a sub=1", 0))]),
+                (c, vec![(jpeg, j("b sub=2", 1)), (raw, r("c", 1))]),
+            ],
+        );
+        let stacks = stacks_of(&db);
+        assert!(stacks.contains(&one("F1-1.jpg")), "{stacks:?} {r:#?}");
+    }
+    let d = dirs("pair-frames-trash");
+    let db = open(&d);
+    let first = vec![("F1.jpg", j("a sub=1", 0)), ("F1-1.jpg", j("b sub=2", 1))];
+    let r1 = import_steps(&db, &d, &[(c, first)]);
+    trash::trash(&db, &Desk::none(), &[item_of(&r1[0], "F1.jpg")]).unwrap();
+    // The files of the trash are not in the folders of `check_library`.
+    put(&d.src, "F1.dng", &r("a", 0));
+    let r2 = run(&db, request(&d.src, m));
+    assert!(d.src.join("F1.dng").exists());
+    assert!(
+        matches!(r2.outcome("F1.dng"), Some(Outcome::NearDuplicate { .. })),
+        "{r2:#?}"
+    );
+    assert_eq!(stack_of(&db, item_of(&r1[0], "F1-1.jpg")).len(), 1);
+    // The control.
+    let d = dirs("pair-frames-control");
+    let db = open(&d);
+    import_steps(
+        &db,
+        &d,
+        &[
+            (c, vec![("F1-1.jpg", j("a", 0))]),
+            (m, vec![("F1.dng", r("a", 1))]),
+        ],
+    );
+    assert_eq!(stacks_of(&db), [two("F1-1.jpg", "F1-1.dng")]);
+}
+
+/// IT-LIB-050, LIB-048: a new database after a loss. `X.dng` belongs to `X.jpg`, and `X-1.dng` is another frame with no
+/// JPEG. The equal names go first, so `X-1.dng` does not take the place of `X.dng`.
+#[test]
+fn a_rebuild_joins_equal_names_first() {
+    for ph in [0, u64::MAX] {
+        let d = dirs("pair-rebuild-first");
+        let db = open(&d);
+        let day = d.lib.join("2024/05/01");
+        put(&day, "X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+        put(&day, "X.dng", &raw_ph(MAY_1, "X", ph));
+        put(&day, "X-1.dng", &raw_ph(MAY_1, "frame", 1));
+        run(&db, request(&d.lib, Mode::Adopt));
+        assert_eq!(stacks_of(&db), [vec!["X-1.dng"], vec!["X.jpg", "X.dng"]]);
+    }
+}
+
+/// MED-031: the values of a video in the rows. The capture time is the date with its own clock, else the time of the
+/// name, else the header in the time zone of the system. A video is no frame of a burst, no near duplicate, and no
+/// photo with no perceptual hash. The rebuild of the database gives the same rows.
+#[test]
+fn videos_get_their_date_and_length() {
+    let d = dirs("videos");
+    let db = open(&d);
+    let local: i64 = db
+        .reader()
+        .unwrap()
+        .query_row(
+            "SELECT CAST(strftime('%s', ?1, 'unixepoch', 'localtime') AS INTEGER)",
+            [MAY_1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let vid = |line: &str| format!("FAKE {line}\n").into_bytes();
+    put(
+        &d.src,
+        "a.mov",
+        &vid(&format!("{MAY_1} a vid=5:83400 burst=B sub=1 seq=1")),
+    );
+    put(
+        &d.src,
+        "b.jpg",
+        &vid(&format!("{MAY_1} b ph=1 burst=B sub=2 seq=2")),
+    );
+    put(
+        &d.src,
+        "VID_20240501_120001.mp4",
+        &vid(&format!("- c vid={}:-", MAY_1 - 7200)),
+    );
+    put(&d.src, "d.mp4", &vid(&format!("- d vid={MAY_1}:1000")));
+    put(&d.src, "e.mp4", &vid("- e vid=-:1000"));
+    put(&d.src, "f.mp4", b"BAD");
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(r.counts().imported, 6, "{r:?}");
+    assert_eq!((r.bursts.len(), r.possible.len()), (0, 0));
+    type Item = (String, String, i64, bool, Option<f64>, String);
+    let items = |db: &Db| -> Vec<Item> {
+        let c = db.reader().unwrap();
+        let mut s = c
+            .prepare(
+                "SELECT f.name, i.kind, i.capture_ts, i.date_known, i.duration, CAST(f.rel_path AS TEXT) FROM item i \
+                 JOIN version v ON v.item_id = i.id JOIN file f ON f.id = v.file_id ORDER BY f.name",
+            )
+            .unwrap();
+        s.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let got = items(&db);
+    let short: Vec<_> = got
+        .iter()
+        .map(|i| (i.0.as_str(), i.1.as_str(), i.3.then_some(i.2), i.4))
+        .collect();
+    let want = [
+        ("VID_20240501_120001.mp4", "video", Some(MAY_1 + 1), None),
+        ("a.mov", "video", Some(MAY_1), Some(83.4)),
+        ("b.jpg", "photo", Some(MAY_1), None),
+        ("d.mp4", "video", Some(local), Some(1.0)),
+        ("e.mp4", "video", None, Some(1.0)),
+        ("f.mp4", "video", None, None),
+    ];
+    assert_eq!(short, want);
+    assert_eq!(got[1].5, "2024/05/01/a.mov");
+    assert_eq!(got[4].5, "undated/e.mp4");
+    // The video and the photo of the same second are next to each other in the grid.
+    let c = db.reader().unwrap();
+    let order: Vec<i64> = vernicia_core::grid::entries(&c)
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    let rows = vernicia_core::grid::rows(&c, &order).unwrap();
+    let at = |n: &str| {
+        let is = |f: &vernicia_core::grid::FileRef| f.rel_path.ends_with(n);
+        rows.iter()
+            .position(|r| r.file.as_ref().is_some_and(is))
+            .unwrap()
+    };
+    assert_eq!(at("a.mov").abs_diff(at("b.jpg")), 1);
+    let row = &rows[at("a.mov")];
+    assert_eq!((row.video, row.seconds, row.frames), (true, Some(83), 0));
+    drop(c);
+    // A second import finds each video by its hash.
+    let r = run(&db, request(&d.src, Mode::Copy));
+    assert_eq!(r.counts().duplicate, 6, "{r:?}");
+    assert!(!r.notes.iter().any(|n| n.contains("perceptual")), "{r:?}");
+    // A new database of the same library.
+    db.library_id().unwrap();
+    drop(db);
+    fs::remove_file(d.lib.join(".vernicia/vernicia.db")).unwrap();
+    let db = open_how(&d, How::Rebuild).unwrap();
+    let r = run(&db, request(&d.lib, Mode::Adopt));
+    assert_eq!(r.counts().imported, 6, "{r:?}");
+    let again =
+        |v: Vec<Item>| -> Vec<_> { v.into_iter().map(|i| (i.0, i.1, i.3, i.4, i.5)).collect() };
+    let times = |v: &[Item]| -> Vec<i64> { v.iter().filter(|i| i.3).map(|i| i.2).collect() };
+    assert_eq!(times(&items(&db)), times(&got));
+    assert_eq!(again(items(&db)), again(got));
+}
+
+/// MED-030: a Matroska, WebM or AVI video stays at the source with its own reason. A sidecar and an export of a stem that
+/// a photo and a video share go to the photo.
+#[test]
+fn later_videos_and_shared_stems() {
+    let d = dirs("later-videos");
+    let db = open(&d);
+    put(&d.src, "a.mkv", b"\x1a\x45\xdf\xa3 matroska");
+    put(&d.src, "b.avi", b"RIFF\x10\0\0\0AVI LIST");
+    put(&d.src, "c.txt", b"a text");
+    let ts = MAY_1;
+    put(
+        &d.src,
+        "IMG_1.MOV",
+        format!("FAKE {ts} m vid=-:1\n").as_bytes(),
+    );
+    put(&d.src, "IMG_1.NEF", format!("FAKE {ts} n raw\n").as_bytes());
+    put(&d.src, "IMG_1.xmp", b"<x/>");
+    put(
+        &d.src,
+        "IMG_2.MOV",
+        format!("FAKE {ts} v vid=-:1\n").as_bytes(),
+    );
+    put(&d.src, "IMG_2.heic", format!("FAKE {ts} h\n").as_bytes());
+    put(&d.src, "IMG_2.xmp", b"<y/>");
+    put(
+        &d.src,
+        "darktable_exported/IMG_1.png",
+        format!("FAKE {ts} e\n").as_bytes(),
+    );
+    let r = run(&db, request(&d.src, Mode::Copy));
+    let why = |n: &str| {
+        let e = r.entries.iter().find(|e| e.path == Path::new(n)).unwrap();
+        e.outcome.clone()
+    };
+    assert_eq!(why("a.mkv"), Outcome::Skipped(Skip::LaterVideo));
+    assert_eq!(why("b.avi"), Outcome::Skipped(Skip::LaterVideo));
+    assert_eq!(why("c.txt"), Outcome::Skipped(Skip::Unsupported));
+    let nef = r
+        .entries
+        .iter()
+        .find(|e| e.path == Path::new("IMG_1.NEF"))
+        .unwrap();
+    assert_eq!(nef.sidecars, [PathBuf::from("IMG_1.xmp")]);
+    assert_eq!(why("darktable_exported/IMG_1.png"), nef.outcome);
+    assert_ne!(why("IMG_1.MOV"), nef.outcome);
+    // The two files of a Live Photo are two items.
+    let sides = |n: &str| {
+        let e = r.entries.iter().find(|e| e.path == Path::new(n)).unwrap();
+        e.sidecars.clone()
+    };
+    assert_eq!(sides("IMG_2.heic"), [PathBuf::from("IMG_2.xmp")]);
+    assert!(sides("IMG_2.MOV").is_empty());
+    assert_ne!(item_of(&r, "IMG_2.heic"), item_of(&r, "IMG_2.MOV"));
+}
+
+/// LIB-050, MED-031: a video with the name of a JPEG is no part of a RAW+JPEG pair, in each order and in one import. The
+/// control: a photo with this name and this second joins the RAW file.
+#[test]
+fn a_video_with_the_name_of_a_jpeg_joins_no_raw_file() {
+    let jpg = |word: &str| [JPEG, format!("FAKE {MAY_1} j {word}\n").as_bytes()].concat();
+    let raw = raw_ph(MAY_1, "r", 0);
+    for (word, items) in [("vid=-:1000", 2), ("ph=0", 1)] {
+        for order in [
+            &[&["jpg"][..], &["dng"]][..],
+            &[&["dng"], &["jpg"]],
+            &[&["jpg", "dng"]],
+        ] {
+            let d = dirs("pair-video");
+            let db = open(&d);
+            for part in order {
+                for ext in *part {
+                    let bytes = if *ext == "jpg" { &jpg(word) } else { &raw };
+                    put(&d.src, format!("F.{ext}"), bytes);
+                }
+                run(&db, request(&d.src, Mode::Copy));
+            }
+            let stacks = stacks_of(&db);
+            assert_eq!(stacks.len(), items, "{word} {order:?} {stacks:?}");
+            let db = rebuild(&d, db);
+            assert_eq!(stacks_of(&db).len(), items, "rebuild {word} {order:?}");
+        }
+    }
+}
+
+/// IMP-018: an export of a picture is no version of a video. With only a video of its stem, it is its own photo, and the
+/// report names it. The control: an exported video is a version of the video.
+#[test]
+fn an_export_is_no_version_of_a_video() {
+    let d = dirs("export-video");
+    let db = open(&d);
+    let fake = |tag: &str| format!("FAKE {MAY_1} {tag}\n").into_bytes();
+    put(&d.src, "IMG_1.MOV", &fake("m vid=-:1"));
+    put(&d.src, "darktable_exported/IMG_1.jpg", &fake("e"));
+    put(&d.src, "darktable_exported/IMG_1.mp4", &fake("v vid=-:1"));
+    let r = run(&db, request(&d.src, Mode::Copy));
+    let video = item_of(&r, "IMG_1.MOV");
+    assert_ne!(item_of(&r, "darktable_exported/IMG_1.jpg"), video);
+    assert_eq!(item_of(&r, "darktable_exported/IMG_1.mp4"), video);
+    let note = "darktable_exported/IMG_1.jpg: an edited version or an export with no original";
+    assert!(r.notes.iter().any(|n| n.starts_with(note)), "{r:#?}");
+}
+
+/// LIB-050, LIB-013: a video with the stem of a JPEG does not hide the JPEG from its RAW file with a number in the
+/// library. The rebuild finds the pair again. The control: the same files with no video.
+#[test]
+fn a_video_does_not_stop_a_pair_with_a_number() {
+    for video in [false, true] {
+        let d = dirs("pair-number-video");
+        let db = open(&d);
+        let other = photo_ph(Some(MAY_1 + 50), "o", 0);
+        for files in [
+            vec![("X.dng", other)],
+            vec![("X.dng", raw_ph(MAY_1, "X", 1))],
+            vec![("X.jpg", photo_ph(Some(MAY_1), "X", 0))],
+        ] {
+            let _ = fs::remove_dir_all(&d.src);
+            for (name, bytes) in &files {
+                put(&d.src, name, bytes);
+                if video && *name == "X.jpg" {
+                    put(
+                        &d.src,
+                        "X.mov",
+                        format!("FAKE {MAY_1} m vid=-:1\n").as_bytes(),
+                    );
+                }
+            }
+            run(&db, request(&d.src, Mode::Copy));
+        }
+        let stacks = stacks_of(&db);
+        let pair = ["X-1.jpg", "X-1.dng"].map(str::to_owned).to_vec();
+        assert!(stacks.contains(&pair), "{video} {stacks:?}");
+        assert_eq!(stacks.len(), 2 + usize::from(video), "{video} {stacks:?}");
+        let db = rebuild(&d, db);
+        assert_eq!(stacks_of(&db), stacks, "{video}");
+        // The same for library files that have only the number on the RAW file, which an earlier adopt took.
+        let d = dirs("pair-number-video-adopt");
+        put(&d.lib, "2024/05/01/X-1.dng", &raw_ph(MAY_1, "X", 1));
+        let db = open(&d);
+        run(&db, request(&d.lib, Mode::Adopt));
+        put(&d.lib, "2024/05/01/X.jpg", &photo_ph(Some(MAY_1), "X", 0));
+        if video {
+            let mov = format!("FAKE {MAY_1} m vid=-:1\n");
+            put(&d.lib, "2024/05/01/X.mov", mov.as_bytes());
+        }
+        run(&db, request(&d.lib, Mode::Adopt));
+        let stacks = stacks_of(&db);
+        let pair = ["X.jpg", "X-1.dng"].map(str::to_owned).to_vec();
+        assert!(stacks.contains(&pair), "adopt {video} {stacks:?}");
+        assert_eq!(
+            stacks.len(),
+            1 + usize::from(video),
+            "adopt {video} {stacks:?}"
+        );
+    }
+}
+
+/// IT-LIB-051: the import of an unknown photo from the trash. The library gets a copy with the first name, and then the file and its
+/// info file leave the trash. A neighbour in the trash that looks like an edited version stays there and does not join the photo.
+/// A photo that the library has already, and a file that is no photo, stay in the trash with a reason. A file that a program has
+/// open for a write at the import, or after it, also stays. The imported photos are in no group.
+#[test]
+fn an_import_from_the_trash_takes_the_file_out_of_it() {
+    let d = dirs("from-trash");
+    let db = open(&d);
+    let first = photo(Some(MAY_1), "first");
+    put(&d.src, "first.jpg", &first);
+    run(&db, request(&d.src, Mode::Copy));
+    let trash_dir = d.root.join("data/Trash");
+    let toss = |name: &str, from: &str, bytes: &[u8]| {
+        put(&trash_dir, format!("files/{name}"), bytes);
+        let text = format!("[Trash Info]\nPath=/x/{from}\nDeletionDate=2026-01-02T03:04:05\n");
+        put(
+            &trash_dir,
+            format!("info/{name}.trashinfo"),
+            text.as_bytes(),
+        );
+    };
+    let new = photo(Some(MAY_1), "new");
+    toss("a.2.jpg", "a.jpg", &new);
+    toss(
+        "a.2_modified.jpg",
+        "a_modified.jpg",
+        &photo(Some(MAY_1), "edited"),
+    );
+    toss("same.jpg", "same.jpg", &first);
+    toss("text.jpg", "text.jpg", b"no photo");
+    toss("half.jpg", "half.jpg", &photo(Some(MAY_1), "half"));
+    toss("late.jpg", "late.jpg", &photo(Some(MAY_1), "late"));
+    let writer = |name: &str| {
+        let path = trash_dir.join("files").join(name);
+        fs::File::options().append(true).open(path).unwrap()
+    };
+    let page = trash::open(
+        &db,
+        &Desk::new(d.root.join("data"), None),
+        &Default::default(),
+        &mut Default::default(),
+    );
+    let page = page.unwrap().unwrap();
+    let import = |name: &str| {
+        let i = page.entries.iter().position(|e| e.name == name).unwrap();
+        let report = run(&db, page.import(i).unwrap());
+        assert_eq!(report.entries.len(), 1, "{report:#?}");
+        trash::imported(&db, &page, i, &report)
+    };
+    assert_eq!(import("a.jpg"), Ok(()));
+    assert_eq!(fs::read(d.lib.join("2024/05/01/a.jpg")).unwrap(), new);
+    assert!(import("same.jpg").unwrap_err().contains("same content"));
+    assert_eq!(
+        import("text.jpg").unwrap_err(),
+        "vernicia cannot read this file"
+    );
+    let half = writer("half.jpg");
+    assert_eq!(
+        import("half.jpg").unwrap_err(),
+        "another program writes this file now, or it wrote it some seconds ago. Try again when it is ready"
+    );
+    drop(half);
+    let i = page.entries.iter().position(|e| e.name == "late.jpg");
+    let report = run(&db, page.import(i.unwrap()).unwrap());
+    let late = writer("late.jpg");
+    assert_eq!(
+        trash::imported(&db, &page, i.unwrap(), &report).unwrap_err(),
+        "the library has the picture now, but the file stays in the trash: another program writes it now"
+    );
+    drop(late);
+    let left = |dir: &str| library_files(&trash_dir.join(dir)).len();
+    assert_eq!((left("files"), left("info")), (5, 5));
+    assert!(!trash_dir.join("files/a.2.jpg").exists());
+    assert!(!trash_dir.join("info/a.2.jpg.trashinfo").exists());
+    assert_eq!(library_files(&d.lib).len(), 3);
+    check_library(&db, &d.lib);
+    // EVT-030: only the first import has a group.
+    let groups = groups(&db);
+    assert_eq!((groups.len(), groups[0].pictures), (1, 1));
+}
+
+/// IMP-041: the report opens a source file again only while it is the file that the import read. A new file at the name, a
+/// change with the old size and time, a symlink at the name or in the path, a path out of the folder and another source folder
+/// each give an error. The open changes nothing. Control: the file that did not change opens and has its bytes.
+#[test]
+fn the_report_opens_only_the_file_that_the_import_read() {
+    use std::io::Read;
+    use vernicia_core::db::Kind;
+    let d = dirs("open_source");
+    let db = open(&d);
+    import_old_file(&d, &db);
+    let same = photo(Some(MAY_1), "old");
+    for rel in [
+        "a/same.jpg",
+        "a/new.jpg",
+        "a/other.jpg",
+        "a/link.jpg",
+        "a/gone.jpg",
+    ] {
+        set_old_time(&put(&d.src, rel, &same));
+    }
+    put(&d.src, "notes.txt", b"no photo");
+    let req = request(&d.src, Mode::Copy);
+    let (dir, id) = (req.source.clone(), req.source_id);
+    let r = run(&db, req);
+    let file = |rel: &str| {
+        let e = r.entries.iter().find(|e| e.path == Path::new(rel)).unwrap();
+        assert!(matches!(e.outcome, Outcome::Duplicate { .. }), "{e:?}");
+        e.file.expect("the identity of a file that the import read")
+    };
+    let kind = |rel: &str, file: Option<&import::SourceFile>| {
+        let r = import::open_source(&dir, id, Path::new(rel), file);
+        r.map(drop).map_err(|e| e.kind)
+    };
+    let was = file("a/same.jpg");
+    let before = fs::metadata(d.src.join("a/same.jpg")).unwrap();
+    let (mut f, now) = import::open_source(&dir, id, Path::new("a/same.jpg"), Some(&was)).unwrap();
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).unwrap();
+    assert_eq!(
+        (bytes, now, now.size),
+        (same.clone(), was, same.len() as u64)
+    );
+    let after = fs::metadata(d.src.join("a/same.jpg")).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+
+    // The same bytes and the same time, in another file. The old file stays, so its inode number is not free.
+    let new = d.src.join("a/new.jpg");
+    fs::rename(&new, d.root.join("old.jpg")).unwrap();
+    set_old_time(&put(&d.src, "a/new.jpg", &same));
+    assert_eq!(
+        kind("a/new.jpg", Some(&file("a/new.jpg"))),
+        Err(Kind::Unsafe)
+    );
+    assert_eq!(kind("a/new.jpg", None), Ok(()));
+    put(
+        &d.src,
+        "a/other.jpg",
+        b"longer than before, so the size is another one",
+    );
+    assert_eq!(
+        kind("a/other.jpg", Some(&file("a/other.jpg"))),
+        Err(Kind::Unsafe)
+    );
+    let link = d.src.join("a/link.jpg");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("same.jpg", &link).unwrap();
+    assert_eq!(
+        kind("a/link.jpg", Some(&file("a/link.jpg"))),
+        Err(Kind::Unsafe)
+    );
+    assert_eq!(kind("a/link.jpg", None), Err(Kind::Unsafe));
+    std::os::unix::fs::symlink("a", d.src.join("b")).unwrap();
+    assert_eq!(kind("b/same.jpg", Some(&was)), Err(Kind::Io));
+    assert_eq!(kind("../src/a/same.jpg", None), Err(Kind::Io));
+    fs::remove_file(d.src.join("a/gone.jpg")).unwrap();
+    assert_eq!(kind("a/gone.jpg", None), Err(Kind::Io));
+
+    // Another folder at the path, with the same file.
+    fs::rename(&d.src, d.root.join("moved")).unwrap();
+    fs::create_dir_all(d.src.join("a")).unwrap();
+    fs::hard_link(d.root.join("moved/a/same.jpg"), d.src.join("a/same.jpg")).unwrap();
+    assert_eq!(kind("a/same.jpg", Some(&was)), Err(Kind::Io));
+}
+
+/// The groups of the last imports, newest first.
+fn groups(db: &Db) -> Vec<vernicia_core::grid::Import> {
+    vernicia_core::grid::imports(&db.reader().unwrap()).unwrap()
+}
+
+/// The cells of the group `id`.
+fn cells(db: &Db, id: i64) -> Vec<i64> {
+    let e = vernicia_core::grid::import_entries(&db.reader().unwrap(), id).unwrap();
+    e.iter().map(|e| e.id).collect()
+}
+
+fn exec(db: &Db, sql: impl Into<String>) {
+    let sql = sql.into();
+    let r = db.writer().call(move |c| c.execute_batch(&sql)).recv();
+    r.unwrap().unwrap();
+}
+
+/// Imports one new picture with this tag and gives its item.
+fn import_one(d: &Dirs, db: &Arc<Db>, tag: &str) -> i64 {
+    let src = d.root.join("one").join(tag);
+    put(&src, format!("{tag}.jpg"), &photo(Some(MAY_1), tag));
+    item_of(&run(db, request(src, Mode::Copy)), &format!("{tag}.jpg"))
+}
+
+/// IT-EVT-030: 21 imports with one new picture each, then one with duplicates only. The last 20 groups stay, newest first, also
+/// after a restart, and no picture goes.
+#[test]
+fn the_last_20_imports_are_groups() {
+    let d = dirs("groups");
+    let db = open(&d);
+    let items: Vec<i64> = (0..21)
+        .map(|i| import_one(&d, &db, &format!("n{i}")))
+        .collect();
+    let again = run(&db, request(d.root.join("one/n0"), Mode::Copy));
+    assert_eq!(
+        (again.counts().duplicate, again.group.unwrap().id),
+        (1, None)
+    );
+    let all = groups(&db);
+    let first: Vec<Vec<i64>> = all.iter().map(|g| g.first.clone()).collect();
+    let want: Vec<Vec<i64>> = items[1..].iter().rev().map(|i| vec![*i]).collect();
+    assert_eq!(first, want);
+    assert!(
+        all.iter()
+            .all(|g| g.pictures == 1 && cells(&db, g.id) == g.first)
+    );
+    assert!(all.is_sorted_by(|a, b| a.started_ts >= b.started_ts));
+    assert_eq!(count(&db, "SELECT count(*) FROM item"), 21);
+    check_library(&db, &d.lib);
+    drop(db);
+    assert_eq!(groups(&open(&d)), all);
+}
+
+/// EVT-030: a wrong clock and a full list of crafted groups do not delete the group of the import that runs.
+#[test]
+fn the_order_of_the_groups_is_not_the_clock() {
+    let d = dirs("groups-clock");
+    let db = open(&d);
+    for i in 0..30 {
+        exec(
+            &db,
+            format!(
+                "INSERT INTO import_group (started_ts) VALUES ({})",
+                i64::MAX - i
+            ),
+        );
+    }
+    let item = import_one(&d, &db, "a");
+    assert_eq!(count(&db, "SELECT count(*) FROM import_group"), 20);
+    let all = groups(&db);
+    assert_eq!(
+        (all.len(), &all[0].first),
+        (1, &vec![item]),
+        "an empty group does not show"
+    );
+}
+
+/// EVT-030: a group with all its pictures in the trash does not show, and a restore brings it back, but not after 20 newer
+/// groups. A hidden picture does not count.
+#[test]
+fn a_restore_brings_the_group_back() {
+    let d = dirs("groups-trash");
+    let db = open(&d);
+    let old = import_one(&d, &db, "old");
+    let item = import_one(&d, &db, "a");
+    let was = groups(&db);
+    let trash = |i| assert_eq!(trash::trash(&db, &Desk::none(), &[i]).unwrap().done, [i]);
+    let restore = |i| assert_eq!(trash::restore(&db, &Desk::none(), &[i]).unwrap().done, [i]);
+    trash(old);
+    trash(item);
+    assert_eq!(groups(&db), []);
+    restore(item);
+    restore(old);
+    assert_eq!(groups(&db), was);
+    exec(&db, format!("UPDATE item SET hidden = 1 WHERE id = {item}"));
+    assert_eq!(groups(&db), was[1..]);
+    trash(old);
+    for i in 0..19 {
+        import_one(&d, &db, &format!("n{i}"));
+    }
+    restore(old);
+    assert_eq!(groups(&db).len(), 19, "the old one is number 21");
+    assert!(!groups(&db).iter().any(|g| g.first == [old]));
+    // The delete of the last picture takes the group.
+    let last = groups(&db)[0].clone();
+    exec(
+        &db,
+        format!("DELETE FROM item WHERE id = {}", last.first[0]),
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!("SELECT count(*) FROM import_group WHERE id = {}", last.id)
+        ),
+        0
+    );
+}
+
+/// EVT-030: each frame of a burst counts, and the burst is one cell. A new version of a picture of the library is no new picture.
+#[test]
+fn a_group_counts_pictures_and_not_cells() {
+    let d = dirs("groups-burst");
+    let db = open(&d);
+    let frame = |i: i64| photo(Some(MAY_1), &format!("f{i} sub={}", i * 150));
+    for i in 0..3 {
+        put(&d.root, format!("card1/f{i}.jpg"), &frame(i));
+    }
+    put(
+        &d.root,
+        "card1/late.jpg",
+        &photo_ph(Some(MAY_1 + 9), "late", 1),
+    );
+    let r = run(&db, request(d.root.join("card1"), Mode::Copy));
+    let (cover, late) = (item_of(&r, "f0.jpg"), item_of(&r, "late.jpg"));
+    let one = groups(&db);
+    assert_eq!((one.len(), one[0].pictures), (1, 4));
+    assert_eq!(cells(&db, one[0].id), [late, cover]);
+    assert_eq!(one[0].first, [late, cover]);
+    // Two new frames of the same burst: their group shows the burst.
+    for i in 3..5 {
+        put(&d.root, format!("card2/f{i}.jpg"), &frame(i));
+    }
+    run(&db, request(d.root.join("card2"), Mode::Copy));
+    let two = groups(&db);
+    assert_eq!((two[0].pictures, cells(&db, two[0].id)), (2, vec![cover]));
+    assert_eq!(two[1..], one);
+    // The RAW file of a picture of the library.
+    put(&d.root, "card3/late.dng", &raw_ph(MAY_1 + 9, "late raw", 1));
+    let r = run(&db, request(d.root.join("card3"), Mode::Copy));
+    assert_eq!(item_of(&r, "late.dng"), late, "control");
+    assert_eq!(groups(&db), two);
+    // A RAW file and its JPEG in one import are one picture.
+    put(&d.root, "card4/p.dng", &raw_ph(MAY_1 + 99, "p raw", 1));
+    put(
+        &d.root,
+        "card4/p.jpg",
+        &photo_ph(Some(MAY_1 + 99), "p jpg", 1),
+    );
+    let r = run(&db, request(d.root.join("card4"), Mode::Copy));
+    assert_eq!(r.counts().imported, 2, "control");
+    assert_eq!(groups(&db)[0].pictures, 1);
+}
+
+/// EVT-030: the folders of one import and *Import anyway* use the group of their report. A group with this id and another time is
+/// the one of another import. No group: a request without one, and a rebuild.
+#[test]
+fn a_report_has_one_group() {
+    let d = dirs("groups-report");
+    let db = open(&d);
+    let other = import_one(&d, &db, "other");
+    let go = |tag: &str, group| {
+        let src = d.root.join(tag);
+        put(&src, "p.jpg", &photo(Some(MAY_1), tag));
+        let r = run(
+            &db,
+            Request {
+                group,
+                ..request(src, Mode::Copy)
+            },
+        );
+        (item_of(&r, "p.jpg"), r.group)
+    };
+    let (a, group) = go(
+        "a",
+        Some(import::Group {
+            id: None,
+            started_ts: 5,
+        }),
+    );
+    let (b, same) = go("b", group);
+    assert_eq!(same, group);
+    let (none, no) = go("none", None);
+    assert_eq!(no, None);
+    let now = groups(&db);
+    assert_eq!((now[0].pictures, now[0].started_ts, now.len()), (2, 5, 2));
+    assert_eq!(cells(&db, now[0].id), [a, b]);
+    // The id of another import, as a restored database can give it.
+    let wrong = import::Group {
+        id: Some(now[1].id),
+        started_ts: 5,
+    };
+    let (c, new) = go("c", Some(wrong));
+    let now = groups(&db);
+    assert_eq!(new.unwrap().id, Some(now[0].id));
+    let all: Vec<_> = now.iter().map(|g| g.first.clone()).collect();
+    assert_eq!(all, [vec![c], vec![a, b], vec![other]]);
+    assert!(!all.concat().contains(&none));
+}
+
+/// EVT-030, B7: the job of the journal names the group of another import. The recovery makes a new group with the time of the job.
+/// Control: with the right time, the picture goes into that group. A job of an older version has no group.
+#[test]
+fn the_recovery_does_not_trust_the_group_of_a_job() {
+    for (what, set, want) in [
+        ("right", "group_id = 1, group_ts = 5", vec![2]),
+        ("wrong time", "group_id = 1, group_ts = 6", vec![1, 1]),
+        ("no such group", "group_id = 99, group_ts = 5", vec![1, 1]),
+        ("before the first picture", "group_ts = 6", vec![1, 1]),
+        ("old job", "group_id = 1", vec![1]),
+    ] {
+        let d = dirs("groups-job");
+        let db = open(&d);
+        import_one(&d, &db, "other");
+        exec(&db, "UPDATE import_group SET started_ts = 5");
+        let there = photo(Some(MAY_1), "there");
+        put(&d.lib, "2024/05/01/there.jpg", &there);
+        craft_renamed_rows(&db, vec![(b"2024/05/01/there.jpg".to_vec(), sha(&there))]);
+        exec(&db, format!("UPDATE import_job SET {set}"));
+        let rec = import::recover(&db, &Fake::default()).unwrap();
+        assert_eq!(rec.finished, 1, "{what}: {rec:?}");
+        let now = groups(&db);
+        let counts: Vec<u64> = now.iter().map(|g| g.pictures).collect();
+        assert_eq!(counts, want, "{what}");
+        assert_eq!(count(&db, "SELECT count(*) FROM import_job"), 0, "{what}");
+    }
 }

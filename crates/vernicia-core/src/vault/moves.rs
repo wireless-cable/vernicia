@@ -11,6 +11,7 @@
 //! a file for the user. The log gets only counts and store ids.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -35,15 +36,22 @@ use super::{
     Blob, Digest, Error, Key, Kind, Part, Pending, SHOWN, StoreId, Stored, Vault, err, hex, random,
     std_io,
 };
+use crate::changed::{self, ForLock};
 use crate::db::{self, Db};
-use crate::import::{self, db_rel, file_id, open_dirs, open_dotv, open_file, place_file, split};
+use crate::grid::FileRef;
+use crate::import::{
+    self, Media, db_rel, file_id, open_dirs, open_dotv, open_file, place_file, split,
+};
 use crate::log::{Level, log};
 use crate::pinned;
 use crate::pool::Class;
 use crate::thumbs::{self, Source, Thumbs};
 
 /// The start of the name of a plain temp file in `.vernicia/tmp`.
-const TEMP: &str = "vault-";
+const TEMP: &str = crate::import::VAULT_TEMP;
+
+/// How many times a lock of an item starts when another program changes a file during it.
+const TRIES: usize = 3;
 
 /// The two ways to stop a lock or an unlock for good.
 #[derive(Debug, Clone, Default)]
@@ -182,10 +190,12 @@ pub(super) fn write<R: Send + 'static>(
 }
 
 /// VLT-001, VLT-003: moves the items `ids` into the picture lock `opened`. An item of a burst takes the whole burst with
-/// it. It is the caller of the clean of the backups who reads `vault_clean` after this. Run it on a worker thread.
+/// it. A file that another program changed is locked as it is now, and `media` reads its new values. It is the caller of the
+/// clean of the backups who reads `vault_clean` after this. Run it on a worker thread.
 pub fn lock(
     db: &Db,
     thumbs: &Thumbs,
+    media: &dyn Media,
     opened: &Opened,
     ids: &[i64],
     stop: &Stop,
@@ -206,7 +216,7 @@ pub fn lock(
         for item in frames {
             let mut notes = Vec::new();
             let r = Work::begin(db, thumbs).and_then(|mut w| {
-                let r = w.lock_item(opened, item, burst, &stop.now);
+                let r = w.lock_item(media, opened, item, burst, &stop.now);
                 notes = std::mem::take(&mut w.notes);
                 r
             });
@@ -228,6 +238,7 @@ pub fn lock(
     if !out.done.is_empty() {
         out.notes.extend(old_text(db));
     }
+    with_staying(db, &mut out.notes);
     report("lock", out.done.len(), out.failed.len(), &out.stopped);
     out
 }
@@ -259,6 +270,74 @@ fn clear_old_places(db: &Db) {
                 "the old places in the database stay until the next start: {:?}",
                 e.kind
             ),
+        ),
+    }
+}
+
+/// A file that another program changed while vernicia moved its picture. It is still readable in the library folder.
+pub struct Stay {
+    id: i64,
+    rel: Vec<u8>,
+    pub note: Note,
+}
+
+/// The most messages of [`staying`]: a crafted database can have any count. The others come after these.
+const STAY_MAX: i64 = 1000;
+
+/// VLT-003: each changed file whose message no user saw yet. Call [`told`] when the user closes them.
+pub fn staying(db: &Db) -> Result<Vec<Stay>, Failure> {
+    let c = db.reader().map_err(Error::from)?;
+    let mut s = c
+        .prepare("SELECT id, rel_path FROM vault_stay ORDER BY id LIMIT ?1")
+        .map_err(sql)?;
+    let all = s
+        .query_map([STAY_MAX], |r| {
+            let rel: Vec<u8> = r.get(1)?;
+            let note = Note(format!(
+                "{}: another program changed or moved this file during the lock or the unlock, so vernicia did not delete it. \
+                 It is not encrypted, and it is still readable. The locked picture has the file as it was before.",
+                name(Path::new(OsStr::from_bytes(&rel)))
+            ));
+            Ok(Stay {
+                id: r.get(0)?,
+                rel,
+                note,
+            })
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    Ok(all)
+}
+
+/// The user saw the messages of `all`: their rows go. Run it on a worker thread.
+pub fn told(db: &Db, all: Vec<Stay>) -> Result<(), Failure> {
+    if all.is_empty() {
+        return Ok(());
+    }
+    write(db, move |tx| {
+        for s in &all {
+            // Another process can have deleted the row, and then the id can have another file.
+            tx.execute(
+                "DELETE FROM vault_stay WHERE id = ?1 AND rel_path = ?2",
+                params![s.id, s.rel],
+            )
+            .map_err(sql)?;
+        }
+        Ok(())
+    })?;
+    empty_wal(db);
+    Ok(())
+}
+
+/// Puts the messages of [`staying`] before `notes`: a report cuts its end.
+fn with_staying(db: &Db, notes: &mut Vec<Note>) {
+    match staying(db) {
+        Ok(all) => drop(notes.splice(0..0, all.into_iter().map(|s| s.note))),
+        Err(e) => log(
+            Level::Warn,
+            "vault",
+            &format!("the messages about changed files wait: {:?}", e.kind),
         ),
     }
 }
@@ -320,6 +399,7 @@ pub fn unlock(
             &format!("the frames of a burst are not grouped: {:?}", e.kind),
         );
     }
+    with_staying(db, &mut out.notes);
     report("unlock", out.done.len(), out.failed.len(), &out.stopped);
     out
 }
@@ -345,8 +425,15 @@ pub fn recover(db: &Db, thumbs: &Thumbs, stop: &AtomicBool) -> Result<Vec<Note>,
         .map_err(Error::from)?
         .query_row("SELECT EXISTS (SELECT 1 FROM vault_op)", [], |r| r.get(0))
         .map_err(sql)?;
-    if !has_row && super::open_dir(&dotv, super::DIR)?.is_none() {
-        return Ok(Vec::new());
+    let mut notes = Vec::new();
+    // A plain file of a stopped unlock can be there with no row and no store: each start names it.
+    let temps = match super::open_dir(&dotv, import::TMP)? {
+        Some(tmp) => !super::names(&tmp, |n| n.starts_with(TEMP))?.is_empty(),
+        None => false,
+    };
+    if !has_row && !temps && super::open_dir(&dotv, super::DIR)?.is_none() {
+        with_staying(db, &mut notes);
+        return Ok(notes);
     }
     let r = Work::open(db, thumbs, Duration::ZERO).and_then(|mut w| {
         w.stop = stop;
@@ -354,10 +441,12 @@ pub fn recover(db: &Db, thumbs: &Thumbs, stop: &AtomicBool) -> Result<Vec<Note>,
     });
     clear_old_places(db);
     match r {
-        Ok(w) => Ok(w.notes),
-        Err(e) if e.kind == Kind::Busy => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
+        Ok(w) => notes = w.notes,
+        Err(e) if e.kind == Kind::Busy => {}
+        Err(e) => return Err(e.into()),
     }
+    with_staying(db, &mut notes);
+    Ok(notes)
 }
 
 /// The way out when the recovery can never end a row, for example on a damaged disk or with a damaged store. It runs the
@@ -370,6 +459,7 @@ pub fn keep_both(db: &Db, thumbs: &Thumbs) -> Result<Vec<Note>, Failure> {
     match w.open_store() {
         Ok(()) if w.recover().is_ok() => {
             clear_old_places(db);
+            with_staying(db, &mut w.notes);
             return Ok(w.notes);
         }
         Ok(()) => {}
@@ -391,6 +481,7 @@ pub fn keep_both(db: &Db, thumbs: &Thumbs) -> Result<Vec<Note>, Failure> {
         }
     }
     w.end_kept()?;
+    with_staying(db, &mut w.notes);
     Ok(w.notes)
 }
 
@@ -563,13 +654,18 @@ impl<'a> Work<'a> {
     }
 
     fn note(&mut self, text: impl Into<String>) {
-        self.notes.push(Note(text.into()));
+        // A new try of a lock can give the same note.
+        let note = Note(text.into());
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
     }
 
     // The lock.
 
     fn lock_item(
         &mut self,
+        media: &dyn Media,
         opened: &Opened,
         item: i64,
         burst: Option<StoreId>,
@@ -577,6 +673,82 @@ impl<'a> Work<'a> {
     ) -> Result<StoreId, Error> {
         self.has_slot(opened)?;
         slots::prepare_library(self.db, self.thumbs, stop)?;
+        let (mut n, mut unread) = (1, Vec::new());
+        let r = loop {
+            // A file can have other bytes with the size and the time of its row. Only a try that failed tells it.
+            let r = (self.refresh(media, item, n > 1, &mut unread, stop))
+                .and_then(|()| self.try_lock(opened, item, burst, stop));
+            match r {
+                Err(e) if e.kind == Kind::Changed && n < TRIES => n += 1,
+                r => break r,
+            }
+        };
+        if r.is_err() {
+            for (old, new) in unread.into_iter().rev() {
+                if import::unread(self.db, item, old, new).is_err() {
+                    let text = "a changed file that no helper read keeps its new values";
+                    log(Level::Warn, "vault", text);
+                }
+            }
+        }
+        r
+    }
+
+    /// VLT-003: an error when another program can still write to the file `rel` ([`import::is_written`]). A file that does not open gives no
+    /// error here: the other checks find it.
+    fn closed(&self, rel: &Path) -> Result<(), Error> {
+        let Ok((f, _)) = open_file(self.lib.as_fd(), rel, None) else {
+            return Ok(());
+        };
+        if import::is_written(&f).map_err(|e| at(rel, e))? {
+            return Err(Error::new(
+                Kind::Changed,
+                format!(
+                    "{}: another program writes this file now, or it wrote it some seconds ago. Wait until it is ready. Then \
+                     lock the picture again.",
+                    name(rel)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// VLT-001: takes each file of `item` that another program changed into its row ([`changed::take`]). The thumbnail and the
+    /// stored preview of the old bytes go. After a kill between the two, [`Self::purge`] finds the old hash.
+    fn refresh(
+        &self,
+        media: &dyn Media,
+        item: i64,
+        read: bool,
+        unread: &mut Vec<(FileRef, FileRef)>,
+        stop: &AtomicBool,
+    ) -> Result<(), Error> {
+        let files = rows::version_files(&*self.db.reader()?, item)?;
+        for f in files {
+            super::check_cancel(stop)?;
+            self.closed(&f.rel_path)?;
+            let how = Some(ForLock {
+                read,
+                unread: &mut *unread,
+            });
+            let new = changed::take(self.db, self.lib.as_fd(), media, item, &f, how, stop)?;
+            failpoint!("vault-lock-refreshed");
+            if let Some(old) = new.and_then(|n| n.gone) {
+                self.purge_hashes(&[old])?;
+            }
+        }
+        #[cfg(test)]
+        tests::during("refreshed");
+        Ok(())
+    }
+
+    fn try_lock(
+        &mut self,
+        opened: &Opened,
+        item: i64,
+        burst: Option<StoreId>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<StoreId, Error> {
         // Before the journal row: an item that cannot move changes nothing.
         let sources = self.sources(item)?;
         let id = StoreId::random()?;
@@ -806,6 +978,8 @@ impl<'a> Work<'a> {
             stored.push(vault.place(p)?);
             failpoint!("vault-lock-placed");
         }
+        #[cfg(test)]
+        tests::during("in the store");
 
         // Step 4: the read back. Each plain file gets its proof.
         let mut proofs = Vec::new();
@@ -878,14 +1052,11 @@ impl<'a> Work<'a> {
                 ),
             ));
         }
-        for rel in changed {
-            self.stays(&rel);
-        }
         failpoint!("vault-lock-deleted");
-        self.finish_lock(op, item, &proofs[0].plain().rel)
+        self.finish_lock(op, item, &proofs[0].plain().rel, changed)
     }
 
-    /// Step 5: no plain file changed since its read.
+    /// Step 5: no plain file changed since its read, and no program can still write to one.
     fn unchanged(&self, proofs: &[Copied]) -> Result<(), Error> {
         for p in proofs {
             if !plain::still(self.lib.as_fd(), p.plain())? {
@@ -897,16 +1068,9 @@ impl<'a> Work<'a> {
                     ),
                 ));
             }
+            self.closed(&p.plain().rel)?;
         }
         Ok(())
-    }
-
-    fn stays(&mut self, rel: &Path) {
-        self.note(format!(
-            "{}: another program changed this file, so it stays in the library folder. The lock has the file as it was \
-             before.",
-            name(rel)
-        ));
     }
 
     /// The journal row at `verified`, when the rows of the item are still `rows`.
@@ -940,9 +1104,15 @@ impl<'a> Work<'a> {
     }
 
     /// Steps 8 and 9: the thumbnails and the rows of the item go. Each plain file is gone, or it is another file now.
-    /// `first` is a file of the item, for the text of an error.
-    fn finish_lock(&self, op: i64, item: i64, first: &Path) -> Result<(), Error> {
-        self.forget(op, item).map_err(|e| {
+    /// `first` is a file of the item, for the text of an error. The files `stay` get their message.
+    fn finish_lock(
+        &self,
+        op: i64,
+        item: i64,
+        first: &Path,
+        stay: Vec<PathBuf>,
+    ) -> Result<(), Error> {
+        self.forget(op, item, stay).map_err(|e| {
             Error::new(
                 Kind::Waits,
                 format!(
@@ -955,24 +1125,26 @@ impl<'a> Work<'a> {
         })
     }
 
-    /// Deletes the thumbnails of the item in the cache.
+    /// Deletes the thumbnails and the stored previews of the item in the cache, also the ones from before a change of another
+    /// program.
     fn purge(&self, item: i64) -> Result<(), Error> {
-        let files = rows::version_files(&*self.db.reader()?, item)?;
+        self.purge_hashes(&rows::hashes(&*self.db.reader()?, item)?)
+    }
+
+    fn purge_hashes(&self, hashes: &[[u8; 32]]) -> Result<(), Error> {
         let space = self.namespace()?;
-        let keys = files.iter().map(|f| thumbs::library_key(&space, &f.sha256));
-        self.thumbs.purge(keys.collect()).map_err(|_| {
-            Error::new(
-                Kind::Io,
-                "vernicia cannot delete the thumbnails of the picture. Close other vernicia windows. Then try again.",
-            )
+        let keys = hashes.iter().map(|h| thumbs::library_key(&space, h));
+        self.thumbs.purge(keys.collect()).map_err(|e| {
+            let what = "vernicia cannot delete the thumbnails of the picture";
+            slots::cache_error(what, ". Close other vernicia windows. Then try again.", &e)
         })
     }
 
-    fn forget(&self, op: i64, item: i64) -> Result<(), Error> {
+    fn forget(&self, op: i64, item: i64, stay: Vec<PathBuf>) -> Result<(), Error> {
         // Again: a program can have made one since step 7.
         self.purge(item)?;
         failpoint!("vault-lock-thumbs");
-        write(self.db, move |tx| rows::delete(tx, item, op))?;
+        write(self.db, move |tx| rows::delete(tx, item, op, &stay))?;
         failpoint!("vault-lock-rows");
         empty_wal(self.db);
         failpoint!("vault-lock-end");
@@ -987,10 +1159,11 @@ impl<'a> Work<'a> {
     }
 
     /// The JPEG of the thumbnail of the current version, from the cache or from the helper. `None` when the helper gives
-    /// none: the item gets no thumbnail in the store.
+    /// none, and for a video, which has no reader for a picture: the item gets no thumbnail in the store. No request goes
+    /// out for a video, so the cache keeps no failed mark for it.
     fn thumbnail(&self, item: i64, stop: &AtomicBool) -> Result<Option<Vec<u8>>, Error> {
-        let Some(file) = crate::item::details(&*self.db.reader()?, item)?.and_then(|d| d.file)
-        else {
+        let details = crate::item::details(&*self.db.reader()?, item)?;
+        let Some(file) = details.filter(|d| !d.video).and_then(|d| d.file) else {
             return Ok(None);
         };
         let key = thumbs::library_key(&self.namespace()?, &file.sha256);
@@ -1374,12 +1547,13 @@ impl<'a> Work<'a> {
 
     /// Deletes the journal row.
     fn end(&self, op: i64) -> Result<(), Error> {
+        self.end_with(op, Vec::new())
+    }
+
+    /// [`Self::end`]. The files `stay` get their message.
+    fn end_with(&self, op: i64, stay: Vec<PathBuf>) -> Result<(), Error> {
         failpoint!("vault-before-row");
-        write(self.db, move |tx| {
-            tx.execute("DELETE FROM vault_op WHERE id = ?1", [op])
-                .map(drop)
-                .map_err(sql)
-        })
+        write(self.db, move |tx| rows::end(tx, op, &stay))
     }
 
     /// All files stay, the row goes, and a note names the files `odd`. With none, it names the item by its first file.
@@ -1474,11 +1648,9 @@ impl<'a> Work<'a> {
                         name(&op.files[0].rel)
                     ));
                 }
-                self.delete_plains(op, same)?;
-                for rel in changed {
-                    self.stays(&rel);
-                }
-                self.finish_lock(op.id, op.item.unwrap_or_default(), &op.files[0].rel)
+                changed.append(&mut self.delete_plains(op, same)?);
+                let item = op.item.unwrap_or_default();
+                self.finish_lock(op.id, item, &op.files[0].rel, changed)
             }
             (true, true) if missing => self.keep(op, &[], "a file of the lock is damaged."),
             (true, _) => self.keep(
@@ -1510,15 +1682,8 @@ impl<'a> Work<'a> {
                         }
                     }
                 }
-                self.delete_plains(op, ours)?;
-                for rel in changed {
-                    self.note(format!(
-                        "{}: another program changed this file after the unlock stopped, so it stays. The picture is \
-                         still locked.",
-                        name(&rel)
-                    ));
-                }
-                self.end(op.id)
+                changed.append(&mut self.delete_plains(op, ours)?);
+                self.end_with(op.id, changed)
             }
             (false, false) => self.keep(op, &[], "a file of the lock is damaged."),
         }
@@ -1538,7 +1703,13 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn delete_plains(&mut self, op: &Op, files: Vec<(OpFile, Plain)>) -> Result<(), Error> {
+    /// Gives the files that stay, because another program changed or moved them.
+    fn delete_plains(
+        &mut self,
+        op: &Op,
+        files: Vec<(OpFile, Plain)>,
+    ) -> Result<Vec<PathBuf>, Error> {
+        let mut stay = Vec::new();
         for (f, p) in files {
             let Some(cipher) = f.cipher else { continue };
             let part = Part::File(f.n);
@@ -1554,14 +1725,14 @@ impl<'a> Work<'a> {
                 ));
             };
             if !plain::delete_plain(self.lib.as_fd(), self.vault()?, &proof)? {
-                self.stays(&f.rel);
+                stay.push(f.rel);
             }
         }
         // Also for a file that went just before a kill: after a power loss, it must not come back.
         for f in &op.files {
             plain::sync_dirs(self.lib.as_fd(), &f.rel)?;
         }
-        Ok(())
+        Ok(stay)
     }
 
     /// True when each store file of the row has the length and the hash of the row.

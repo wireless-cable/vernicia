@@ -1,0 +1,55 @@
+using Gtk 4.0;
+
+// A preview in a line of the import report (IMP-041). The glue shows the picture or the icon, and it sets the accessible label.
+// style.css sets the size. The picture is an overlay, so its own size does not count.
+Box preview {
+  orientation: vertical;
+  spacing: 4;
+  valign: center;
+
+  Button open {
+    styles [
+      "import-preview",
+    ]
+
+    child: Overlay {
+      overflow: hidden;
+
+      child: Box {};
+
+      [overlay]
+      Picture picture {
+        content-fit: contain;
+        can-shrink: true;
+        accessible-role: presentation;
+      }
+
+      [overlay]
+      Image icon {
+        pixel-size: 24;
+        accessible-role: presentation;
+      }
+
+      // It shows when the pointer or the focus is on the button.
+      [overlay]
+      Label {
+        label: _("Open");
+        halign: center;
+        valign: center;
+        accessible-role: presentation;
+
+        styles [
+          "osd",
+          "import-open",
+        ]
+      }
+    };
+  }
+
+  Label label {
+    styles [
+      "caption",
+      "dimmed",
+    ]
+  }
+}

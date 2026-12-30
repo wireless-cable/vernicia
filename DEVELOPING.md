@@ -34,13 +34,9 @@ The build needs these tools and libraries. The floor is the lowest version that 
 | Item | Floor | Why |
 |---|---|---|
 | Rust | `rust-version` of `Cargo.toml` | The workspace |
-| GTK 4 | 4.12 | The app (`gtk4` feature `v4_12`) |
-| libadwaita | 1.0 | The app |
-| libshumate | 1.0 | The map |
-| libheif | 1.17 | The HEIF helper (`libheif-rs` feature `v1_17`) |
-| GStreamer and gst-plugins-base | 1.20 | The video helper, the video view |
+| GTK 4 | 4.18 | The app (`gtk4` feature `v4_18`) |
+| libadwaita | 1.7 | The app (`libadwaita` feature `v1_7`) |
 | GLib | 2.70 | All GTK crates |
-| libsoup | 3.0 | The tile download |
 | `blueprint-compiler` | 0.16 | `build.rs` compiles the `.blp` files |
 | `glib-compile-resources` | GLib | `build.rs` packs the GResource |
 | C compiler and `pkg-config` | - | The `-sys` crates |
@@ -60,9 +56,7 @@ the build itself: `curl`, `ca-certificates` and `tar` are for rustup (section *R
 ### Gentoo
 
 ```sh
-sudo emerge -av gui-libs/gtk gui-libs/libadwaita media-libs/libshumate media-libs/libheif \
-    media-libs/gstreamer media-libs/gst-plugins-base 'net-libs/libsoup:3.0' dev-util/blueprint-compiler \
-    dev-lang/rust
+sudo emerge -av gui-libs/gtk gui-libs/libadwaita dev-util/blueprint-compiler dev-lang/rust
 ```
 
 No distro build tests this list. Its rustc comes from `dev-lang/rust`.
@@ -72,8 +66,7 @@ No distro build tests this list. Its rustc comes from `dev-lang/rust`.
 ```sh
 sudo apt-get install --no-install-recommends \
     build-essential pkg-config ca-certificates curl tar iproute2 util-linux \
-    libgtk-4-dev libadwaita-1-dev libshumate-dev libheif-dev libsoup-3.0-dev \
-    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+    libgtk-4-dev libadwaita-1-dev \
     blueprint-compiler gir1.2-gtk-4.0 gir1.2-adw-1
 ```
 
@@ -84,8 +77,7 @@ sudo apt-get install --no-install-recommends \
 ```sh
 sudo dnf install --setopt=install_weak_deps=False \
     gcc pkgconf-pkg-config curl tar iproute util-linux \
-    gtk4-devel libadwaita-devel libshumate-devel libheif-devel libsoup3-devel \
-    gstreamer1-devel gstreamer1-plugins-base-devel \
+    gtk4-devel libadwaita-devel \
     blueprint-compiler
 ```
 
@@ -94,7 +86,7 @@ sudo dnf install --setopt=install_weak_deps=False \
 ```sh
 sudo pacman -Syu --needed \
     base-devel curl tar iproute2 util-linux \
-    gtk4 libadwaita libshumate libheif libsoup3 gstreamer gst-plugins-base-libs \
+    gtk4 libadwaita \
     blueprint-compiler
 ```
 
@@ -102,8 +94,7 @@ sudo pacman -Syu --needed \
 
 `packaging/flatpak.yml` uses the GNOME runtime 51 and the extension `org.freedesktop.Sdk.Extension.rust-stable`
 (branch 26.08). The variables `gnome` and `freedesktop` of `tools/build-distro.sh` set these versions. The GNOME
-SDK has GTK, libadwaita, libheif, GStreamer, libsoup and `blueprint-compiler`. The manifest builds protobuf-c and
-libshumate, because the SDK does not have them.
+SDK has GTK, libadwaita and `blueprint-compiler`.
 
 The Rust compiler of the Flatpak is the rust-stable extension, not rustup at the `rust-version`: a Flatpak build
 cannot use rustup.
@@ -111,8 +102,8 @@ cannot use rustup.
 `tools/build-distro.sh flatpak` installs the SDK itself, in a private Flatpak installation in its build folder. It
 sets `FLATPAK_USER_DIR`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` to that folder, so it never changes your own Flatpak
 installation. Do not install the SDK in your own installation for this build. The download is approximately
-1.9 GB, and the installed size is approximately 4.2 GB. `cargo clean` removes `target/distro`, and with it the SDK.
-To keep the SDK between runs, set `VERNICIA_DISTRO_DIR` to a folder outside `target/`.
+1.9 GB, and the installed size is approximately 4.2 GB. The script removes the SDK after the build. To keep the SDK
+between runs, use `--keep`.
 
 ## Rust
 
@@ -136,7 +127,11 @@ Each of these commands must pass before a commit goes to the branch `main`. Toge
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --features it,vernicia/uitest,vernicia/perf -- -D warnings
+cargo clippy -p vernicia -p vernicia-viewmodel -p vernicia-core --all-targets --no-default-features -- -D warnings
+cargo clippy -p vernicia-helper --all-targets --no-default-features -- -D warnings
 cargo test --workspace
+cargo test -p vernicia-core --no-default-features --test db --test import --test trash --test desk
+cargo test -p vernicia-helper --no-default-features --test formats
 cargo deny check licenses
 cargo build --workspace
 sh packaging/test_stage.sh
@@ -218,11 +213,21 @@ values worse, so read the load average first.
 | `VERNICIA_PERF_FAST` | The seconds of the scroll at 20,000 px/s. By default it goes to the end of the library. |
 | `VERNICIA_PERF_MODE` | The size and the rate of the monitor, for example `2560x1440@144`. `PERF-001` limits the missed refreshes at 60 and 144 Hz. The default is `2560x1440@60`. |
 | `VERNICIA_PERF_RENDERERS` | The renderers: `gl`, `vulkan` or both. The default is `gl vulkan`. For `gl`, the script does not set `GSK_RENDERER`, so it also tests that vernicia selects GL. |
+| `VERNICIA_PERF_SIZE` | The size of the pictures of the grid in percent, from 50 to 400 (`REQ-VIEW-018`). The default is 100. |
 | `VERNICIA_PERF_HAND`, `VERNICIA_PERF_START` | `0` leaves out the part with starts, stops and turns, or the program starts. |
+| `VERNICIA_PERF_ROW` | `1` adds a part with short scrolls down and up, so that the row of the library slides in most frames. |
 | `VERNICIA_PERF_OUT` | A folder that keeps the raw files: one line for each frame and each second. `crates/vernicia/src/perf.rs` tells the format. |
 
-`sh tools/test-perf.sh --table <raw file>` applies the limits again to one `scroll-*.txt` or `hand-*.txt` file of
-`VERNICIA_PERF_OUT` and measures nothing.
+The viewer needs large photos, and the photos of the reference library are small. Make a library of 40 photos with 28
+megapixels, and measure only the viewer on it. This takes about 2 minutes for each renderer:
+
+```sh
+cargo run --release -p vernicia-testkit --bin mkreflib -- --large ../vernicia-reflib/large
+VERNICIA_PERF_MODE=2560x1440@144 sh tools/test-perf.sh --viewer ../vernicia-reflib/large
+```
+
+`sh tools/test-perf.sh --table <raw file>` applies the limits again to one `scroll-*.txt`, `hand-*.txt` or `viewer-*.txt`
+file of `VERNICIA_PERF_OUT` and measures nothing.
 
 The script builds vernicia with the cargo feature `perf`, which adds the scroll script and the counters. A build without
 the feature has none of this code. The script leaves the binary with the feature in `target/release`. It does nothing more
@@ -243,11 +248,19 @@ cargo build --release --locked -p vernicia -p vernicia-helper
 sh packaging/stage.sh "$PWD/target/stage"
 ```
 
-- Build a package with the default features only. Never use `--all-features` or `--features it`. The features `it`,
+- To build without the locked pictures, add `--no-default-features` to the build command of `vernicia`. The program then has no
+  store of locked pictures and no crate `age`. A test compares the crates of the two builds
+  (`a_build_without_the_store_has_no_encryption_crate`).
+- HEIC photos need a decoder for HEVC, and HEVC has patents. To build without this decoder, add `--no-default-features` to
+  the build command of `vernicia-helper`. AVIF photos still work. An import leaves each HEIC photo at its source and names
+  the reason. A test compares the crates of the two builds (`a_build_without_heic_has_no_hevc_decoder`).
+- For a build without both, use one command: `cargo build --release --locked -p vernicia -p vernicia-helper
+  --no-default-features`. For a build without one of them, build the two programs with two commands.
+- Build each other package with the default features only. Never use `--all-features` or `--features it`. The features `it`,
   `uitest` and `perf` add test hooks, for example failpoints and a helper mode with no sandbox.
 - vernicia starts `vernicia-helper` from the folder of its own program. A package must keep both in one folder, from
   the same build.
-- The script does not install `vernicia-helper-heif` and `vernicia-helper-video`. They have no function yet.
+- The script does not install `vernicia-helper-video`. It has no function yet.
 - A build with no network needs the crates of `Cargo.lock` in the cargo home or in a vendor folder. All crates come
   from crates.io.
 - `vernicia --help` works without an X or Wayland server. Use it to test a package.
@@ -295,6 +308,9 @@ are `debian13`, `ubuntu2604`, `fedora`, `arch`, `flatpak` and `all`. The command
   cache of `flatpak-builder`. The milestone gate uses it.
 - The build folder is `$VERNICIA_DISTRO_DIR`, else `target/distro`. Each target writes `log.txt` and the versions
   of its libraries there.
+- Each run removes what it made and downloaded, also after an error. These are its images with their layers, the
+  sources, the crates, the cargo output, the SDK and the caches. A label tells the script which images are its own. The base images
+  and the logs stay. `--keep` leaves everything for a next run without `--fresh`. It needs up to 30 GB.
 
 ### Versions of each target
 
@@ -302,13 +318,9 @@ The distro builds of 2026-12-20 gave these versions. Each target passed the buil
 
 | Item | Debian 13 | Ubuntu 26.04.1 | Fedora 45 | Arch Linux | Flatpak (GNOME 51) | Floor |
 |---|---|---|---|---|---|---|
-| GTK | 4.18.6 | 4.22.4 | 4.24.2 | 4.24.2 | 4.24.2 | 4.12 |
-| libadwaita | 1.7.6 | 1.9.1 | 1.10.0 | 1.10.0 | 1.10.0 | 1.0 |
-| libshumate | 1.4.0 | 1.6.beta | 1.7.1 | 1.7.1 | 1.7.1 (manifest) | 1.0 |
-| libheif | 1.23.7 | 1.21.2 | 1.23.7 | 1.23.7 | 1.23.1 | 1.17 |
-| GStreamer | 1.26.2 | 1.28.2 | 1.28.10 | 1.28.10 | 1.28.6 | 1.20 |
+| GTK | 4.18.6 | 4.22.4 | 4.24.2 | 4.24.2 | 4.24.2 | 4.18 |
+| libadwaita | 1.7.6 | 1.9.1 | 1.10.0 | 1.10.0 | 1.10.0 | 1.7 |
 | GLib | 2.84.4 | 2.88.0 | 2.90.2 | 2.90.2 | 2.90.2 | 2.70 |
-| libsoup | 3.6.5 | 3.6.6 | 3.8.2 | 3.8.2 | 3.8.1 | 3.0 |
 | rustc | 1.100.1 (rustup) | 1.100.1 (rustup) | 1.100.1 (rustup) | 1.100.1 (rustup) | 1.100.1 (rust-stable) | 1.100 |
 | `blueprint-compiler` | 0.16.0 | 0.19.0 | 0.22.2 | 0.22.2 | 0.22.2 | 0.16 |
 
@@ -321,12 +333,8 @@ Each target meets each floor of `ARCHITECTURE.md`, section *Notes for the build*
 features that the crates turn on:
 
 - GLib 2.70: `glib-sys` and `gio-sys` feature `v2_70`.
-- GTK 4.12: `gtk4-sys` and `gdk4-sys` feature `v4_12`. The templates use `can-shrink` of a button.
-- GStreamer: the crates turn on `v1_18`. The architecture floor 1.20 is higher, and it applies.
-- libsoup 3.0: `soup3-sys` feature `v3_0`.
-- libheif 1.17: `libheif-sys` feature `v1_17`.
-- libadwaita and libshumate: the crates turn on no version feature. The `.blp` files use only widgets of
-  libadwaita 1.0.
+- GTK 4.18: `gtk4-sys` and `gdk4-sys` feature `v4_18`.
+- libadwaita 1.7: `libadwaita-sys` feature `v1_7`.
 - `blueprint-compiler` 0.16: the oldest version that the distro builds tested. An older version can work, but no
   test shows it.
 

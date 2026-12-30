@@ -3,33 +3,46 @@
 //! model. `source` holds the logic of the helper slots behind the grid and the viewer. This crate has no helper
 //! client: the crate `vernicia` runs the helpers.
 
+pub mod events;
 pub mod grid;
 pub mod import;
 pub mod layout;
 pub mod library;
 pub mod ruler;
+pub mod slideshow;
 pub mod source;
+pub mod stops;
+pub mod trash;
+#[cfg(feature = "vault")]
 pub mod vault;
 pub mod viewer;
+pub mod work;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use vernicia_core::settings;
 
 /// The page ids in navigation order. The order sets the shortcuts Alt+1 to Alt+9. The crate `vernicia` gives
 /// each id a title, an icon and the template `src/ui/pages/<id>.blp`.
-pub const PAGES: &[&str] = &["library", "events", "map", "people", "search"];
+pub const PAGES: &[&str] = &[
+    "library",
+    events::PAGE,
+    "map",
+    "people",
+    "search",
+    trash::PAGE,
+];
 
 /// The window action that shows a page. Its string parameter is the page id.
 pub const SHOW_PAGE: &str = "show-page";
-/// The window action that sets the cancel flag of the current operation.
-pub const CANCEL: &str = "cancel";
 /// The window action that removes the error message on screen.
 pub const DISMISS_ERROR: &str = "dismiss-error";
 /// The window action that shows the settings dialog.
 pub const PREFERENCES: &str = "preferences";
+/// The window action that opens and closes the settings of the view below the main bar. Its state tells if they show.
+pub const VIEW_SETTINGS: &str = "view-settings";
+/// The window action that turns the filter of the library off (VIEW-017).
+pub const CLEAR_FILTER: &str = "clear-filter";
 /// The application action that closes the application.
 pub const QUIT: &str = "quit";
 
@@ -43,66 +56,9 @@ pub fn shortcuts() -> Vec<(String, String)> {
     all.push((format!("app.{QUIT}"), "<Control>q".into()));
     all.push((format!("win.{}", grid::TRASH), "Delete".into()));
     all.push((format!("win.{PREFERENCES}"), "<Control>comma".into()));
+    #[cfg(feature = "vault")]
     all.push(vault::shortcut());
     all
-}
-
-/// A long operation for the status line (UI-006): a label, the progress and a cancel flag.
-#[derive(Debug)]
-pub struct Operation {
-    label: String,
-    done: u64,
-    total: Option<u64>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Operation {
-    pub fn new(label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            done: 0,
-            total: None,
-            cancel: Arc::default(),
-        }
-    }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn set_label(&mut self, label: impl Into<String>) {
-        self.label = label.into();
-    }
-
-    /// `total` is `None` when the count of items is not known yet.
-    pub fn set_progress(&mut self, done: u64, total: Option<u64>) {
-        self.done = done;
-        self.total = total;
-    }
-
-    /// The part done, from 0.0 to 1.0. `None` means an unknown total: the UI pulses.
-    pub fn fraction(&self) -> Option<f64> {
-        self.total.map(|t| {
-            if t == 0 {
-                1.0
-            } else {
-                self.done.min(t) as f64 / t as f64
-            }
-        })
-    }
-
-    /// The flag that the worker reads. It stays set after a cancel.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
 }
 
 /// An error for the owner (UI-007): what happened and what the owner can do.
@@ -184,7 +140,6 @@ pub(crate) fn clean(text: &str) -> String {
 #[derive(Debug, Default)]
 pub struct MainWindow {
     current: usize,
-    operation: Option<Operation>,
     errors: VecDeque<ErrorMessage>,
 }
 
@@ -201,34 +156,6 @@ impl MainWindow {
                 true
             }
             None => false,
-        }
-    }
-
-    pub fn operation(&self) -> Option<&Operation> {
-        self.operation.as_ref()
-    }
-
-    pub fn operation_mut(&mut self) -> Option<&mut Operation> {
-        self.operation.as_mut()
-    }
-
-    /// Replaces the current operation and returns the cancel flag of the new one. It does not set the cancel
-    /// flag of the replaced operation.
-    pub fn start(&mut self, label: impl Into<String>) -> Arc<AtomicBool> {
-        let op = Operation::new(label);
-        let flag = op.cancel_flag();
-        self.operation = Some(op);
-        flag
-    }
-
-    pub fn finish(&mut self) {
-        self.operation = None;
-    }
-
-    /// Sets the cancel flag of the current operation. The operation stays on screen until `finish`.
-    pub fn cancel(&self) {
-        if let Some(op) = &self.operation {
-            op.cancel();
         }
     }
 
@@ -283,8 +210,11 @@ mod tests {
     }
 
     #[test]
-    fn page_ids_are_unique_and_the_five_of_ui_001() {
-        assert_eq!(PAGES, ["library", "events", "map", "people", "search"]);
+    fn page_ids_are_unique_and_have_the_five_of_ui_001() {
+        assert_eq!(
+            PAGES,
+            ["library", "events", "map", "people", "search", "trash"]
+        );
         for p in PAGES {
             assert!(
                 p.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
@@ -315,33 +245,6 @@ mod tests {
         assert_eq!(w.current(), "map");
         assert!(!w.show_page("nope"));
         assert_eq!(w.current(), "map");
-    }
-
-    #[test]
-    fn operation_progress_and_cancel() {
-        let mut w = MainWindow::default();
-        assert!(w.operation().is_none());
-        w.cancel();
-        let flag = w.start("Import");
-        let op = w.operation_mut().unwrap();
-        assert_eq!(op.label(), "Import");
-        assert_eq!(op.fraction(), None);
-        op.set_progress(1, Some(4));
-        assert_eq!(op.fraction(), Some(0.25));
-        op.set_progress(9, Some(4));
-        assert_eq!(op.fraction(), Some(1.0));
-        op.set_progress(0, Some(0));
-        assert_eq!(op.fraction(), Some(1.0));
-        op.set_label("Import: 1 left");
-        assert_eq!(op.label(), "Import: 1 left");
-        assert!(!flag.load(Ordering::Relaxed));
-        w.cancel();
-        assert!(flag.load(Ordering::Relaxed));
-        assert!(w.operation().unwrap().is_cancelled());
-        w.finish();
-        assert!(w.operation().is_none());
-        // The worker keeps its flag after finish.
-        assert!(flag.load(Ordering::Relaxed));
     }
 
     /// VLT-031: an older message does not hide the one about the backups, and the older one comes back.

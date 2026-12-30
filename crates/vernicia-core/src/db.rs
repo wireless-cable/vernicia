@@ -34,7 +34,7 @@ use crate::log::{Level, log};
 pub use crate::pinned::{SQLITE_MIN, check_sqlite, refusal};
 use crate::pinned::{
     check_side_files, existing_dir, file_id, mtime_ns, open_pinned, private_dir, private_file,
-    proc_link, same_file, secure,
+    proc_link, same_file, secure, vacuum_into,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,8 @@ pub enum Kind {
     Memory,
     /// The caller cancelled the work. The database is complete.
     Cancelled,
+    /// A lock or an unlock of pictures did not end, and this build has no store that can end it. Nothing was written.
+    NoVault,
 }
 
 pub type Error = crate::error::Error<Kind>;
@@ -243,6 +245,11 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("db/0004_v4.sql"),
     include_str!("db/0005_v5.sql"),
     include_str!("db/0006_v6.sql"),
+    include_str!("db/0007_v7.sql"),
+    include_str!("db/0008_v8.sql"),
+    include_str!("db/0009_v9.sql"),
+    include_str!("db/0010_v10.sql"),
+    include_str!("db/0011_v11.sql"),
 ];
 
 /// The schema version of this program.
@@ -491,8 +498,11 @@ impl Db {
         if rebuild {
             failpoint!("rebuild-after-file");
         }
-        check(&conn, MIGRATIONS)?;
+        let old = check(&conn, MIGRATIONS)?;
         integrity_check_once(&conn, state_home, &library, stamp.as_deref())?;
+        if !crate::HAS_VAULT {
+            refuse_unfinished_lock(&conn, old)?;
+        }
         // After the checks: a newer, foreign or damaged database gives its own error and no offer.
         if found == Found::Unfinished && !rebuild && !finish {
             return Err(Error::new(
@@ -671,6 +681,7 @@ impl Db {
     /// database. `cancel` gives [`Kind::Cancelled`]. `false`: a reader holds the `-wal`, so the old pages are still
     /// there. The next call and the next open try again. A normal checkpoint does not help: only a TRUNCATE
     /// checkpoint makes the `-wal` empty.
+    #[cfg(feature = "vault")]
     pub fn drop_old_text(&self, cancel: &Arc<AtomicBool>) -> Result<bool, Error> {
         assert_not_ui();
         let dir = self
@@ -1612,6 +1623,24 @@ fn warn_if_shared(lib_fd: impl AsFd, library: &Path) {
         );
     }
 }
+
+/// VLT-003: only the store can end a lock or an unlock of pictures. Until then, the files of the item can be in the library
+/// folder, in the store or in both. A build without the store thus refuses the library. `version` is the schema version.
+fn refuse_unfinished_lock(conn: &Connection, version: i64) -> Result<(), Error> {
+    // The first version with the table.
+    let waits = version >= 5
+        && conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM vault_op)", [], |r| r.get(0))
+            .map_err(sql)?;
+    if waits {
+        return Err(Error::new(
+            Kind::NoVault,
+            "a lock or an unlock of pictures did not end",
+        ));
+    }
+    Ok(())
+}
+
 /// The settings of each connection, before its first read. `journal_mode` and `synchronous` are set by
 /// [`Db::open`].
 pub(crate) fn configure(conn: &Connection) -> Result<(), Error> {
@@ -2170,7 +2199,7 @@ fn used_bytes(conn: &Connection) -> Result<u64, Error> {
 /// pages in use only: a database with many free pages gives a small backup. Removes an old file of that name and its
 /// journal files first. Refuses a page size other than [`BACKUP_PAGE_SIZE`], and refuses when the file system has
 /// less free space than the pages in use and [`BACKUP_SPARE`]. Makes a new file with mode 0600, and SQLite writes it
-/// through the `backup` folder descriptor. A failed backup leaves no file.
+/// at the path of the `backup` folder descriptor. A failed backup leaves no file.
 fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Result<PathBuf, Error> {
     // B7: with large pages, a page of zeros can be a hole of the file system, so a small file of another program
     // gives a large backup. vernicia uses the SQLite default of 4096 bytes.
@@ -2209,9 +2238,7 @@ fn backup(conn: &Connection, dir_fd: &OwnedFd, dir: &Path, version: i64) -> Resu
     }
     let fd = private_file(&backup_fd, &name, &path, true)?;
     let made = (|| -> Result<(), Error> {
-        let target = proc_link(Path::new("/proc"), &backup_fd, &shown)?.join(&name);
-        let target = target.to_str().ok_or_else(|| io(&path, Errno::INVAL))?;
-        conn.execute("VACUUM INTO ?1", [target]).map_err(|e| {
+        vacuum_into(conn, &backup_fd, &name, &shown)?.map_err(|e| {
             let kind = match e.sqlite_error_code() {
                 Some(rusqlite::ErrorCode::DiskFull) => Kind::Full,
                 _ => Kind::Io,
@@ -2774,8 +2801,7 @@ mod tests {
         assert_eq!((during, after), (Ok(old), Ok(old + 1)));
     }
 
-    /// SQLite follows a symlink at the file name, so `open_pinned` refuses a connection to another file. The
-    /// control: the real file name opens.
+    /// `open_pinned` refuses a symlink at the file name. The control: the real file name opens.
     #[test]
     fn open_pinned_refuses_a_symlink() {
         let dir = std::env::temp_dir().join(format!("vernicia-open-pinned-{}", std::process::id()));
@@ -2792,6 +2818,49 @@ mod tests {
         let e = open_pinned(&fd, "link.db", &dir).expect_err("symlink");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(e.kind, crate::pinned::Kind::Unsafe, "{e}");
+    }
+
+    /// LIB-004, B7: another program puts a symlink at the name of the new backup, right before SQLite opens this file.
+    /// SQLite writes nothing at the other end, and the migration gets an error. The control: the next backup.
+    #[test]
+    fn a_symlink_at_the_new_backup_gets_no_data() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for exists in [false, true] {
+            let (lib, fd) = good_dir(&format!("backup-link-{exists}"));
+            let dir = lib.join(super::DIR);
+            let (at, outside) = (dir.join("backup/vernicia-v1.db"), lib.join("outside.db"));
+            if exists {
+                std::fs::write(&outside, b"").unwrap();
+            }
+            let mut conn = open_pinned(&fd, super::FILE, &dir).unwrap();
+            let swapped = std::sync::Arc::new(AtomicBool::new(false));
+            let (done, name, to) = (swapped.clone(), at.clone(), outside.clone());
+            // `VACUUM INTO` attaches the new file, and SQLite asks before it.
+            conn.authorizer(Some(move |a: AuthContext<'_>| {
+                if matches!(a.action, AuthAction::Attach { .. })
+                    && name.exists()
+                    && !done.swap(true, Ordering::SeqCst)
+                {
+                    std::fs::remove_file(&name).unwrap();
+                    std::os::unix::fs::symlink(&to, &name).unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+            let e = super::backup(&conn, &fd, &dir, 1).map_err(|e| e.kind);
+            let len = std::fs::metadata(&outside).ok().map(|m| m.len());
+            let left = std::fs::symlink_metadata(&at).is_ok();
+            let control = super::backup(&conn, &fd, &dir, 1).map_err(|e| e.to_string());
+            let size = std::fs::metadata(&at).map_or(0, |m| m.len());
+            drop(conn);
+            std::fs::remove_dir_all(&lib).unwrap();
+            assert!(swapped.load(Ordering::SeqCst), "control: the swap");
+            assert!(e.is_err());
+            assert_eq!((len, left), (exists.then_some(0), false));
+            assert_eq!(control, Ok(at));
+            assert!(size > 4096, "control: {size}");
+        }
     }
 
     /// A DROP that goes into another file leaves the statistics of the checked file: `drop_statistics` gives

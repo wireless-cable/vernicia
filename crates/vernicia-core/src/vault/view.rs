@@ -47,6 +47,17 @@ pub struct Found {
     pub complete: bool,
 }
 
+/// How a picture lock got its new password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// The new password replaced the one that opened the view (VLT-013).
+    Replaced,
+    /// The recovery key opened the view. The old password stays (VLT-014).
+    ByKey,
+    /// The slot file of the view was gone or changed. The picture lock has one more slot file.
+    SlotGone,
+}
+
 /// Where the fill of the database stops with the items that it has.
 pub(super) struct Limits {
     /// The bytes of decrypted metadata: a cap for a hostile store.
@@ -83,7 +94,8 @@ struct Open {
 ///
 /// The files of the view go only to a `PrivateHelper` of `vernicia-platform`: a helper that did no work before, does no
 /// other work after, and ends with the view. Thus [`View::thumb`] and [`View::file`] write only to a [`PrivateSink`].
-/// Store none of the output of the helper, also no thumbnail.
+/// Store none of the output of the helper, also no thumbnail. The only other place is a plain copy in memory after a command
+/// of the user (VLT-025, `copies` of `vernicia-platform`).
 ///
 /// No line of the log tells of an open or of its count: two opens with different counts would tell a reader of the log
 /// that there are two picture locks.
@@ -97,6 +109,8 @@ pub struct View {
     gone: Mutex<HashSet<i64>>,
     /// After the close: what a read that runs still has.
     left: Mutex<Weak<Open>>,
+    /// The view shows only a part of the picture lock: `Found::complete` is false.
+    part: bool,
 }
 
 impl View {
@@ -136,6 +150,7 @@ impl View {
                 slot: Mutex::default(),
                 gone: Mutex::default(),
                 left: Mutex::default(),
+                part: !found.complete,
             },
             found,
         ))
@@ -246,20 +261,70 @@ impl View {
         self.slot().is_some()
     }
 
+    /// True when the slot file of the known password is gone, or another program changed it. Then the password of the view
+    /// possibly does not open the picture lock again.
+    pub fn slot_gone(&self) -> bool {
+        let slot = self.slot();
+        let Ok(open) = self.opened() else {
+            return false;
+        };
+        slot.as_ref().is_some_and(|s| !open.vault.has_bytes(s))
+    }
+
+    /// [`Self::slot_gone`] in the store that the library has now. It also works after the close of the view. A store that
+    /// is not there has its own error.
+    fn slot_gone_in(&self, lib: &Db) -> bool {
+        let store = || {
+            let folder = lib.library_fd().map_err(|e| std_io(&e))?;
+            Vault::open(open_dotv(folder.as_fd(), lib)?.as_fd())
+        };
+        match (&*self.slot(), store()) {
+            (Some(s), Ok(Some(v))) => !v.has_bytes(s),
+            _ => false,
+        }
+    }
+
     fn slot(&self) -> MutexGuard<'_, Option<Slot>> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives the picture lock the password `new`. It replaces the slot file of the password that opened the view (VLT-013).
-    /// After a recovery key, it adds one (VLT-014): vernicia does not know which slot file has the forgotten password. The
-    /// value is an error when the last flush failed: a power loss can then undo the change. Run it on a worker thread.
+    /// After a recovery key, it adds one (VLT-014): vernicia does not know which slot file has the forgotten password. It
+    /// also adds one when the known slot file is gone: the view can have the last key of the pictures. The inner value is
+    /// an error when the last flush failed: a power loss can then undo the change. Run it on a worker thread.
     pub fn set_password(
         &self,
         lib: &Db,
         thumbs: &Thumbs,
         new: SecretString,
         cancel: &Arc<AtomicBool>,
-    ) -> Result<Result<(), Error>, Error> {
+    ) -> Result<(How, Result<(), Error>), Error> {
+        let r = self.new_password(lib, thumbs, new, cancel);
+        r.map_err(|e| {
+            if self.slot_gone_in(lib) {
+                let why = (e.kind != Kind::Cancelled).then_some(e.text);
+                let next = if self.part { SAVE_PART } else { SAVE_ALL };
+                let all: Vec<_> = why
+                    .as_deref()
+                    .into_iter()
+                    .chain([SLOT_GONE, next])
+                    .collect();
+                return Error::new(Kind::SlotGone, all.join(" "));
+            }
+            match e.kind {
+                Kind::TooMany => Error::new(e.kind, format!("{} Keep the recovery key.", e.text)),
+                _ => e,
+            }
+        })
+    }
+
+    fn new_password(
+        &self,
+        lib: &Db,
+        thumbs: &Thumbs,
+        new: SecretString,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(How, Result<(), Error>), Error> {
         let open = self.opened()?;
         let folder = lib.library_fd().map_err(|e| std_io(&e))?;
         let dotv = open_dotv(folder.as_fd(), lib)?;
@@ -270,12 +335,26 @@ impl View {
         let free = FreePassword::check(Some(&vault), new, cancel)?;
         let prepare = || prepare_library(lib, thumbs, cancel);
         let mut slot = self.slot();
-        let added = match &*slot {
-            Some(old) => change_password(dotv.as_fd(), &open.key, old, free, &prepare, cancel)?,
-            None => new_lock(dotv.as_fd(), &open.key, free, &prepare, cancel)?,
+        let (added, how) = match &*slot {
+            Some(old) => {
+                let (added, replaced) =
+                    change_password(dotv.as_fd(), &open.key, old, free, &prepare, cancel)?;
+                (
+                    added,
+                    if replaced {
+                        How::Replaced
+                    } else {
+                        How::SlotGone
+                    },
+                )
+            }
+            None => {
+                let added = new_lock(dotv.as_fd(), &open.key, free, &prepare, cancel)?;
+                (added, How::ByKey)
+            }
         };
         *slot = Some(added.opened.slot);
-        Ok(added.sync)
+        Ok((how, added.sync))
     }
 
     fn gone(&self) -> MutexGuard<'_, HashSet<i64>> {
@@ -451,7 +530,11 @@ impl Open {
             let cpus = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = usize::try_from(now / 2 / PARSE_MEMORY).unwrap_or(usize::MAX);
             let metas = run_all(ids, threads.min(cpus).clamp(1, 4), stop, |id| {
-                self.vault.read_meta_len(&self.key, *id, stop)
+                let r = self.vault.read_meta_len(&self.key, *id, stop);
+                r.map_err(|e| {
+                    let ours = e.kind == Kind::Damaged && self.vault.owns(&self.key, *id);
+                    (e, ours)
+                })
             })?;
             let tx = c.transaction().map_err(sql)?;
             done.clear();
@@ -461,10 +544,12 @@ impl Open {
                 let (meta, len) = match meta {
                     Ok(m) => m,
                     // Each other picture lock, or a damaged header: nothing tells the two cases apart.
-                    Err(e) if matches!(e.kind, Kind::NotOurs | Kind::Damaged | Kind::Missing) => {
+                    Err((e, false))
+                        if matches!(e.kind, Kind::NotOurs | Kind::Damaged | Kind::Missing) =>
+                    {
                         continue;
                     }
-                    Err(e) if e.kind == Kind::Cancelled => return Err(e),
+                    Err((e, _)) if e.kind == Kind::Cancelled => return Err(e),
                     Err(_) => {
                         found.bad += 1;
                         continue;
@@ -541,8 +626,23 @@ impl Open {
     }
 }
 
+const SLOT_GONE: &str = "The file of this lock is gone, or another program changed it. Your password possibly does not open \
+    the lock again.";
+const SAVE_ALL: &str = "Do not close the view. Unlock the pictures for good first.";
+const SAVE_PART: &str = "The view shows only a part of the lock, and an unlock does not save the other pictures. Unlock these \
+    pictures for good. Then set a new password when the library has room for one more file of a lock. Close the view only \
+    after that. Keep the recovery key.";
+
+/// VLT-025: [`Kind::TooLarge`] when one of the files with these sizes has more than [`FILE_MAX`].
+pub fn check_copies(sizes: &[u64]) -> Result<(), Error> {
+    match sizes.iter().any(|s| *s > FILE_MAX) {
+        true => err(Kind::TooLarge, "a file has more than 1 GiB"),
+        false => Ok(()),
+    }
+}
+
 /// The free memory. Without it, the view has no limit, so it does not open.
-fn free() -> Result<u64, Error> {
+pub fn free() -> Result<u64, Error> {
     free_now().ok_or_else(|| {
         Error::new(
             Kind::Io,

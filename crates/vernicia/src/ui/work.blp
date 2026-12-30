@@ -1,0 +1,24 @@
+using Gtk 4.0;
+
+// The list of the current work (UI-008), above the button in the bar. The glue adds a line of work-row.blp for each work.
+Popover popover {
+  // The list ends at the right end of the button, so it stays over the window.
+  halign: end;
+  styles [
+    "work-list",
+  ]
+
+  accessibility {
+    label: _("Current Work");
+  }
+
+  child: ScrolledWindow {
+    hscrollbar-policy: never;
+    propagate-natural-height: true;
+    max-content-height: 360;
+
+    child: Box list {
+      orientation: vertical;
+    };
+  };
+}

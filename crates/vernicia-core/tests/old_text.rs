@@ -1,6 +1,8 @@
 //! The database and the thumbnail cache keep no part of a deleted text or picture (VLT-002), and the work before the
 //! first picture lock removes the parts that an older version left. The scans read the raw files. Generated rows only.
 
+#![cfg(feature = "vault")]
+
 use std::collections::HashMap;
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd};

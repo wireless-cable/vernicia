@@ -72,7 +72,12 @@ pub fn motion<R: Read + Seek>(r: &mut R, size: u64) -> Motion {
 }
 
 /// Fills `buf` from the position `at`. A range that is not in the first `size` bytes is `UnexpectedEof`.
-fn read_at<R: Read + Seek>(r: &mut R, size: u64, at: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_at<R: Read + Seek>(
+    r: &mut R,
+    size: u64,
+    at: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
     if at
         .checked_add(buf.len() as u64)
         .is_none_or(|end| end > size)
@@ -258,13 +263,27 @@ fn video_len<R: Read + Seek>(r: &mut R, start: u64, size: u64) -> Result<u64, &'
 
 /// The type and the end of the box at `at`. `None` when the bytes are not a box that ends inside the file.
 fn next_box<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> io::Result<Option<([u8; 4], u64)>> {
+    let b = any_box(r, at, size)?;
+    Ok(
+        b.filter(|b| b.kind.iter().all(|b| (0x20..0x7f).contains(b)))
+            .map(|b| (b.kind, b.end)),
+    )
+}
+
+/// An MP4 box: its type, the start of its content and its end.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Box4 {
+    pub kind: [u8; 4],
+    pub body: u64,
+    pub end: u64,
+}
+
+/// The box at `at` with any type. `None` when it does not end before `size`.
+pub(crate) fn any_box<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> io::Result<Option<Box4>> {
     let mut h = [0; 8];
     read_at(r, size, at, &mut h)?;
     let [a, b, c, d, kind @ ..] = h;
-    if !kind.iter().all(|b| (0x20..0x7f).contains(b)) {
-        return Ok(None);
-    }
-    let (len, min) = match u32::from_be_bytes([a, b, c, d]) {
+    let (len, head) = match u32::from_be_bytes([a, b, c, d]) {
         0 => (size - at, 8),
         1 => {
             read_at(r, size, at + 8, &mut h)?;
@@ -272,8 +291,12 @@ fn next_box<R: Read + Seek>(r: &mut R, at: u64, size: u64) -> io::Result<Option<
         }
         n => (u64::from(n), 8),
     };
-    let end = at.checked_add(len).filter(|&e| len >= min && e <= size);
-    Ok(end.map(|e| (kind, e)))
+    let end = at.checked_add(len).filter(|&e| len >= head && e <= size);
+    Ok(end.map(|end| Box4 {
+        kind,
+        body: at + head,
+        end,
+    }))
 }
 
 #[cfg(test)]

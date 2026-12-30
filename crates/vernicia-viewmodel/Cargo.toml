@@ -12,5 +12,10 @@ publish.workspace = true
 vernicia-core.workspace = true
 gio.workspace = true
 
+[features]
+default = ["vault"]
+# The texts and the rules of the locked pictures.
+vault = ["vernicia-core/vault"]
+
 [lints]
 workspace = true

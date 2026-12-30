@@ -7,10 +7,13 @@
 //!
 //! A drag of the ruler scrolls the grid (VIEW-007). A small label next to the ruler then shows the full date.
 //!
-//! The views with sections (VIEW-008): by month and by date. GtkGridView has only full rows. In these views, it has
+//! The views with sections (VIEW-008) are by month and by date, and GtkGridView has only full rows. There, it has
 //! its own scroll position, so that it keeps the cells around the view, and this widget moves its cells to the
 //! places of `vernicia_viewmodel::layout`. The position of the scrolled window then belongs to this widget. The
 //! keys, the rubber band and the scroll to the focus use the places of GtkGridView, so this widget has its own ones.
+//!
+//! The library does this in the continuous view too ([`GridArea::set_own`]): GtkGridView starts its scroll position at 0,
+//! and the row over the top of the library (VIEW-017) needs a start above it.
 
 use std::cell::{Cell, OnceCell, RefCell};
 
@@ -18,11 +21,11 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use gtk4 as gtk;
 use vernicia_viewmodel::grid::{GridModel, columns};
-use vernicia_viewmodel::layout::{Layout, Move};
+use vernicia_viewmodel::layout::{Hold, Layout, Move};
 use vernicia_viewmodel::ruler::Kind;
 
 use crate::ruler::{Ink, Ruler};
-use crate::thumb::{GAP, Thumb};
+use crate::thumb::{self, GAP, Thumb};
 
 /// A drag of the ruler starts after this many pixels: a click or a tap never moves the grid.
 const STILL: f64 = 2.0;
@@ -61,16 +64,58 @@ fn move_for(key: gdk::Key, rtl: bool) -> Option<Move> {
     })
 }
 
+/// GtkGridView makes at most this many rows of `max-columns` cells for its view.
+const ROWS: u32 = 30;
+
+/// The `max-columns` for `n` columns of cells of `cell` pixels: more than `n` when more than [`ROWS`] rows are in a view of
+/// `height` pixels. The grid view then has more cells, and as many columns as fit. A view with sections has two more rows
+/// (`place_sections`), and a row can be in view in part.
+fn max_columns(n: u32, height: i32, cell: i32) -> u32 {
+    let rows = height / cell.max(1) + 4;
+    n.max((n * rows as u32).div_ceil(ROWS))
+}
+
+/// VIEW-018: what stays in its place at a new size of the pictures.
+#[derive(Debug, Clone, Copy)]
+pub struct Held {
+    hold: Hold,
+    /// The pointer, `None` for the picture with the focus or the middle of the view.
+    at: Option<(f64, f64)>,
+    /// The first frame that has the new size, and the scroll position in it. A row of sizes keeps one picture until the next
+    /// scroll.
+    set: Option<(i64, f64)>,
+}
+
 /// This near to an edge of the view, a rubber band scrolls it. GTK has the same number.
 const EDGE: f64 = 30.0;
 
-/// The rubber band of a view with sections. `x` counts from the left side of the grid view.
+/// Gives the content of a drag that starts on a selected item, and the count of its items. `None`: a rubber band starts.
+type Content = Box<dyn Fn() -> Option<(gdk::ContentProvider, u64)>>;
+
+/// The rubber band when the area places the cells. `x` counts from the left side of the grid view.
 #[derive(Debug, Clone, Copy)]
 struct Band {
     /// The start: `x`, and `y` from the top of the first row.
     start: (f64, f64),
     /// The pointer: `x`, and `y` in the view.
     pointer: (f64, f64),
+}
+
+/// The picture of `cell` at the pointer of a drag, with the count of the items when there are more.
+fn drag_icon(cell: &gtk::Widget, count: u64) -> gtk::Overlay {
+    let picture =
+        gtk::Picture::for_paintable(&gtk::WidgetPaintable::new(Some(cell)).current_image());
+    let icon = gtk::Overlay::builder().child(&picture).build();
+    if count > 1 {
+        let label = gtk::Label::builder()
+            .label(count.to_string())
+            .css_classes(["osd", "drag-count"])
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .build();
+        icon.add_overlay(&label);
+    }
+    icon
 }
 
 mod imp {
@@ -90,7 +135,7 @@ mod imp {
         #[property(get, set, override_interface = gtk::Scrollable)]
         vscroll_policy: Cell<gtk::ScrollablePolicy>,
         pub ruler: Ruler,
-        /// The columns that fit in the last layout.
+        /// The `max-columns` for the last layout.
         fits: Cell<u32>,
         /// The full date, only during a drag of the ruler.
         pub date: gtk::Label,
@@ -101,16 +146,31 @@ mod imp {
         pub way: Cell<Option<(f64, usize)>>,
         /// The view: [`Layout::split`].
         pub split: Cell<Option<Kind>>,
-        /// The scroll position of the grid view in a view with sections.
+        /// The scroll position of the grid view when this widget places the cells.
         inner: gtk::Adjustment,
         /// The places of the items in the last layout.
         pub last: RefCell<Option<Layout>>,
         /// The item that a new layout keeps in its place: the scroll position, the item and its distance from the top. A
         /// row of changes keeps one item until the next scroll.
         pub kept: Cell<Option<(f64, usize, f64)>>,
+        pub held: Cell<Option<Held>>,
+        /// The width of a cell in the last layout. A change of it can change no scroll position.
+        #[property(get)]
+        side: Cell<i32>,
+        /// The width for the cells in the last layout.
+        #[property(get)]
+        room: Cell<i32>,
+        /// The size of the pictures ([`thumb::size`]) that the cells have.
+        pub sized: Cell<f64>,
         /// The next layout shows the full cell at this position.
         pub shows: Cell<Option<u32>>,
         pub rubber: OnceCell<gtk::GestureDrag>,
+        /// Makes the content of a drag to another program. Without it, no drag starts.
+        pub content: OnceCell<Content>,
+        /// The pointer has a drag to another program since the last press.
+        pub dragging: Cell<bool>,
+        /// The drags that did not end. The target of a drop tells its end, and a bad one never does.
+        pub drags: RefCell<Vec<gdk::Drag>>,
         /// Keeps a finger from the selection. It gets each event before the gestures of a rubber band.
         pub touch: OnceCell<gtk::GestureDrag>,
         /// The item that has the focus in the grid view, also when another widget has the one of the window.
@@ -120,10 +180,25 @@ mod imp {
         /// The left side of the first column in the last layout.
         pub left: Cell<i32>,
         pub(super) band: Cell<Option<Band>>,
-        /// The scroll position of the scrolled window with the handler for the views with sections.
+        /// The scroll position of the scrolled window, with its handler for when this widget places the cells.
         moved_by: RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>,
-        /// The layout of a view with sections runs.
-        placing: Cell<bool>,
+        /// This widget places the cells now.
+        pub placing: Cell<bool>,
+        /// This widget places the cells in each view, and not only in a view with sections.
+        pub own: Cell<bool>,
+        /// The height of the row that can be over the top of the view. The scroll position goes from `-inset`: there, the
+        /// first pictures are below the row.
+        pub inset: Cell<f64>,
+        /// The part of the row that is over the view now.
+        pub cover: Cell<f64>,
+        /// The row shows, or it comes.
+        pub row_shows: Cell<bool>,
+        /// A key moves the view in the next layout.
+        pub by_key: Cell<bool>,
+        /// `cover` at the press of the ruler: the axis keeps its places.
+        press_cover: Cell<f64>,
+        #[cfg(all(test, feature = "uitest"))]
+        pub layouts: Cell<u32>,
     }
 
     impl Default for GridArea {
@@ -147,8 +222,15 @@ mod imp {
                 inner: gtk::Adjustment::default(),
                 last: RefCell::default(),
                 kept: Cell::default(),
+                held: Cell::default(),
+                side: Cell::default(),
+                room: Cell::default(),
+                sized: Cell::new(1.0),
                 shows: Cell::default(),
                 rubber: OnceCell::new(),
+                content: OnceCell::new(),
+                dragging: Cell::default(),
+                drags: RefCell::default(),
                 touch: OnceCell::new(),
                 focus_pos: Cell::default(),
                 had_focus: Cell::default(),
@@ -156,6 +238,14 @@ mod imp {
                 band: Cell::default(),
                 moved_by: RefCell::default(),
                 placing: Cell::default(),
+                own: Cell::default(),
+                inset: Cell::default(),
+                cover: Cell::default(),
+                row_shows: Cell::default(),
+                by_key: Cell::default(),
+                press_cover: Cell::default(),
+                #[cfg(all(test, feature = "uitest"))]
+                layouts: Cell::default(),
             }
         }
     }
@@ -188,7 +278,7 @@ mod imp {
                 let Some(adj) = a.vadjustment() else { return };
                 let area = a.downgrade();
                 let moved = adj.connect_value_changed(move |_| {
-                    let area = area.upgrade().filter(|a| a.imp().split.get().is_some());
+                    let area = area.upgrade().filter(|a| a.imp().owns());
                     // The layout itself sets the position too.
                     if let Some(a) = area.filter(|a| !a.imp().placing.get()) {
                         a.queue_allocate();
@@ -212,10 +302,14 @@ mod imp {
         /// GTK would go to the first item.
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let value = self.obj().vadjustment().map_or(0.0, |a| a.value());
-            if let (None, Some(l)) = (self.focus_pos.get(), &*self.last.borrow())
+            let last = self.last.borrow().clone();
+            // The layout can be of the items before, for example on a page that did not show since then.
+            let items = self.grid().model().map_or(0, |m| m.n_items() as usize);
+            if let (None, Some(l)) = (self.focus_pos.get(), last)
                 && !l.is_empty()
+                && l.len() == items
             {
-                self.focus_still(l.first_full(value) as u32);
+                self.focus_still(l.first_full(value + self.cover.get()) as u32);
             }
             self.parent_focus(direction)
         }
@@ -223,15 +317,32 @@ mod imp {
         fn measure(&self, orientation: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
             // The grid view scrolls, so its height for a width does not matter.
             let (min, nat, _, _) = self.grid().measure(orientation, -1);
-            let ruler = match orientation {
-                gtk::Orientation::Horizontal => self.ruler_width(),
-                _ => 0,
-            };
-            (min + ruler, nat + ruler, -1, -1)
+            if orientation != gtk::Orientation::Horizontal {
+                return (min, nat, -1, -1);
+            }
+            let ruler = self.ruler_width();
+            // A large picture does not stop a narrower window: then it gets smaller (`GridArea::next_size`).
+            let least = thumb::cell_size(thumb::em(self.grid()));
+            (min.min(least) + ruler, nat + ruler, -1, -1)
+        }
+
+        /// The size of the pictures changed while the grid did not show.
+        fn map(&self) {
+            self.parent_map();
+            if self.sized.get() != thumb::size() {
+                self.obj().resized(None);
+            }
         }
 
         fn size_allocate(&self, width: i32, height: i32, _: i32) {
+            #[cfg(all(test, feature = "uitest"))]
+            self.layouts.set(self.layouts.get() + 1);
             let (obj, grid, ruler) = (self.obj(), self.grid(), self.ruler_width());
+            // GTK requires this of each widget with a popover and no layout manager.
+            let children = std::iter::successors(obj.first_child(), |c| c.next_sibling());
+            for popover in children.filter_map(|c| c.downcast::<gtk::Popover>().ok()) {
+                popover.present();
+            }
             let (room, cell) = (width - ruler, self.cell());
             let surface = obj.native().and_then(|n| n.surface());
             let scale = surface.map_or(1.0, |s| s.scale());
@@ -249,15 +360,18 @@ mod imp {
             let across = (n * cell).max(least);
             let model = self.ruler.model().filter(|_| cell > 0);
             let layout = model.map(|m| m.layout(n as usize, f64::from(cell)));
-            if let Some(l) = layout.clone().filter(|l| l.split.is_some()) {
+            if let Some(l) = layout.clone().filter(|_| self.owns()) {
                 self.place_sections(l, across, height, x);
             } else {
                 let adj = grid.vadjustment().filter(|_| cell > 0);
                 let page = f64::from(height);
                 let place = adj.as_ref().zip(layout.as_ref());
                 let place = place.and_then(|(a, l)| {
-                    let place = self.place_of_way(a.value(), l, page)?;
-                    Some(self.with_shown(place, l, page))
+                    let place = self.place_of_way(a.value(), l, page);
+                    let place = self.place_held(l, page).or(place)?;
+                    let place = self.with_shown(place, l, page);
+                    self.keep_held(place);
+                    Some(place)
                 });
                 // Without a new place, GTK itself shows the cell.
                 self.shows.set(None);
@@ -276,19 +390,29 @@ mod imp {
                 let size = self.date.preferred_size().1;
                 let (w, h) = (size.width(), size.height());
                 let y = self.ruler.current().map_or(0.0, |(y, _)| y);
-                let y = (y as i32 - h / 2).min(height - h).max(0);
+                let y = (y as i32 - h / 2).min(height - h);
+                let y = y.max(self.cover.get() as i32);
                 let x = if at == 0 { ruler } else { room - w };
                 let place = graphene::Point::new(x as f32, y as f32);
                 let place = gsk::Transform::new().translate(&place);
                 self.date.allocate(w, h, -1, Some(place));
             }
-            self.fit(room, cell);
+            self.fit(room, cell, height);
+            if self.side.replace(cell) != cell {
+                obj.notify_side();
+            }
+            if self.room.replace(room) != room {
+                obj.notify_room();
+            }
         }
 
         /// The lines of the dates are under the cells, in the gaps of the pictures. The rubber band is on top.
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             self.damage_all(snapshot);
-            self.draw_lines(snapshot);
+            // A grid with no ruler is not in the order of the dates.
+            if self.ruler.is_visible() {
+                self.draw_lines(snapshot);
+            }
             self.parent_snapshot(snapshot);
             let (Some(b), Some(adj)) = (self.band.get(), self.obj().vadjustment()) else {
                 return;
@@ -331,22 +455,43 @@ mod imp {
             self.grid.get().expect("the template sets the grid")
         }
 
-        /// The scrolled window and the grid view have one scroll position in the continuous view, and two in a view
-        /// with sections.
+        /// This widget places the cells, and the grid view has its own scroll position.
+        pub fn owns(&self) -> bool {
+            self.own.get() || self.split.get().is_some()
+        }
+
+        /// The part of the view below the row starts here.
+        pub fn cover(&self) -> f64 {
+            match self.pressed.get() {
+                Some(_) => self.press_cover.get(),
+                None => self.cover.get(),
+            }
+        }
+
+        /// The scroll position for the position `value` of the model, which counts from the lower edge of the row.
+        pub fn raw(&self, value: f64) -> f64 {
+            match value <= 0.0 && self.row_shows.get() {
+                true => -self.inset.get(),
+                false => value - self.cover(),
+            }
+        }
+
+        /// The scrolled window and the grid view have two scroll positions when this widget places the cells, else one.
         pub fn give_position(&self) {
-            let own = self.split.get().map(|_| self.inner.clone());
+            let own = self.owns().then(|| self.inner.clone());
             let adj = own.or_else(|| self.obj().vadjustment());
             self.grid().set_vadjustment(adj.as_ref());
         }
 
-        /// The layout of the grid view in a view with sections: `width` pixels wide at `x`, in a view of `height` pixels.
+        /// The layout of the grid view when this widget places the cells: `width` pixels wide at `x`, in a view of `height` pixels.
         fn place_sections(&self, layout: Layout, width: i32, height: i32, x: i32) {
             let (grid, Some(adj)) = (self.grid(), self.obj().vadjustment()) else {
                 return;
             };
             let (page, row) = (f64::from(height), layout.row);
             let mut value = adj.value();
-            if let Some(place) = self.place_of_way(value, &layout, page) {
+            let way = self.place_of_way(value, &layout, page);
+            if let Some(place) = self.place_held(&layout, page).or(way) {
                 value = place;
                 self.kept.set(None);
             } else if let Some(old) = self.last.borrow().as_ref()
@@ -363,16 +508,16 @@ mod imp {
                 self.kept.set(Some((value, pos, below)));
             }
             value = self.with_shown(value, &layout, page);
-            let upper = layout.height().max(page);
-            value = value.clamp(0.0, upper - page);
+            let low = -self.inset.get();
+            let upper = layout.height().max(page + low);
+            value = value.clamp(low, upper - page);
+            self.keep_held(value);
             // GTK keeps the cells around its own view. This view starts at the first row in view, and it has the height of
-            // two more rows: a row here can start in the middle of a row of GTK.
+            // two more rows: the first row can be in view in part, and a row here can start in the middle of a row of GTK.
+            // It moves only by full rows. Else GTK gives all its cells a place in each frame of a scroll, and the cells in
+            // view get another one below.
             let first = layout.row_at(value);
-            let inside = match layout.height() > 0.0 {
-                true => (value - layout.place(first).0).clamp(0.0, row),
-                false => 0.0,
-            };
-            let own = (first / layout.columns) as f64 * row + inside;
+            let own = (first / layout.columns) as f64 * row;
             let tall = height + 2 * row as i32;
             let to = |x: f64, y: f64| {
                 let point = graphene::Point::new(x as f32, y as f32);
@@ -405,8 +550,73 @@ mod imp {
                 cell.allocate(row as i32, row as i32, -1, place);
             }
             self.placing.set(true);
-            adj.configure(value, 0.0, upper, page * 0.1, page * 0.9, page);
+            adj.configure(value, low, upper, page * 0.1, page * 0.9, page);
             self.placing.set(false);
+            self.by_key.set(false);
+        }
+
+        /// The scroll position for a new size of the pictures, in each layout of its first frame.
+        fn place_held(&self, layout: &Layout, page: f64) -> Option<f64> {
+            let held = self.held.get()?;
+            let first = held.set.is_none_or(|(frame, _)| frame == self.frame());
+            (first && held.hold.pos < layout.len())
+                .then(|| layout.held(&held.hold, -self.inset.get(), page))
+        }
+
+        /// The layout with a new size has the scroll position `value`.
+        fn keep_held(&self, value: f64) {
+            let frame = self.frame();
+            let held = self.held.get();
+            if let Some(h) = held.filter(|h| h.set.is_none_or(|s| s.0 == frame)) {
+                let set = Some((frame, value));
+                self.held.set(Some(Held { set, ..h }));
+            }
+        }
+
+        fn frame(&self) -> i64 {
+            self.obj().frame_clock().map_or(0, |c| c.frame_counter())
+        }
+
+        /// VIEW-018: what the next size keeps in its place. With the pointer `at`, it is the point below it. Else it is the
+        /// picture with the focus, or the middle of the view when this picture is not in view.
+        pub fn hold(&self, at: Option<(f64, f64)>) {
+            let (last, Some(adj)) = (self.last.borrow(), self.obj().vadjustment()) else {
+                return;
+            };
+            let items = self.grid().model().map_or(0, |m| m.n_items() as usize);
+            // After new items, the places are not right before the next layout.
+            let Some(l) = last.as_ref().filter(|l| {
+                !l.is_empty()
+                    && l.len() == items
+                    && self.way.get().is_none()
+                    && adj.page_size() > 0.0
+            }) else {
+                self.held.set(None);
+                return;
+            };
+            let (value, page) = (adj.value(), adj.page_size());
+            let focus = self.focus_pos.get().filter(|_| at.is_none());
+            let focus = focus.map(|p| p as usize).filter(|&p| p < l.len());
+            let focus = focus.and_then(|p| l.hold_item(p, value, page));
+            // GtkGridView can move its position by up to 2 pixels.
+            let still = |h: &Held| h.set.is_none_or(|(_, v)| (v - value).abs() <= 2.0);
+            let same = |h: &Held| h.at == at && focus.is_none_or(|f| f.pos == h.hold.pos);
+            let old = self.held.get().filter(|h| still(h) && same(h));
+            let hold = old.map(|h| h.hold).or(focus).unwrap_or_else(|| match at {
+                Some((x, y)) => {
+                    let x = x - f64::from(self.left.get());
+                    l.hold(value, y, self.across(l, x))
+                }
+                None => l.hold(value, page / 2.0, l.columns as f64 / 2.0),
+            });
+            self.held.set(Some(Held {
+                hold,
+                at,
+                set: None,
+            }));
+            if focus.is_some() {
+                self.shows.set(Some(hold.pos as u32));
+            }
         }
 
         /// The scroll position nearest to `value` with the full cell that must show, when there is one.
@@ -415,8 +625,18 @@ mod imp {
             match shows.filter(|&pos| pos < layout.len()) {
                 Some(pos) => {
                     let y = layout.place(pos).0;
-                    // The top of a cell that is taller than the view.
-                    value.max(y + layout.row - page).min(y)
+                    let value = value.max(y + layout.row - page);
+                    let top = if self.row_shows.get() {
+                        y - self.inset.get()
+                    } else {
+                        y
+                    };
+                    // The top of a cell that is taller than the view. A move up brings the row, so the cell is below it.
+                    if value > top {
+                        y - self.inset.get()
+                    } else {
+                        value
+                    }
                 }
                 None => value,
             }
@@ -477,7 +697,7 @@ mod imp {
             cell.then(|| Thumb::of_cell(&focus)?.position())?
         }
 
-        /// The keys that move the focus in a view with sections. They select as the keys of GtkGridView: a plain key
+        /// The keys that move the focus when this widget places the cells. They select as the keys of GtkGridView: a plain key
         /// selects one item, Shift all items from the last plain key on, and Ctrl moves only the focus.
         fn bind_keys(&self) {
             let keys = gtk::EventControllerKey::new();
@@ -492,7 +712,7 @@ mod imp {
                 {
                     area.imp().range_from(pos);
                 }
-                if area.imp().split.get().is_none() {
+                if !area.imp().owns() {
                     return glib::Propagation::Proceed;
                 }
                 let rtl = area.direction() == gtk::TextDirection::Rtl;
@@ -519,16 +739,20 @@ mod imp {
                 let Some(area) = area.upgrade().filter(|_| shift) else {
                     return;
                 };
-                let grid = area.imp().grid();
-                let at = grid.pick(x, y, gtk::PickFlags::DEFAULT);
-                let grid: &gtk::Widget = grid.upcast_ref();
-                let cell = std::iter::successors(at, |w| w.parent())
-                    .find(|w| w.parent().as_ref() == Some(grid));
-                if let Some(pos) = cell.and_then(|c| Thumb::of_cell(&c)?.position()) {
+                if let Some(pos) = area.imp().at(x, y) {
                     area.imp().range_from(pos);
                 }
             });
             self.grid().add_controller(click);
+        }
+
+        /// The item at a point of the grid view.
+        pub fn at(&self, x: f64, y: f64) -> Option<u32> {
+            let at = self.grid().pick(x, y, gtk::PickFlags::DEFAULT);
+            let grid: &gtk::Widget = self.grid().upcast_ref();
+            let cell = std::iter::successors(at, |w| w.parent())
+                .find(|w| w.parent().as_ref() == Some(grid))?;
+            Thumb::of_cell(&cell)?.position()
         }
 
         /// With no selection, the next range with Shift goes from `pos`. GTK keeps the start of a range when the selection
@@ -590,7 +814,7 @@ mod imp {
             let arrow = matches!(to, Move::Back | Move::Forward | Move::Up | Move::Down);
             // As in GTK, an arrow key first selects an item that has only the focus. The other keys always go.
             let first = arrow && !ctrl && model.is_some_and(|m| !m.is_selected(from));
-            let page = f64::from(self.obj().height());
+            let page = f64::from(self.obj().height()) - self.inset.get();
             let next = match (first, &*self.last.borrow()) {
                 (false, Some(l)) if l.len() > from as usize => l.go(from as usize, to, page),
                 _ => from as usize,
@@ -600,6 +824,7 @@ mod imp {
             if next == from && !first && !matches!(to, Move::First | Move::Last) {
                 return;
             }
+            self.by_key.set(true);
             self.focus(next);
             if shift || !ctrl {
                 let select = (next, ctrl, shift).to_variant();
@@ -623,10 +848,70 @@ mod imp {
             self.obj().queue_allocate();
         }
 
-        /// The rubber band of a view with sections, as the one of GtkGridView. In the continuous view, it only finds
+        /// Starts a drag to another program when the selected item at `(x, y)` has a content for it.
+        fn start_drag(
+            &self,
+            g: &gtk::GestureDrag,
+            (x, y): (f64, f64),
+            (dx, dy): (f64, f64),
+        ) -> bool {
+            // The pointer can move once more before GTK takes it from the gesture.
+            if self.dragging.get() {
+                return true;
+            }
+            let grid = self.grid();
+            let selected = |pos: &u32| grid.model().is_some_and(|m| m.is_selected(*pos));
+            let Some((content, count)) = self
+                .at(x, y)
+                .filter(selected)
+                .and_then(|_| self.content.get()?())
+            else {
+                return false;
+            };
+            let surface = grid.native().and_then(|n| n.surface());
+            let Some((surface, device)) = surface.zip(g.device()) else {
+                return false;
+            };
+            // GtkDragSource waits 150 ms after the press. The rubber band would start before it.
+            g.set_state(gtk::EventSequenceState::Claimed);
+            // Only a copy: a file manager must not move a file out of the library.
+            let copy = gdk::DragAction::COPY;
+            let Some(drag) = gdk::Drag::begin(&surface, &device, &content, copy, dx, dy) else {
+                return true;
+            };
+            let cell = grid
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .and_then(|w| w.ancestor(Thumb::static_type()));
+            if let Some(cell) = cell {
+                gtk::DragIcon::for_drag(&drag).set_child(Some(&drag_icon(&cell, count)));
+                drag.set_hotspot(cell.width() / 2, cell.height() / 2);
+            }
+            for (end, success) in [("dnd-finished", true), ("cancel", false)] {
+                let area = self.obj().downgrade();
+                drag.connect_local(end, false, move |v| {
+                    let drag = v[0].get::<gdk::Drag>().ok()?;
+                    drag.drop_done(success);
+                    if let Some(area) = area.upgrade() {
+                        area.imp().drags.borrow_mut().retain(|d| *d != drag);
+                    }
+                    None
+                });
+            }
+            self.dragging.set(true);
+            self.drags.borrow_mut().push(drag);
+            true
+        }
+
+        /// The rubber band when this widget places the cells, as the one of GtkGridView. Else it only finds
         /// the start of the one of GtkGridView, which then cancels this gesture.
         fn bind_band(&self) {
             let drag = gtk::GestureDrag::new();
+            let area = self.obj().downgrade();
+            drag.connect_drag_begin(move |_, _, _| {
+                if let Some(area) = area.upgrade() {
+                    area.imp().dragging.set(false);
+                }
+            });
             let area = self.obj().downgrade();
             drag.connect_drag_update(move |g, dx, dy| {
                 let (Some(area), Some((x, y))) = (area.upgrade(), g.start_point()) else {
@@ -642,9 +927,10 @@ mod imp {
                 let start = match imp.band.get() {
                     Some(b) => b.start,
                     None if !area.drag_check_threshold(0, 0, dx as i32, dy as i32) => return,
+                    None if imp.start_drag(g, (x, y), (dx, dy)) => return,
                     None => {
                         imp.start_band(x, y + adj.value());
-                        if imp.split.get().is_none() {
+                        if !imp.owns() {
                             return;
                         }
                         g.set_state(gtk::EventSequenceState::Claimed);
@@ -770,6 +1056,7 @@ mod imp {
                 return false;
             }
             self.stop_swipe();
+            self.press_cover.set(self.cover.get());
             self.pressed.set(Some(adj.upper()));
             self.moved.set(false);
             self.date.set_visible(true);
@@ -801,7 +1088,14 @@ mod imp {
             }
             self.moved.set(true);
             if let Some(v) = self.ruler.value_at(y) {
-                adj.set_value(v.round());
+                // At the start of the axis, also when the row was hidden at the press.
+                let at_top = v.round() <= 0.0;
+                let to = if at_top {
+                    adj.lower()
+                } else {
+                    v - self.cover()
+                };
+                adj.set_value(to.round());
                 self.show_date();
             }
         }
@@ -810,7 +1104,17 @@ mod imp {
             if self.pressed.take().is_some() {
                 self.date.set_visible(false);
                 self.ruler.release();
+                // The row can have another place than at the press.
+                self.give_cover();
+                if let Some(adj) = self.obj().vadjustment() {
+                    adj.emit_by_name::<()>("value-changed", &[]);
+                }
             }
+        }
+
+        /// The ruler shows the part of the view below the row.
+        pub fn give_cover(&self) {
+            self.ruler.set_cover(self.cover(), self.inset.get());
         }
 
         fn show_date(&self) {
@@ -835,8 +1139,9 @@ mod imp {
         /// the real columns. Until then, a wider window shows the old columns with wider borders. One layout of the
         /// scrolled window can give two widths: with the scrollbar and then without it. Only the last one counts. Else
         /// each layout changes `max-columns` two times, and each change asks for a new layout, with no end.
-        fn fit(&self, room: i32, cell: i32) {
-            let Some(n) = columns(room, cell).map(|n| n as u32) else {
+        fn fit(&self, room: i32, cell: i32, height: i32) {
+            let n = columns(room, cell).map(|n| max_columns(n as u32, height, cell));
+            let Some(n) = n else {
                 return;
             };
             self.fits.set(n);
@@ -864,10 +1169,61 @@ impl GridArea {
         &self.imp().ruler
     }
 
+    /// VIEW-018: the pictures have a new size ([`thumb::set_size`]). The picture below the pointer `at` stays in its place, or
+    /// without a pointer the one with the focus or the one in the middle of the view.
+    pub fn resized(&self, at: Option<(f64, f64)>) {
+        let imp = self.imp();
+        imp.sized.set(thumb::size());
+        imp.end_band();
+        imp.stop_swipe();
+        imp.hold(at);
+        // Before the next layout: else it shows the old count of columns for one frame.
+        let cell = thumb::grid_cell(thumb::em(imp.grid()));
+        if let Some(n) = columns(self.width() - imp.ruler_width(), cell) {
+            let n = max_columns(n as u32, self.height(), cell);
+            imp.grid().set_max_columns(n);
+        }
+        Thumb::resize(imp.grid());
+        self.queue_resize();
+    }
+
+    /// The next size of the pictures on the way to `to`, for one frame. A cell is not wider than the grid. Smaller pictures need
+    /// more cells, and GTK makes [`ROWS`] of them for each new column in one step. Thus one frame gets at most two new columns:
+    /// one more `max-columns`, and one more that the room gives.
+    pub fn next_size(&self, to: f64) -> f64 {
+        let imp = self.imp();
+        let (em, room) = (thumb::em(imp.grid()), self.width() - imp.ruler_width());
+        if room < thumb::GAP * 2 {
+            return to;
+        }
+        // A scrollbar that takes room counts also while it does not show. Else a smaller picture can need no scrollbar, a
+        // larger one needs it again, and the size has no end.
+        let scroll = self.parent().and_downcast::<gtk::ScrolledWindow>();
+        let widest = scroll.filter(|_| !self.settings().is_gtk_overlay_scrolling());
+        let widest = widest.map_or(room, |s| {
+            let bar = s.vscrollbar().measure(gtk::Orientation::Horizontal, -1).0;
+            s.width() - bar - imp.ruler_width()
+        });
+        let to = to.min(thumb::size_of(widest / 4 * 4, em));
+        let (now, end) = (self.side(), thumb::cell_size(em * to as f32));
+        let most = imp.grid().max_columns() + 1;
+        let fits = |cell: i32| {
+            let n = columns(room, cell).unwrap_or(1) as u32;
+            max_columns(n, self.height(), cell) <= most
+        };
+        // At least 4 pixels, so each frame comes nearer.
+        match (end..now - 4).step_by(4).find(|&c| fits(c)) {
+            Some(c) if c == end => to,
+            _ if end >= now - 4 => to,
+            c => thumb::size_of(c.unwrap_or(now - 4), em),
+        }
+    }
+
     /// Shows the items of `model`.
     pub fn set_model(&self, model: &GridModel) {
         model.set_split(self.imp().split.get());
         self.imp().last.take();
+        self.imp().held.set(None);
         self.imp().focus_pos.set(None);
         self.ruler().set_model(model);
         self.queue_allocate();
@@ -882,7 +1238,7 @@ impl GridArea {
         if imp.split.replace(split) == split {
             return;
         }
-        imp.grid().set_enable_rubberband(split.is_none());
+        imp.grid().set_enable_rubberband(!imp.owns());
         imp.kept.set(None);
         imp.end_band();
         // GTK made its own gesture for a rubber band again. The last gesture gets each event first, so ours come after it.
@@ -898,7 +1254,8 @@ impl GridArea {
         // In the continuous view, GTK also set the size of the page to 0. A key before the next layout then makes GTK
         // divide by it, and GTK follows no scroll until the one after the next.
         let page = f64::from(self.height());
-        if let (Some(adj), Some(_), None) = (self.vadjustment(), place, split) {
+        let own = imp.owns();
+        if let (Some(adj), Some(_), false) = (self.vadjustment(), place, own) {
             adj.configure(0.0, 0.0, page, 0.0, 0.0, page);
         }
     }
@@ -909,8 +1266,22 @@ impl GridArea {
         let _ = self.imp().touch.set(touch);
     }
 
+    /// A drag from a selected item gives `content` to another program.
+    pub fn set_drag(&self, content: impl Fn() -> Option<(gdk::ContentProvider, u64)> + 'static) {
+        let _ = self.imp().content.set(Box::new(content));
+    }
+
+    /// Ends each drag to another program, also one whose target did not tell its end. No picture stays at the pointer.
+    #[cfg(feature = "vault")]
+    pub fn end_drags(&self) {
+        for drag in self.imp().drags.take() {
+            gtk::DragIcon::for_drag(&drag).set_child(None::<&gtk::Widget>);
+            // GDK has no function for it. The handler of its class gives the pointer back.
+            drag.emit_by_name::<()>("cancel", &[&gdk::DragCancelReason::Error]);
+        }
+    }
+
     /// The position of the item with the focus.
-    #[cfg(all(test, feature = "uitest"))]
     pub fn focused(&self) -> Option<u32> {
         self.imp().focused()
     }
@@ -923,6 +1294,37 @@ impl GridArea {
     #[cfg(all(test, feature = "uitest"))]
     pub fn cell_size(&self) -> i32 {
         self.imp().cell()
+    }
+
+    /// The item at a point of the grid view.
+    pub fn item_at(&self, x: f64, y: f64) -> Option<u32> {
+        self.imp().at(x, y)
+    }
+
+    /// Gives the focus to the item at `pos`, which is in view. The view stays.
+    pub fn focus_here(&self, pos: u32) {
+        let imp = self.imp();
+        imp.focus_still(pos);
+        imp.grid().grab_focus();
+        imp.shows.set(None);
+    }
+
+    /// Scrolls to the item with the focus. Gives its position and the place of its picture after the scroll.
+    pub fn show_focused(&self) -> Option<(u32, gdk::Rectangle)> {
+        let pos = self.imp().focused()?;
+        let place = self.picture_at(pos)?;
+        self.focus_item(pos);
+        let (size, edge) = (place.height() as i32, GAP / 2);
+        let imp = self.imp();
+        let (y, inset) = (place.y() as i32, imp.inset.get() as i32);
+        let top = if imp.row_shows.get() { inset } else { 0 };
+        // The next layout moves a cell out of view only to the nearest edge. A move up brings the row.
+        let y = match y < top + edge {
+            true => inset + edge,
+            false => y.min(self.height() - size - edge).max(top + edge),
+        };
+        let place = gdk::Rectangle::new(place.x() as i32, y, size, size);
+        Some((pos, place))
     }
 
     /// Gives the focus of the grid to the item at `pos` and shows it.
@@ -995,9 +1397,61 @@ impl GridArea {
         }
     }
 
-    /// The scroll position after the next layout.
-    pub fn next_value(&self, adj: &gtk::Adjustment) -> f64 {
-        adj.value() + self.imp().way.get().map_or(0.0, |(way, _)| way)
+    /// The part of the grid below the row after the next layout: its start and its height.
+    pub fn next_view(&self, adj: &gtk::Adjustment) -> (f64, f64) {
+        let cover = self.imp().cover();
+        let value = adj.value() + self.imp().way.get().map_or(0.0, |(way, _)| way);
+        ((value + cover).max(0.0), adj.page_size() - cover)
+    }
+
+    /// This widget places the cells in each view, so a row can be over the top of the view ([`GridArea::set_inset`]).
+    pub fn set_own(&self) {
+        let imp = self.imp();
+        imp.own.set(true);
+        imp.grid().set_enable_rubberband(false);
+        imp.give_position();
+    }
+
+    /// The row over the top of the view has the height `inset`, 0 for no row. A view at the top stays there.
+    pub fn set_inset(&self, inset: f64) {
+        let imp = self.imp();
+        let old = imp.inset.replace(inset);
+        let Some(adj) = self.vadjustment().filter(|_| old != inset) else {
+            return;
+        };
+        let value = if adj.value() <= -old {
+            -inset
+        } else {
+            adj.value().max(-inset)
+        };
+        let page = adj.page_size();
+        let upper = adj.upper().max(page - inset);
+        imp.placing.set(true);
+        adj.configure(value, -inset, upper, page * 0.1, page * 0.9, page);
+        imp.placing.set(false);
+        imp.give_cover();
+        self.queue_allocate();
+    }
+
+    /// The row shows, or it comes. It can still be on its way.
+    pub fn set_row_shows(&self, on: bool) {
+        self.imp().row_shows.set(on);
+    }
+
+    /// `cover` pixels of the row are over the view. The cells stay at their places, with no new layout.
+    pub fn set_cover(&self, cover: f64) {
+        self.imp().cover.set(cover);
+        self.imp().give_cover();
+    }
+
+    /// The program changes the scroll position now, and not the user.
+    pub fn places(&self) -> bool {
+        self.imp().placing.get() && !self.imp().by_key.get()
+    }
+
+    #[cfg(all(test, feature = "uitest"))]
+    pub fn layouts(&self) -> u32 {
+        self.imp().layouts.get()
     }
 
     /// The next layout moves the grid to `place` (`GridModel::place`): the items or the view changed. A scroll before
@@ -1009,7 +1463,9 @@ impl GridArea {
         };
         imp.end_band();
         imp.shows.set(None);
+        imp.held.set(None);
         // The way of an order before this one can still be open: the model already counts it.
+        let place = place.map(|(v, n)| (imp.raw(v), n));
         imp.way.set(place.map(|(v, n)| (v - adj.value(), n)));
         if place.is_some_and(|(v, _)| v != adj.value()) {
             imp.stop_swipe();
@@ -1024,17 +1480,31 @@ impl GridArea {
         date.is_visible().then(|| date.text().into())
     }
 
-    /// The columns that fit when this widget is `width` pixels wide. `None` with no cell or no width.
+    /// The `max-columns` when this widget is `width` pixels wide: the columns that fit, or more for many rows. `None` with no
+    /// cell or no width.
     pub fn columns_in(&self, width: i32) -> Option<u32> {
-        let imp = self.imp();
-        columns(width - imp.ruler_width(), imp.cell()).map(|n| n as u32)
+        let (imp, cell) = (self.imp(), self.imp().cell());
+        let n = columns(width - imp.ruler_width(), cell)?;
+        Some(max_columns(n as u32, self.height(), cell))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::placed;
+    use super::{ROWS, max_columns, placed};
     use crate::thumb::{GAP, cell_size};
+
+    /// VIEW-018: the grid view has cells for each row in view, also with small pictures on a high monitor.
+    #[test]
+    fn many_rows_have_cells() {
+        assert_eq!(max_columns(10, 1440, 136), 10);
+        assert_eq!(max_columns(35, 1440, 72), 35);
+        assert_eq!(max_columns(7, 0, 0), 7);
+        for (height, cell) in [(1440, 72), (2160, 72), (3840, 72), (5120, 40), (3840, 136)] {
+            let rows = max_columns(9, height, cell) * ROWS / 9;
+            assert!(rows as i32 >= height / cell + 3, "{height} {cell}: {rows}");
+        }
+    }
 
     /// At each width, the columns that fit show, and the rest is in two equal borders. A wider window makes only the
     /// borders wider until one more column fits.

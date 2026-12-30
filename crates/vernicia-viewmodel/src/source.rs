@@ -14,9 +14,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use vernicia_core::grid::FileRef;
 use vernicia_core::log::{Level, log};
-use vernicia_core::thumbs::{GenError, Thumb};
+use vernicia_core::thumbs::GenError;
 
 use crate::grid::{DECODE_FAILED, DECODER_STOPPED};
+use crate::viewer::{neighbour_size, shrink};
 
 /// The count of grid helpers (AD-7). Two have a reserve of 10 to 20 percent at 20,000 px/s, and other programs use it.
 pub const GRID_HELPERS: usize = 3;
@@ -30,6 +31,8 @@ pub const BATCH: usize = 32;
 pub enum Failure {
     /// The helper replied with an error: the file does not decode.
     Answer(String),
+    /// The file is a HEIC photo, and this build has no HEVC decoder.
+    NoHeic,
     /// The reply failed its check, or the request was wrong: each try gives the same result.
     BadReply(String),
     /// No verdict on the file: the helper did not start, or the caller stopped the request.
@@ -41,12 +44,13 @@ pub enum Failure {
 /// The result of a pool helper for the thumbnail cache:
 ///
 /// - An `Err` reply and a bad reply give the same result on each try: `GenError::File`, a permanent failed mark.
-/// - `NotStarted`: `GenError::Unavailable`, no mark.
+/// - `NotStarted`: `GenError::Unavailable`, no mark. `NoHeic` also gives no mark.
 /// - `Stopped` can be a problem of the helper or of the machine: `GenError::Crash`, one more try later.
-pub fn gen_result(r: Result<Thumb, Failure>) -> Result<Thumb, GenError> {
+pub fn gen_result<T>(r: Result<T, Failure>) -> Result<T, GenError> {
     r.map_err(|f| match f {
         Failure::Answer(e) | Failure::BadReply(e) => GenError::File(e),
         Failure::NotStarted(e) => GenError::Unavailable(e),
+        Failure::NoHeic => GenError::NoHeic,
         Failure::Stopped(e) => GenError::Crash(e),
     })
 }
@@ -177,16 +181,28 @@ impl<T> Lane<T> {
     }
 }
 
+/// What the full decode needs of a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// The stored width and height.
+    pub size: (u32, u32),
+    /// The EXIF orientation.
+    pub orientation: u8,
+    /// The stored width and height of the embedded preview of a RAW file.
+    pub preview: Option<(u32, u32)>,
+}
+
 /// The two requests of the full decode of the viewer. The glue implements it with the viewer helper.
 pub trait FullDecoder {
-    /// The stored width and height and the EXIF orientation of `file`.
-    fn probe(&mut self, file: BorrowedFd<'_>) -> Result<(u32, u32, u8), Failure>;
-    /// The decoded image of `file`, upright, with exactly the size `width` x `height`.
+    fn probe(&mut self, file: BorrowedFd<'_>) -> Result<Probed, Failure>;
+    /// The decoded image of `file`, upright, with exactly the size `width` x `height`. With `preview`, the embedded
+    /// preview of a RAW file. After a crash or an error, the next request goes to a new helper.
     fn full(
         &mut self,
         file: BorrowedFd<'_>,
         width: u32,
         height: u32,
+        preview: bool,
     ) -> Result<crate::grid::Thumb, Failure>;
 }
 
@@ -195,29 +211,83 @@ pub const UNREADABLE: &str = "the file cannot be read";
 /// The reason of a file that the helper does not decode.
 pub const NO_DECODE: &str = "vernicia cannot read this image";
 
-/// The full image of `file` for the viewer: the open below the library folder `root` with no symlink follow (B7), the
-/// probe for the upright size, the size limits of [`crate::viewer::full_size`], then the decode. Each error gives the
-/// reason for the owner. An image above the limits is never decoded.
+/// The full image of `file` below the library folder `root` for the viewer, as [`full_of`]. No symlink is followed (B7).
 pub fn full_image(
     root: BorrowedFd<'_>,
     file: &FileRef,
+    stopped: &AtomicBool,
     decoder: &mut impl FullDecoder,
 ) -> Result<crate::grid::Thumb, String> {
-    let f = vernicia_core::item::open(root, file).map_err(|e| {
+    full_of(vernicia_core::item::open(root, file), stopped, decoder)
+}
+
+/// The full image of the open file `file` for the viewer: the
+/// probe for the upright size, the size limits of [`crate::viewer::full_size`], then the decode. Each error gives the
+/// reason for the owner. An image above the limits is never decoded. A RAW file whose raw data gives no image shows its
+/// embedded preview ([`crate::viewer::full_or_preview`]), but not when `stopped` is true.
+pub fn full_of(
+    file: Result<std::fs::File, vernicia_core::db::Error>,
+    stopped: &AtomicBool,
+    decoder: &mut impl FullDecoder,
+) -> Result<crate::grid::Thumb, String> {
+    let f = file.map_err(|e| {
         log(Level::Warn, "viewer", &format!("{e}"));
         UNREADABLE.to_owned()
     })?;
+    decode(&f, stopped, decoder)
+}
+
+/// [`full_image`] of the open file `f`.
+fn decode(
+    f: &std::fs::File,
+    stopped: &AtomicBool,
+    decoder: &mut impl FullDecoder,
+) -> Result<crate::grid::Thumb, String> {
     let reason = |f: Failure| {
-        log(Level::Warn, "viewer", &format!("viewer helper: {f:?}"));
+        // The stop of a request ends its helper.
+        if !stopped.load(Ordering::Relaxed) {
+            log(Level::Warn, "viewer", &format!("viewer helper: {f:?}"));
+        }
         match f {
             Failure::Answer(_) => NO_DECODE.to_owned(),
+            Failure::NoHeic => vernicia_core::import::NO_HEIC.to_owned(),
             _ => DECODER_STOPPED.to_owned(),
         }
     };
-    let fd = std::os::fd::AsFd::as_fd(&f);
-    let (w, h, o) = decoder.probe(fd).map_err(reason)?;
-    let (width, height) = crate::viewer::full_size(w, h, o)?;
-    decoder.full(fd, width, height).map_err(reason)
+    let fd = std::os::fd::AsFd::as_fd(f);
+    let p = decoder.probe(fd).map_err(reason)?;
+    crate::viewer::full_or_preview(
+        p.size,
+        p.orientation,
+        p.preview,
+        stopped,
+        |w, h, preview| decoder.full(fd, w, h, preview).map_err(reason),
+    )
+}
+
+/// VIEW-026: the picture of `file` for the view `view`, as [`full_image`], in the size of [`neighbour_size`]. `None` for an
+/// error, which goes only into the log: an open of the picture gives its reason to the owner. The line has no path: the
+/// lock of the picture can delete the file at the same time.
+pub fn neighbour_image(
+    root: BorrowedFd<'_>,
+    file: &FileRef,
+    view: (u32, u32),
+    stopped: &AtomicBool,
+    decoder: &mut impl FullDecoder,
+) -> Option<crate::grid::Thumb> {
+    if stopped.load(Ordering::Relaxed) {
+        return None;
+    }
+    let f = vernicia_core::item::open(root, file).inspect_err(|e| {
+        let why = format!("a neighbour picture does not open: {:?}", e.kind);
+        log(Level::Warn, "viewer", &why);
+    });
+    let image = decode(&f.ok()?, stopped, decoder).ok()?;
+    if stopped.load(Ordering::Relaxed) {
+        return None;
+    }
+    let size = neighbour_size((image.width, image.height), view);
+    Some(shrink(image, size))
 }
 
 /// At most this many libraries stay open after a failed start of the close thread: [`drop_elsewhere`].
@@ -263,12 +333,14 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io;
+    use vernicia_core::thumbs::Thumb;
 
     /// The mapping: `Answer` and `BadReply` are `File`; `NotStarted` is `Unavailable`; `Stopped` is `Crash`.
     #[test]
     fn failures_map_to_the_generator_errors() {
-        let map = |f| gen_result(Err(f)).unwrap_err();
+        let map = |f| gen_result(Err::<Thumb, _>(f)).unwrap_err();
         assert_eq!(map(Failure::Answer("a".into())), GenError::File("a".into()));
+        assert_eq!(map(Failure::NoHeic), GenError::NoHeic);
         assert_eq!(
             map(Failure::BadReply("b".into())),
             GenError::File("b".into())
@@ -433,12 +505,14 @@ mod tests {
 
     /// A decoder that records its calls.
     struct Fake {
-        probe: Result<(u32, u32, u8), Failure>,
-        calls: RefCell<Vec<(u32, u32)>>,
+        probe: Result<Probed, Failure>,
+        /// The answer to a request for the full picture, and to one for the preview.
+        full: [Result<(), Failure>; 2],
+        calls: RefCell<Vec<(u32, u32, bool)>>,
     }
 
     impl FullDecoder for Fake {
-        fn probe(&mut self, _: BorrowedFd<'_>) -> Result<(u32, u32, u8), Failure> {
+        fn probe(&mut self, _: BorrowedFd<'_>) -> Result<Probed, Failure> {
             self.probe.clone()
         }
         fn full(
@@ -446,8 +520,10 @@ mod tests {
             _: BorrowedFd<'_>,
             w: u32,
             h: u32,
+            preview: bool,
         ) -> Result<crate::grid::Thumb, Failure> {
-            self.calls.borrow_mut().push((w, h));
+            self.calls.borrow_mut().push((w, h, preview));
+            self.full[usize::from(preview)].clone()?;
             Ok(crate::grid::Thumb::new(1, 1, vec![0; 4]))
         }
     }
@@ -476,12 +552,25 @@ mod tests {
             mtime_ns: m * 1_000_000_000 + ns,
         };
         let root = std::fs::File::open(&dir).unwrap();
+        let probed = |w, h, orientation| {
+            Ok(Probed {
+                size: (w, h),
+                orientation,
+                preview: None,
+            })
+        };
         let run = |probe| {
             let mut d = Fake {
                 probe,
+                full: [Ok(()), Ok(())],
                 calls: RefCell::default(),
             };
-            let r = full_image(std::os::fd::AsFd::as_fd(&root), &file, &mut d);
+            let r = full_image(
+                std::os::fd::AsFd::as_fd(&root),
+                &file,
+                &AtomicBool::new(false),
+                &mut d,
+            );
             (r.map(|_| ()), d.calls.into_inner())
         };
         for (w, h) in [
@@ -491,31 +580,64 @@ mod tests {
             (8_000, 7_000),
         ] {
             assert_eq!(
-                run(Ok((w, h, 1))),
+                run(probed(w, h, 1)),
                 (Err(crate::viewer::TOO_LARGE.into()), vec![]),
                 "{w} x {h}"
             );
         }
-        assert_eq!(run(Ok((16_384, 3_000, 1))), (Ok(()), vec![(16_384, 3_000)]));
-        assert_eq!(run(Ok((4, 3, 6))), (Ok(()), vec![(3, 4)]));
+        assert_eq!(
+            run(probed(16_384, 3_000, 1)),
+            (Ok(()), vec![(16_384, 3_000, false)])
+        );
+        assert_eq!(run(probed(4, 3, 6)), (Ok(()), vec![(3, 4, false)]));
         assert_eq!(
             run(Err(Failure::Answer("bad".into()))),
             (Err(NO_DECODE.into()), vec![])
         );
         assert_eq!(
+            run(Err(Failure::NoHeic)),
+            (Err(vernicia_core::import::NO_HEIC.into()), vec![])
+        );
+        assert_eq!(
             run(Err(Failure::Stopped("hang".into()))),
             (Err(DECODER_STOPPED.into()), vec![])
         );
+        // MED-013: a crash of the helper on the raw data gives the preview, with its mark.
+        let mut d = Fake {
+            probe: Ok(Probed {
+                size: (8, 6),
+                orientation: 1,
+                preview: Some((4, 3)),
+            }),
+            full: [Err(Failure::Stopped("crash".into())), Ok(())],
+            calls: RefCell::default(),
+        };
+        let got = full_image(
+            std::os::fd::AsFd::as_fd(&root),
+            &file,
+            &AtomicBool::new(false),
+            &mut d,
+        )
+        .unwrap();
+        assert!(got.preview_only);
+        assert_eq!(d.calls.take(), [(8, 6, false), (4, 3, true)]);
         let other = FileRef {
             size: 4,
             ..file.clone()
         };
         let mut d = Fake {
-            probe: Ok((1, 1, 1)),
+            probe: probed(1, 1, 1),
+            full: [Ok(()), Ok(())],
             calls: RefCell::default(),
         };
         assert_eq!(
-            full_image(std::os::fd::AsFd::as_fd(&root), &other, &mut d).map(|_| ()),
+            full_image(
+                std::os::fd::AsFd::as_fd(&root),
+                &other,
+                &AtomicBool::new(false),
+                &mut d
+            )
+            .map(|_| ()),
             Err(UNREADABLE.into())
         );
     }

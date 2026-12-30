@@ -48,6 +48,11 @@ pub fn starts(entries: &[Entry]) -> Vec<Start> {
 /// The gap before a section that starts with a day, a month or a year, as a part of a row.
 const GAPS: [f64; 3] = [0.12, 0.18, 0.26];
 
+/// The most dates that [`Layout::date_rows`] reads on each side of a place. It counts dates and not rows, and many dates can
+/// start in one row. Then these dates can be in fewer rows than one side of the axis of a pressed ruler can use. The other
+/// rows have the weight of a row with no new date.
+const NEAR: usize = 20_000;
+
 /// A move of the focus with a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Move {
@@ -59,6 +64,16 @@ pub enum Move {
     PageDown,
     First,
     Last,
+}
+
+/// VIEW-018: a point of a picture that a new size of the pictures keeps in its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hold {
+    pub pos: usize,
+    /// The point, as a part of the height of the row.
+    pub part: f64,
+    /// Its distance from the top of the view.
+    pub y: f64,
 }
 
 /// A piece of the line of a date: it is at `y` from the column `from` to the column `to`. At the column 0 it goes on
@@ -262,6 +277,33 @@ impl Layout {
         (self.place(pos).0 - below).clamp(0.0, end)
     }
 
+    /// The point at `y` in the view of the scroll position `value`, `across` cells from the first column. Next to the pictures,
+    /// it is the nearest point of one. The library has at least one item.
+    pub fn hold(&self, value: f64, y: f64, across: f64) -> Hold {
+        let pos = self.near(value + y, across);
+        let top = self.place(pos).0;
+        let part = ((value + y - top) / self.row).clamp(0.0, 1.0);
+        let y = top + part * self.row - value;
+        Hold { pos, part, y }
+    }
+
+    /// The middle of the item `pos`, when a part of it is in the view of `page` pixels from `value`.
+    pub fn hold_item(&self, pos: usize, value: f64, page: f64) -> Option<Hold> {
+        let y = self.place(pos).0 - value;
+        let part = 0.5;
+        (y + self.row > 0.0 && y < page).then_some(Hold {
+            pos,
+            part,
+            y: y + part * self.row,
+        })
+    }
+
+    /// The scroll position that keeps `hold`. It goes from `low`, which is below 0 when a row can be over the first pictures.
+    pub fn held(&self, hold: &Hold, low: f64, page: f64) -> f64 {
+        let value = self.place(hold.pos).0 - hold.y + hold.part * self.row;
+        value.min(self.height() - page).max(low).round()
+    }
+
     /// The item that a key goes to from the item `pos`. A row with fewer items gives its last one. `page` is the height
     /// of the view. The library has at least one item.
     pub fn go(&self, pos: usize, to: Move, page: f64) -> usize {
@@ -401,6 +443,30 @@ impl Layout {
             .map_or(end, |n| n.line)
     }
 
+    /// The tops of the rows whose first item is the first one with a new date, from the top to the bottom. A date that
+    /// starts inside a row is new in the next row. It reads only [`NEAR`] dates on each side of the place `y`.
+    pub fn date_rows(&self, y: f64) -> Vec<f64> {
+        let mut out: Vec<f64> = Vec::new();
+        let at = self.start_at(self.row_at(y));
+        let to = (at + NEAR).min(self.starts.len());
+        let near = &self.starts[at.saturating_sub(NEAR)..to];
+        let mut i = near.first().map_or(0, |s| self.section(s.pos));
+        let mut items = self.items(i);
+        for s in near.iter().map(read) {
+            while s.pos >= items.end && i + 1 < self.sections.len() {
+                i += 1;
+                items = self.items(i);
+            }
+            let row = (s.pos - items.start).div_ceil(self.columns);
+            let y = self.top(i) + row as f64 * self.row;
+            // The next section has its own first date.
+            if row < self.rows(items.clone()) && out.last() != Some(&y) {
+                out.push(y);
+            }
+        }
+        out
+    }
+
     /// The dates whose lines reach the ruler at the scroll position `value`: the place of the line, and the dates that
     /// start there. The first date is at 0.
     pub fn marks(&self, value: f64, page: f64) -> Vec<(f64, &[Start])> {
@@ -490,6 +556,49 @@ mod tests {
         assert_eq!([m.place(5), m.place(7)], [(100.0, 2), (328.0, 0)]);
         assert_eq!([m.place(10), m.place(11)], [(428.0, 0), (548.0, 0)]);
         assert_eq!(m.height(), 848.0);
+    }
+
+    /// VIEW-018: at each size and in each view, the point of a picture stays at its place in the view, also after a row of
+    /// sizes. Only the ends of the library move it. A cell has the same gaps at each size.
+    #[test]
+    fn a_new_size_keeps_the_point_of_a_picture() {
+        let days: Vec<_> = (0..400).map(|d| (YEAR - d, 1 + d as usize % 37)).collect();
+        let e = entries(&days);
+        let (page, width) = (900.0, 1900.0);
+        let at = |cell: f64, split| {
+            let columns = (width / cell) as usize;
+            Layout::new(e.len(), starts(&e).into(), columns, cell, split)
+        };
+        for split in VIEWS {
+            let first = at(136.0, split);
+            let value = (first.height() / 2.0).round();
+            for y in [0.0, 333.0, 899.0] {
+                let hold = first.hold(value, y, 7.3);
+                assert_eq!(first.held(&hold, 0.0, page), value, "the same size");
+                assert!((0.0..=1.0).contains(&hold.part));
+                for cell in [72.0, 100.0, 136.0, 268.0, 400.0, 532.0] {
+                    let l = at(cell, split);
+                    let v = l.held(&hold, 0.0, page);
+                    let now = l.place(hold.pos).0 + hold.part * cell - v;
+                    assert!((now - hold.y).abs() <= 0.5, "{split:?} {cell} {y}: {now}");
+                }
+                assert_eq!(first.held(&hold, 0.0, page), value, "the way back");
+            }
+            // The top of the library stays at the top, and the end does not leave the view.
+            let top = first.hold(0.0, 10.0, 0.0);
+            assert_eq!(at(72.0, split).held(&top, 0.0, page), 0.0);
+            // Room for a row over the first pictures.
+            let top = first.hold(-40.0, 50.0, 0.0);
+            assert_eq!(at(72.0, split).held(&top, -40.0, page), -40.0);
+            let end = first.height() - page;
+            let last = first.hold(end, page - 1.0, 0.0);
+            let l = at(72.0, split);
+            assert!(l.held(&last, 0.0, page) <= l.height() - page);
+            let pos = first.first_full(value);
+            let hold = first.hold_item(pos, value, page).unwrap();
+            assert!(hold.y > 0.0 && hold.y < page && hold.part == 0.5);
+            assert_eq!(first.hold_item(0, value, page), None, "out of view");
+        }
     }
 
     /// Over all positions of the three views, each question gives the same as a search over all items.

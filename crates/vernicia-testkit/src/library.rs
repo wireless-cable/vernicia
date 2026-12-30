@@ -22,7 +22,8 @@ pub const SIZE: (u32, u32) = (640, 480);
 /// One file of the fixture source.
 #[derive(Debug, Clone)]
 pub struct Shot {
-    /// The file name in the source folder. `X_modified.jpg` is a version of `X.jpg` (IMP-018).
+    /// The file name in the source folder. `X_modified.jpg` is a version of `X.jpg` (IMP-018). The probe calls a `.dng` file a RAW
+    /// file.
     pub name: &'static str,
     /// The wall-clock capture time of the camera, in seconds.
     pub capture: i64,
@@ -35,6 +36,15 @@ pub struct Shot {
 
 /// The probe values of each source file, by device and inode.
 struct Table(HashMap<(u64, u64), Probe>);
+
+/// A media with no answer, for a lock of files that did not change.
+pub struct NoMedia;
+
+impl Media for NoMedia {
+    fn probe(&self, _: &File) -> Result<Probe, ProbeError> {
+        Err(ProbeError::NotDone("no helper in this test".into()))
+    }
+}
 
 impl Media for Table {
     fn probe(&self, file: &File) -> Result<Probe, ProbeError> {
@@ -49,9 +59,10 @@ impl Media for Table {
 }
 
 fn probe(s: &Shot) -> Probe {
+    let raw = s.name.ends_with(".dng");
     Probe {
         kind: MediaKind::Photo,
-        format: "jpeg".into(),
+        format: if raw { "raw" } else { "jpeg" }.into(),
         info: ProbeInfo {
             size: Size {
                 width: SIZE.0,
@@ -71,10 +82,13 @@ fn probe(s: &Shot) -> Probe {
             focal_length: None,
             iso: None,
             embedded_preview: None,
+            raw,
             subsec_ms: None,
             burst_id: None,
             seq_no: None,
+            single_shot: false,
             body_serial: None,
+            video: None,
         },
         // No perceptual hash: two fixture photos of one scene are never near duplicates (LIB-015).
         phash: None,

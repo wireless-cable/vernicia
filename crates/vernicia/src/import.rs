@@ -2,6 +2,8 @@
 //! dialog, the drop target and the import actions to `vernicia_viewmodel::import`. The import runs on its own thread
 //! (`core::import::start`). The UI thread reads its progress at each tick of a timer and never waits for it.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStringExt;
@@ -9,7 +11,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -22,12 +24,15 @@ use vernicia_core::pool::{Class, Pool};
 use vernicia_core::thumbs::THUMB_EDGE;
 use vernicia_platform::helper::{DEADLINE, HelperProc, ProcError};
 use vernicia_proto::{ErrKind, HelperError, Motion, ProbeInfo};
+use vernicia_viewmodel::grid::GridModel;
 use vernicia_viewmodel::import::{self as vm, Dialog, Sources};
 use vernicia_viewmodel::library::Page;
 use vernicia_viewmodel::source::drop_elsewhere;
+use vernicia_viewmodel::work::Kind;
 
 use crate::grid::{LEAKED, Slot};
-use crate::{App, RESOURCES, current, object, show};
+use crate::slider::Slider;
+use crate::{App, RESOURCES, object, report, show, work, zoom};
 
 /// The database and the pool helpers of the open library: what an import needs.
 #[derive(Clone)]
@@ -51,14 +56,14 @@ fn drop_off<T: Send + 'static>(t: T) {
 /// The `Media` of the import: a pool job of the class `Import` sends `Probe`, then `Thumb` for the perceptual
 /// hash and then `Motion` (LIB-047) to the helper of its thread (B1). The import calls it on a thread of its own
 /// pool, which waits for the job.
-struct HelperMedia {
-    pool: Arc<Pool<Slot>>,
+pub(crate) struct HelperMedia {
+    pub(crate) pool: Arc<Pool<Slot>>,
     /// The import is cancelled.
-    stop: Arc<AtomicBool>,
+    pub(crate) stop: Arc<AtomicBool>,
 }
 
 impl HelperMedia {
-    fn new(pool: &Arc<Pool<Slot>>) -> Self {
+    pub(crate) fn new(pool: &Arc<Pool<Slot>>) -> Self {
         Self {
             pool: Arc::clone(pool),
             stop: Arc::default(),
@@ -68,6 +73,8 @@ impl HelperMedia {
 
 impl Media for HelperMedia {
     fn probe(&self, file: &File) -> Result<Probe, ProbeError> {
+        #[cfg(feature = "uitest")]
+        crate::vault::hold("import");
         let file = reopen(file)?;
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::clone(&self.stop);
@@ -113,6 +120,9 @@ fn not_done(why: String) -> ProbeError {
 /// that stops the helper does not cost the photo.
 fn probe(h: &mut HelperProc, file: &File) -> Result<Probe, ProbeError> {
     let info = media_result(h.probe(file.as_fd()))?;
+    if info.video.is_some() {
+        return Ok(probe_of_video(info));
+    }
     let (_, phash) = media_result(h.thumb(file.as_fd(), THUMB_EDGE))?;
     let meta = file.metadata().map_err(|e| not_done(e.to_string()))?;
     let motion = media_result(h.motion(file.as_fd(), meta.len(), DEADLINE))?;
@@ -130,6 +140,7 @@ fn media_result<T>(r: Result<Result<T, HelperError>, ProcError>) -> Result<T, Pr
         Ok(Err(e)) => match e.kind {
             ErrKind::Corrupt | ErrKind::TooLarge => ProbeError::Damaged(e.text),
             ErrKind::Unsupported => ProbeError::Unsupported,
+            ErrKind::NoHeic => ProbeError::NoHeic,
             ErrKind::Sandbox | ErrKind::Internal => {
                 not_done(format!("helper: {:?}: {}", e.kind, e.text))
             }
@@ -158,13 +169,28 @@ pub(crate) fn recovery_at_open(
     }
 }
 
+/// The `Probe` of core for a video. It has no perceptual hash and no burst values, so no rule for photos takes it.
+fn probe_of_video(info: ProbeInfo) -> Probe {
+    let codec = info.video.as_ref().and_then(|v| v.codec.as_deref());
+    Probe {
+        kind: MediaKind::Video,
+        format: format!("video/{}", codec.unwrap_or("unknown")),
+        phash: None,
+        subsec_ms: None,
+        burst_id: None,
+        seq_no: None,
+        info,
+        motion: Motion::None,
+    }
+}
+
 /// The `Probe` of core from the reply of the helper. The burst values (LIB-046) go to the fields of core, which the
 /// import checks again. The import does not use `body_serial`. The image helper names no decoder: the format is
-/// `image`.
+/// [`import::RAW`] for a RAW file (LIB-050), else `image`.
 fn probe_of(info: ProbeInfo, phash: [u8; 8], motion: Motion) -> Probe {
     Probe {
         kind: MediaKind::Photo,
-        format: "image".into(),
+        format: if info.raw { import::RAW } else { "image" }.into(),
         phash: Some(u64::from_be_bytes(phash)),
         subsec_ms: info.subsec_ms,
         burst_id: info.burst_id.clone(),
@@ -183,9 +209,26 @@ pub(crate) struct Widgets {
     adopt: gtk::CheckButton,
     copy: gtk::CheckButton,
     move_: gtk::CheckButton,
-    summary: gtk::Label,
+    pub(crate) summary: gtk::Label,
+    /// Cancels an *Import anyway*. The window behind the dialog takes no click.
+    pub(crate) cancel: gtk::Button,
+    pub(crate) close: gtk::Button,
     report: gtk::ListView,
-    lines: gtk::StringList,
+    pub(crate) lines: gtk::StringList,
+    /// The rows of the report that GTK made.
+    pub(crate) live: RefCell<Vec<glib::WeakRef<gtk::ListItem>>>,
+    toasts: adw::ToastOverlay,
+    viewer: adw::Bin,
+    /// The scale of the picture in the viewer (VIEW-030).
+    pub(crate) slider: Slider,
+    /// The picture of the report that the viewer shows.
+    viewed: RefCell<Option<GridModel>>,
+    /// The current work of the import that runs, with its cancel flag.
+    work: RefCell<Option<(u32, Arc<AtomicBool>)>>,
+    /// The source files of the report that no helper can decode: a row that comes back does not ask again.
+    pub(crate) failed: RefCell<HashSet<vm::Picture>>,
+    /// The time of the click whose source did not open yet.
+    pub(crate) opening: Cell<Option<Instant>>,
     actions: gio::SimpleActionGroup,
 }
 
@@ -198,6 +241,8 @@ impl Widgets {
         // the app (`vm::IMPORT_GROUP`).
         let actions = gio::SimpleActionGroup::new();
         dialog.insert_action_group(vm::IMPORT_GROUP, Some(&actions));
+        let slider = zoom::slider();
+        object::<gtk::Box>(&ib, "viewer_bar").append(&slider.root);
         Self {
             dialog,
             stack: object(&ib, "stack"),
@@ -207,8 +252,18 @@ impl Widgets {
             copy: object(&ib, "copy"),
             move_: object(&ib, "move"),
             summary: object(&ib, "summary"),
+            cancel: object(&ib, "cancel"),
+            close: object(&ib, "close"),
             report: object(&ib, "report"),
             lines: gtk::StringList::new(&[]),
+            live: RefCell::default(),
+            toasts: object(&ib, "toasts"),
+            viewer: object(&ib, "viewer"),
+            slider,
+            viewed: RefCell::default(),
+            work: RefCell::default(),
+            failed: RefCell::default(),
+            opening: Cell::default(),
             actions,
         }
     }
@@ -218,20 +273,35 @@ impl Widgets {
         self.dialog.is_visible()
     }
 
+    pub(crate) fn stack(&self) -> &gtk::Stack {
+        &self.stack
+    }
+
+    pub(crate) fn toasts(&self) -> &adw::ToastOverlay {
+        &self.toasts
+    }
+
+    /// The place of the viewer in the dialog.
+    pub(crate) fn viewer(&self) -> &adw::Bin {
+        &self.viewer
+    }
+
+    /// The model of the picture of the report that shows in the viewer.
+    pub(crate) fn viewed(&self) -> Option<GridModel> {
+        self.viewed.borrow().clone()
+    }
+
+    pub(crate) fn set_viewed(&self, model: Option<GridModel>) {
+        self.viewed.replace(model);
+    }
+
     /// The main window closed. The dialog is a window of its own.
     pub(crate) fn destroy(&self) {
         self.dialog.destroy();
     }
 }
 
-/// The widgets of one report line of `import-row.blp`.
-struct Row {
-    root: gtk::Widget,
-    text: gtk::Label,
-    anyway: gtk::Button,
-}
-
-/// Adds the import actions, the drop target (IMP-001) and the report rows.
+/// Adds the import actions, the drop target (IMP-001) and the report.
 pub(crate) fn bind(app: &Rc<App>) {
     let window = &app.ui.window;
     let a = app.clone();
@@ -285,18 +355,35 @@ pub(crate) fn bind(app: &Rc<App>) {
         .activate(move |_, _, param| {
             let index = param.and_then(|v| v.get::<u32>()).unwrap_or(u32::MAX);
             if a.importer.borrow_mut().anyway(index as usize) {
-                show_dialog(&a);
                 run_next(&a);
+                report::refresh(&a);
+            }
+        })
+        .build();
+    let a = app.clone();
+    let cancel = gio::ActionEntry::<gio::SimpleActionGroup>::builder(vm::IMPORT_CANCEL)
+        .activate(move |_, _, _| {
+            if let Some((_, flag)) = &*a.import_ui.work.borrow() {
+                flag.store(true, Ordering::Relaxed);
             }
         })
         .build();
     app.import_ui
         .actions
-        .add_action_entries([mode, start, close, anyway]);
+        .add_action_entries([mode, start, close, anyway, cancel]);
 
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    // The pictures of a drag from this window are in the library.
+    drop.connect_accept(|_, drop| {
+        let files = drop.formats().contains_type(gdk::FileList::static_type());
+        drop.drag().is_none() && files && drop.actions().contains(gdk::DragAction::COPY)
+    });
     let a = app.clone();
     drop.connect_drop(move |_, value, _, _| {
+        // The settings dialog is a part of this window.
+        if crate::preferences::is_open(&a) {
+            return false;
+        }
         let Ok(list) = value.get::<gdk::FileList>() else {
             return false;
         };
@@ -312,36 +399,11 @@ pub(crate) fn bind(app: &Rc<App>) {
     let a = app.clone();
     app.import_ui.dialog.connect_close_request(move |_| {
         a.importer.borrow_mut().close();
+        show_dialog(&a);
         glib::Propagation::Proceed
     });
-    let factory = gtk::SignalListItemFactory::new();
-    let a = Rc::downgrade(app);
-    factory.connect_setup(move |_, obj| {
-        let Some(li) = obj.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let rb = gtk::Builder::from_resource(&format!("{RESOURCES}/import-row.ui"));
-        let row = Row {
-            root: object(&rb, "row"),
-            text: object(&rb, "text"),
-            anyway: object(&rb, "anyway"),
-        };
-        li.set_child(Some(&row.root));
-        let a = a.clone();
-        li.connect_item_notify(move |li| {
-            let Some(app) = a.upgrade() else { return };
-            let pos = li.position();
-            let line = app.importer.borrow().lines().get(pos as usize).cloned();
-            let Some(line) = line else { return };
-            row.text.set_text(&line.text);
-            row.anyway.set_visible(line.has_anyway());
-            row.anyway.set_action_target_value(Some(&pos.to_variant()));
-        });
-    });
     let ui = &app.import_ui;
-    ui.report.set_factory(Some(&factory));
-    ui.report
-        .set_model(Some(&gtk::NoSelection::new(Some(ui.lines.clone()))));
+    report::bind(app, &ui.report, &ui.lines);
 }
 
 /// The folder dialog of IMP-002. GTK uses the portal when it has one.
@@ -382,10 +444,14 @@ fn sort(app: &Rc<App>, items: Vec<Option<PathBuf>>) {
 
 /// Gives `s` to the import view model. The library open calls it again with the sources that waited for it.
 pub(crate) fn propose(app: &Rc<App>, s: Sources) {
-    if app.vault.busy() {
-        app.main
-            .borrow_mut()
-            .push_error(vernicia_viewmodel::vault::import_refused());
+    let refused = app.vault.import_refused();
+    let trash = || {
+        app.trash
+            .busy()
+            .then(vernicia_viewmodel::trash::trash_works)
+    };
+    if let Some(e) = refused.or_else(trash) {
+        app.main.borrow_mut().push_error(e);
         show(app);
         return;
     }
@@ -416,15 +482,14 @@ fn show_dialog(app: &App) {
     if app.has_left() {
         return;
     }
-    let (dialog, sources, summary, lines, mode, in_place) = {
+    let (dialog, sources, summary, rows, mode, in_place) = {
         let i = app.importer.borrow();
-        let lines: Vec<String> = i.lines().iter().map(|l| l.text.clone()).collect();
         let mode = i.mode_name();
         (
             i.dialog(),
             i.mode_text(),
             i.summary(),
-            lines,
+            i.rows(),
             mode,
             i.in_place(),
         )
@@ -433,6 +498,15 @@ fn show_dialog(app: &App) {
     if let Some(action) = ui.actions.lookup_action(vm::IMPORT_MODE) {
         action.change_state(&mode.to_variant());
     }
+    // The rows go before the pictures of the next report come. A row asks the view model for its content.
+    report::close(app);
+    // A report that does not show keeps no picture and starts no preview.
+    let hidden = dialog != Dialog::Report;
+    let rows = if hidden { 0 } else { rows };
+    if hidden {
+        ui.failed.take();
+    }
+    ui.lines.splice(0, ui.lines.n_items(), &vec![""; rows]);
     if dialog == Dialog::Hidden {
         ui.dialog.set_visible(false);
         return;
@@ -448,14 +522,24 @@ fn show_dialog(app: &App) {
         choice.update_property(&[gtk::accessible::Property::Description(reason)]);
     }
     ui.summary.set_text(&summary);
-    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
-    ui.lines.splice(0, ui.lines.n_items(), &texts);
+    if ui
+        .stack
+        .visible_child_name()
+        .is_none_or(|c| c != dialog.child())
+        || !ui.is_open()
+    {
+        let (width, height) = match dialog {
+            Dialog::Report => (900, 760),
+            _ => (640, 480),
+        };
+        ui.dialog.set_default_size(width, height);
+    }
     ui.stack.set_visible_child_name(dialog.child());
     ui.dialog.present();
 }
 
-/// Starts the next request of the view model. A timer copies its progress into the status line and passes a cancel
-/// of the status line to the import (IMP-013).
+/// Starts the next request of the view model. A timer copies its progress into the current work and passes a cancel
+/// of the user to the import (IMP-013).
 pub(crate) fn run_next(app: &Rc<App>) {
     let Some(req) = app.importer.borrow_mut().next_request() else {
         return;
@@ -487,8 +571,12 @@ pub(crate) fn run_next(app: &Rc<App>) {
             return;
         }
     };
-    let (label, _, _) = app.importer.borrow().progress(&handle.progress());
-    let flag = app.main.borrow_mut().start(label);
+    let step = app.importer.borrow().progress(&handle.progress());
+    // Several folders are one work.
+    let old = app.import_ui.work.take();
+    let (id, flag) = old.unwrap_or_else(|| work::start(app, &step.name, Kind::Cancellable));
+    app.import_ui.work.replace(Some((id, Arc::clone(&flag))));
+    app.work.works.borrow_mut().update(id, step);
     show(app);
     let a = app.clone();
     let mut handle = Some(handle);
@@ -501,12 +589,8 @@ pub(crate) fn run_next(app: &Rc<App>) {
             .importer
             .borrow_mut()
             .tick(flag.load(Ordering::Relaxed), h);
-        if let Some((label, done, total)) = tick {
-            if let Some(op) = a.main.borrow_mut().operation_mut() {
-                op.set_label(label);
-                op.set_progress(done, total);
-            }
-            show(&a);
+        if let Some(step) = tick {
+            a.work.works.borrow_mut().update(id, step);
             return glib::ControlFlow::Continue;
         }
         let report = handle.take().map(import::Import::wait).unwrap_or_default();
@@ -515,7 +599,7 @@ pub(crate) fn run_next(app: &Rc<App>) {
     });
 }
 
-/// An import ended. The names of the items of the report load on a worker thread. A cancel of the status line in that
+/// An import ended. The items of the report load on a worker thread. A cancel in that
 /// time drops the requests that wait (`cancel`). Then the next request starts, or the report shows and the grid loads
 /// the new order.
 fn finished(
@@ -528,22 +612,34 @@ fn finished(
     let a = app.clone();
     glib::spawn_future_local(async move {
         let db = target.as_ref().map(|t| Arc::clone(&t.db));
-        let names =
-            gio::spawn_blocking(move || db.map(|db| vm::names(&db, &ids)).unwrap_or_default())
+        let items =
+            gio::spawn_blocking(move || db.map(|db| vm::items(&db, &ids)).unwrap_or_default())
                 .await
                 .unwrap_or_default();
-        {
+        let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let stays = {
             let mut i = a.importer.borrow_mut();
-            if a.has_left() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if a.has_left() || cancelled {
                 i.cancel();
             }
-            i.finished(report, names);
+            i.finished(report, items)
+        };
+        // The next request is the adopt of a new library then. The cancel was not for it.
+        if cancelled && let Some((id, _)) = a.import_ui.work.take() {
+            work::finish(&a, id);
+        }
+        let missed = a.importer.borrow_mut().take_missed();
+        if let Some(e) = missed {
+            a.main.borrow_mut().push_error(e);
         }
         let busy = a.importer.borrow().busy();
         if busy {
             run_next(&a);
         } else {
-            a.main.borrow_mut().finish();
+            let work = a.import_ui.work.take();
+            if let Some((id, _)) = work {
+                work::finish(&a, id);
+            }
             if let Some(t) = target.as_ref().filter(|_| !a.has_left()) {
                 reload(&a, t);
             }
@@ -551,13 +647,16 @@ fn finished(
         if let Some(t) = target {
             drop_off(t);
         }
-        show_dialog(&a);
+        match stays {
+            true => report::refresh(&a),
+            false => show_dialog(&a),
+        }
         show(&a);
     });
 }
 
 /// Loads the grid order of `t` on a worker thread into the grid model, when `t` is still the open library.
-fn reload(app: &Rc<App>, t: &Target) {
+pub(crate) fn reload(app: &Rc<App>, t: &Target) {
     let db = Arc::clone(&t.db);
     let a = app.clone();
     glib::spawn_future_local(async move {
@@ -573,7 +672,7 @@ fn reload(app: &Rc<App>, t: &Target) {
         drop_off(db);
         // The close of the locked view reads the order again.
         let same = same && !a.vault.in_view();
-        if let (true, Ok(Ok(entries)), Some(model)) = (same, entries, current(&a)) {
+        if let (true, Ok(Ok(entries)), Some(model)) = (same, entries, a.open.borrow().clone()) {
             model.reload(entries);
         }
         show(&a);
@@ -605,10 +704,13 @@ mod tests {
             focal_length: None,
             iso: None,
             embedded_preview: None,
+            raw: false,
             subsec_ms: Some(5),
             burst_id: Some("B-1".into()),
             seq_no: Some(3),
+            single_shot: false,
             body_serial: Some("S9".into()),
+            video: None,
         }
     }
 
@@ -623,6 +725,11 @@ mod tests {
             (Some(5), Some("B-1"), Some(3))
         );
         assert_eq!((p.kind, p.format.as_str()), (MediaKind::Photo, "image"));
+        let raw = ProbeInfo {
+            raw: true,
+            ..info()
+        };
+        assert_eq!(probe_of(raw, [0; 8], Motion::None).format, import::RAW);
         assert_eq!(p.info, info());
     }
 
@@ -662,6 +769,10 @@ mod tests {
         assert_eq!(
             media_result(err(ErrKind::Unsupported, "x")),
             Err(ProbeError::Unsupported)
+        );
+        assert_eq!(
+            media_result(err(ErrKind::NoHeic, "x")),
+            Err(ProbeError::NoHeic)
         );
         assert_eq!(
             media_result(err(ErrKind::Corrupt, "bad huffman")),
@@ -726,9 +837,13 @@ mod tests {
         }
 
         fn helper(args: &[&str], log: LogFactory) -> HelperProc {
+            let role = vernicia_proto::Role::Image;
+            HelperProc::new(&helper_program(), args, role, log).unwrap()
+        }
+
+        fn helper_program() -> PathBuf {
             let exe = std::env::current_exe().unwrap();
-            let helper = exe
-                .ancestors()
+            exe.ancestors()
                 .map(|d| d.join("vernicia-helper"))
                 .find(|h| h.is_file())
                 .unwrap_or_else(|| {
@@ -736,8 +851,7 @@ mod tests {
                         "no vernicia-helper above {}: run `cargo test --workspace --features it`",
                         exe.display()
                     )
-                });
-            HelperProc::new(&helper, args, vernicia_proto::Role::Image, log).unwrap()
+                })
         }
 
         /// New empty folders below the private temp folder of the run.
@@ -847,6 +961,50 @@ mod tests {
             std::fs::remove_dir_all(&d).unwrap();
         }
 
+        /// MED-020 and MED-001 through the real sandboxed helper: a HEIC photo and an AVIF photo import by their content,
+        /// also with another name. The date, the place and the upright size come from the container. The bytes stay the
+        /// same, with the video part (`mpvd`) at the end.
+        #[test]
+        fn a_heic_and_an_avif_photo_import() {
+            use vernicia_testkit::fixtures::heif;
+            let d = root("heic");
+            let src = d.join("src");
+            let mut heic = heif("photo.heic");
+            heic.extend(108u32.to_be_bytes());
+            heic.extend(b"mpvd");
+            heic.extend([7; 100]);
+            std::fs::write(src.join("a.HEIC"), &heic).unwrap();
+            std::fs::write(src.join("b.bin"), heif("grid.avif")).unwrap();
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            let r = import::start(
+                Arc::clone(&db),
+                Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                Arc::new(HelperMedia::new(&helper_pool())),
+                Request::new(&src, import::folder_id(&src), Mode::Copy),
+                None,
+            )
+            .unwrap()
+            .wait();
+            assert_eq!(r.counts().imported, 2, "{r:#?}");
+            assert_eq!(
+                std::fs::read(d.join("lib/2024/05/01/a.HEIC")).unwrap(),
+                heic
+            );
+            assert!(d.join("lib/undated/b.bin").is_file());
+            let row: (u32, u32, f64, f64) = db
+                .reader()
+                .unwrap()
+                .query_row(
+                    "SELECT width, height, lat, lon FROM item WHERE lat IS NOT NULL",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (64, 96, 48.5, 9.25));
+            drop(db);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
         /// IT-LIB-015: the six files of the acceptance through the real sandboxed helper. The library has a photo.
         /// Three copies with its capture time are duplicates of it: a recompressed one, one with half the width and
         /// height, and one with other EXIF values and an XMP packet. A copy with no capture time is a new item and a
@@ -921,6 +1079,311 @@ mod tests {
             }
             assert_eq!(r.possible, [(PathBuf::from("5_undated.jpg"), *item)]);
             drop(db);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// VIEW-026 through the real sandboxed helper: the picture is upright, fits the view and is never larger than the
+        /// original. A damaged file and an item that is not there give none. A stopped request gives none, and the helper
+        /// slot works after it.
+        #[test]
+        fn a_neighbour_picture_comes_from_a_pool_helper() {
+            let d = root("neighbour");
+            let src = d.join("src");
+            let turned = Exif {
+                orientation: Some(6),
+                ..exif("2024:05:01 12:00:00", "Fixture", None)
+            };
+            let good = jpeg_of(&scene(640, 480, 0), 90, &turned);
+            std::fs::write(src.join("a.jpg"), good).unwrap();
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            let r = import::start(
+                Arc::clone(&db),
+                Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                Arc::new(HelperMedia::new(&helper_pool())),
+                Request::new(&src, import::folder_id(&src), Mode::Copy),
+                None,
+            )
+            .unwrap()
+            .wait();
+            let Some(&Outcome::Imported { item }) = r.outcome("a.jpg") else {
+                panic!("{r:#?}");
+            };
+            let root = db.library_fd().unwrap();
+            let mut h = helper(&[], Box::new(|| Box::new(|_: &[u8]| {})));
+            let go = Arc::new(AtomicBool::new(false));
+            let mut run = |id, view, stop: &Arc<AtomicBool>| {
+                crate::grid::neighbour(&db, &root, id, view, None, stop, &mut h).map(|(file, t)| {
+                    assert_eq!(t.pixels.len(), (t.width * t.height * 4) as usize);
+                    (file, t.width, t.height)
+                })
+            };
+            let details = vernicia_core::item::details(&db.reader().unwrap(), item);
+            let file = details.unwrap().unwrap().file.unwrap();
+            assert_eq!(run(item, (1000, 320), &go), Some((file.sha256, 240, 320)));
+            assert_eq!(run(item, (9000, 9000), &go), Some((file.sha256, 480, 640)));
+            let stopped = Arc::new(AtomicBool::new(true));
+            assert_eq!(run(item, (1000, 320), &stopped), None);
+            assert!(run(item, (1000, 320), &go).is_some());
+            assert_eq!(run(item + 1, (1000, 320), &go), None);
+            std::fs::write(d.join("lib").join(&file.rel_path), b"damaged").unwrap();
+            assert_eq!(run(item, (1000, 320), &go), None);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// VIEW-014 and VIEW-026 through the real sandboxed helper: the fill makes the preview of a RAW photo, and a neighbour
+        /// picture comes from it, also when the original is gone. A JPEG that does not decode is deleted, and the original
+        /// gives the picture. Control: without the preview, a missing original gives none.
+        #[test]
+        fn a_neighbour_picture_comes_from_the_stored_preview() {
+            use vernicia_core::previews::{Fill, Work};
+            use vernicia_core::thumbs::{self, Place, Thumbs};
+            use vernicia_testkit::raw::{Data, Dng};
+            let d = root("stored");
+            let src = d.join("src");
+            let dng = Dng {
+                img: &scene(320, 240, 0),
+                data: Data::Linear,
+                preview: None,
+                orientation: 6,
+                date: Some("2024:05:01 12:00:00"),
+                tags: vec![],
+            };
+            std::fs::write(src.join("x.dng"), dng.build().0).unwrap();
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            let r = import::start(
+                Arc::clone(&db),
+                Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                Arc::new(HelperMedia::new(&helper_pool())),
+                Request::new(&src, import::folder_id(&src), Mode::Copy),
+                None,
+            )
+            .unwrap()
+            .wait();
+            let Some(&Outcome::Imported { item }) = r.outcome("x.dng") else {
+                panic!("{r:#?}");
+            };
+            let details = vernicia_core::item::details(&db.reader().unwrap(), item);
+            let file = details.unwrap().unwrap().file.unwrap();
+            let pool = helper_pool();
+            let cache = Thumbs::open(&d.join("cache"), 1 << 40, Arc::clone(&pool)).unwrap();
+            let id = db.library_id().unwrap();
+            cache.set_place(Place::new(db.library(), &id));
+            let space = thumbs::namespace(db.library(), &id);
+            let key = thumbs::library_key(&space, &file.sha256);
+            let previews = cache.previews();
+            let root = Arc::new(db.library_fd().unwrap());
+            let fill = Fill::start(Work {
+                db: Arc::clone(&db),
+                root: Arc::clone(&root),
+                namespace: space,
+                previews: Arc::clone(previews),
+                pool,
+                cap: 1 << 40,
+                edge: 2560,
+                jobs: 1,
+            })
+            .unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while previews.get(&key).is_none() {
+                assert!(std::time::Instant::now() < end, "no preview");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            drop(fill);
+            let mut h = helper(&[], Box::new(|| Box::new(|_: &[u8]| {})));
+            let go = Arc::new(AtomicBool::new(false));
+            let mut run = |stored| {
+                crate::grid::neighbour(&db, &root, item, (1000, 160), stored, &go, &mut h)
+                    .map(|(_, t)| (t.width, t.height))
+            };
+            let stored = Some((&**previews, &space));
+            let original = d.join("lib").join(&file.rel_path);
+            let away = d.join("away.dng");
+            std::fs::rename(&original, &away).unwrap();
+            assert_eq!(run(None), None, "control");
+            assert_eq!(run(stored), Some((120, 160)));
+            std::fs::rename(&away, &original).unwrap();
+
+            // The marks of a JPEG, and no picture between them.
+            let (mut at, _) = previews.get(&key).unwrap();
+            let mut good = Vec::new();
+            std::io::Read::read_to_end(&mut at, &mut good).unwrap();
+            let link = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&at));
+            let path = std::fs::read_link(link).unwrap();
+            let len = good.len();
+            good[2..len - 2].fill(0);
+            std::fs::write(&path, good).unwrap();
+            assert!(previews.get(&key).is_some());
+            assert_eq!(run(stored), Some((120, 160)), "from the original");
+            assert!(!path.exists());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// IT-LIB-050 with MED-010, LIB-015, IMP-017 and IMP-018: a DNG and the JPEG of the same shot, in one import.
+        /// The helper tells which one is the RAW file. They are one photo that shows the JPEG. The sidecar of the DNG
+        /// goes with it. A JPEG that Shotwell made is no version of the DNG and has another name, so the rule for near
+        /// copies skips it, and it stays at the source. Control: a DNG of another picture and time is a new item.
+        #[test]
+        fn a_dng_and_its_jpeg_through_the_real_helper() {
+            use vernicia_testkit::raw::{Data, Dng};
+            let d = root("raw-pair");
+            let src = d.join("src");
+            let date = "2024:05:01 12:00:00";
+            let dng = |seed, date| {
+                let img = scene(320, 240, seed);
+                let preview = jpeg_of(&scene(640, 480, seed), 90, &Exif::default());
+                Dng {
+                    img: &img,
+                    data: Data::Linear,
+                    preview: Some(&preview),
+                    orientation: 1,
+                    date: Some(date),
+                    tags: vec![],
+                }
+                .build()
+                .0
+            };
+            // The camera of the DNG.
+            let camera = Exif {
+                model: Some("Camera 1".into()),
+                ..exif(date, "Fixture", None)
+            };
+            let jpeg = jpeg_of(&scene(640, 480, 0), 85, &camera);
+            for (name, bytes) in [
+                ("x.dng", dng(0, date)),
+                ("x.jpg", jpeg.clone()),
+                ("x.dng.xmp", b"<x/>".to_vec()),
+                ("x_dng_shotwell.jpg", [&jpeg[..], b" "].concat()),
+                ("y.dng", dng(1, "2024:05:02 12:00:00")),
+            ] {
+                std::fs::write(src.join(name), bytes).unwrap();
+            }
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            let r = import::start(
+                Arc::clone(&db),
+                Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                Arc::new(HelperMedia::new(&helper_pool())),
+                Request::new(&src, import::folder_id(&src), Mode::Move),
+                None,
+            )
+            .unwrap()
+            .wait();
+            let Some(Outcome::Imported { item }) = r.outcome("x.dng") else {
+                panic!("{r:#?}");
+            };
+            let item = *item;
+            assert_eq!(
+                r.outcome("x.jpg"),
+                Some(&Outcome::Imported { item }),
+                "{r:#?}"
+            );
+            let near = Some(&Outcome::NearDuplicate { item });
+            assert_eq!(r.outcome("x_dng_shotwell.jpg"), near, "{r:#?}");
+            assert!(src.join("x_dng_shotwell.jpg").is_file());
+            assert!(
+                matches!(r.outcome("y.dng"), Some(Outcome::Imported { item: y }) if *y != item)
+            );
+            for name in ["x.jpg", "x.dng", "x.dng.xmp"] {
+                assert!(!src.join(name).exists(), "{name}");
+            }
+            let details = vernicia_core::item::details(&db.reader().unwrap(), item);
+            let details = details.unwrap().unwrap();
+            assert_eq!(details.name, "x.jpg", "the viewer shows the JPEG");
+            let versions = details.versions.iter().map(|v| (v.name.as_str(), v.raw));
+            assert_eq!(
+                versions.collect::<Vec<_>>(),
+                [("x.jpg", false), ("x.dng", true)]
+            );
+            let day = d.join("lib/2024/05/01");
+            assert!(day.join("x.dng").is_file() && day.join("x.dng.xmp").is_file());
+            drop(db);
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// MED-013 in the locked view: a locked DNG with a damaged raw strip shows its preview with the mark, from the
+        /// real helper. Control: a DNG with good raw data has no mark. A stopped request gets no preview.
+        #[cfg(feature = "vault")]
+        #[test]
+        fn a_locked_dng_with_damaged_raw_data_shows_its_preview() {
+            use std::os::fd::AsFd;
+            use std::sync::atomic::AtomicBool;
+            use vernicia_core::thumbs::{DEFAULT_CAP, Thumbs};
+            use vernicia_core::vault::moves::{self, Stop};
+            use vernicia_core::vault::slots::{FreePassword, new_lock, prepare_library};
+            use vernicia_core::vault::{Key, SecretString, view::View};
+            use vernicia_core::{grid, item};
+            use vernicia_platform::helper::PrivateHelper;
+            use vernicia_testkit::raw::{Data, Dng};
+            let d = root("raw-locked");
+            for (seed, name) in [(0, "good.dng"), (1, "damaged.dng")] {
+                let img = scene(320, 240, seed);
+                let preview = jpeg_of(&scene(160, 120, seed), 90, &Exif::default());
+                let (mut bytes, strip) = Dng {
+                    img: &img,
+                    data: Data::Linear,
+                    preview: Some(&preview),
+                    orientation: 1,
+                    date: Some(["2024:05:01 12:00:00", "2024:05:02 12:00:00"][seed as usize]),
+                    tags: vec![],
+                }
+                .build();
+                if seed == 1 {
+                    bytes[strip].fill(0);
+                }
+                std::fs::write(d.join("src").join(name), bytes).unwrap();
+            }
+            let db = Arc::new(Db::open_at(&d.join("lib"), &d.join("state")).unwrap());
+            db.library_id().unwrap();
+            let r = import::start(
+                Arc::clone(&db),
+                Arc::new(Pool::new(NonZero::new(2).unwrap()).unwrap()),
+                Arc::new(HelperMedia::new(&helper_pool())),
+                Request::new(d.join("src"), import::folder_id(&d.join("src")), Mode::Copy),
+                None,
+            )
+            .unwrap()
+            .wait();
+            assert_eq!(r.counts().imported, 2, "{r:#?}");
+            let thumbs = Thumbs::open(&d.join("cache"), DEFAULT_CAP, helper_pool()).unwrap();
+            let dotv = std::fs::File::open(d.join("lib/.vernicia")).unwrap();
+            let never = Arc::new(AtomicBool::new(false));
+            let free = FreePassword::check(None, SecretString::from("the password"), &never);
+            let prepare = || prepare_library(&db, &thumbs, &never);
+            let key = Key::generate();
+            let key = new_lock(dotv.as_fd(), &key, free.unwrap(), &prepare, &never).unwrap();
+            let ids: Vec<_> = grid::entries(&db.reader().unwrap())
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect();
+            let r = moves::lock(
+                &db,
+                &thumbs,
+                &HelperMedia::new(&helper_pool()),
+                &key.opened,
+                &ids,
+                &Stop::default(),
+            );
+            assert_eq!(r.done.len(), 2, "{r:?}");
+            let (view, _) = View::open(&db, key.opened.key, Arc::default()).unwrap();
+            let files: Vec<_> = {
+                let c = view.db().reader().unwrap();
+                let ids = grid::entries(&c).unwrap();
+                let file = |id| item::details(&c, id).unwrap().unwrap().file.unwrap();
+                ids.iter().map(|e| file(e.id)).collect()
+            };
+            assert_eq!(files.len(), 2);
+            let h = PrivateHelper::new(&helper_program(), view.stop()).unwrap();
+            let slot = Arc::new(std::sync::Mutex::new(Some(h)));
+            let pixels = vernicia_platform::pixels::Erase::default();
+            for f in &files {
+                let damaged = f.rel_path.to_string_lossy().contains("damaged");
+                let t = crate::locked::large(&view, &slot, &pixels, f, &never).unwrap();
+                assert_eq!(t.preview_only, damaged, "{:?}", f.rel_path);
+                let r = crate::locked::large(&view, &slot, &pixels, f, &AtomicBool::new(true));
+                assert_eq!(r.is_err(), damaged, "{:?}", f.rel_path);
+            }
+            assert!(view.close(|| drop(slot)));
+            drop((view, thumbs, db));
             std::fs::remove_dir_all(&d).unwrap();
         }
 

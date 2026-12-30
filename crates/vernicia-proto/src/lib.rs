@@ -19,13 +19,13 @@ mod validate;
 pub use validate::{Checked, Error, check_reply, id_ok, is_format_char, text_ok};
 
 /// VLT-023: a place for the bytes of a locked picture. The locked view decrypts only into such a place. A type with this
-/// mark has no name on a disk, and it gives its bytes only to a helper that works for nothing else than the locked view.
-/// `outbuf::InputBuf` of `vernicia-platform` is the only one in the program. A `Vec` or a `File` cannot have the mark
-/// outside this crate.
+/// mark has no name on a disk. `vernicia-platform` has the only two of the program. `outbuf::InputBuf` gives its bytes only to
+/// a helper that works for nothing else than the locked view. `copies::Copy` is a plain copy in memory for another program,
+/// after a command of the user (VLT-025). A `Vec` or a `File` cannot have the mark outside this crate.
 pub trait PrivateSink: std::io::Write {}
 
 /// Protocol version. The helper sends it in `Hello`. The main process sends no work on a mismatch.
-pub const PROTO_VERSION: u16 = 5;
+pub const PROTO_VERSION: u16 = 11;
 /// Maximum size of one encoded frame in bytes.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Maximum image area in pixels, for each width and height in a reply.
@@ -68,6 +68,8 @@ pub const MAX_ID: usize = 64;
 pub const ISO_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000_000;
 /// The shortest video part of a `Motion` reply in bytes: two MP4 box headers.
 pub const MIN_MOTION_LEN: u64 = 16;
+/// The longest length of a video in a probe reply in milliseconds: 1000 hours.
+pub const MAX_DURATION_MS: u64 = 3_600_000_000;
 /// The latest time of the still image in the video of a motion photo, in microseconds: 10 minutes.
 pub const MAX_STILL_US: u32 = 600_000_000;
 /// The version of the perceptual hash in the `Thumb` reply. A new version gives other hashes for the same image:
@@ -107,6 +109,32 @@ pub const REQUIRED_LAYERS: [Layer; 5] = [
     Layer::Landlock,
     Layer::Seccomp,
 ];
+
+/// True when `head`, the first 12 bytes of a file, starts a HEIC, HEIF or AVIF file: an `ftyp` box with one of these main
+/// brands. The import and the helper use this one list. A video has other brands.
+pub fn is_heif(head: &[u8]) -> bool {
+    const BRANDS: [&[u8; 4]; 14] = [
+        b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs", b"mif1", b"mif2",
+        b"mif3", b"msf1", b"avif", b"avis",
+    ];
+    head.get(4..8) == Some(b"ftyp")
+        && (head.get(8..12)).is_some_and(|b| BRANDS.iter().any(|x| x[..] == *b))
+}
+
+/// True when `head`, the first 12 bytes of a file, starts an MP4, MOV or 3GP file: an `ftyp` box with one of these main
+/// brands, or the first box of an old MOV file, which has no `ftyp`. The import and the helper use this one list. A photo
+/// or an audio file has other brands.
+pub fn is_video(head: &[u8]) -> bool {
+    const BRANDS: [&[u8]; 20] = [
+        b"qt  ", b"iso", b"mp4", b"mp71", b"avc1", b"hvc1", b"av01", b"3gp", b"3gr", b"3gs",
+        b"3ge", b"3gg", b"3g2", b"M4V", b"MSNV", b"XAVC", b"mmp4", b"f4v ", b"F4V ", b"dash",
+    ];
+    match head.get(4..8) {
+        Some(b"ftyp") => (head.get(8..12)).is_some_and(|b| BRANDS.iter().any(|x| b.starts_with(x))),
+        Some(b"moov" | b"mdat" | b"wide" | b"skip" | b"free" | b"pnot") => true,
+        _ => false,
+    }
+}
 
 /// The size of the JPEG output buffer for a requested edge: `min(MAX_JPEG_BYTES, edge * edge * 3 + JPEG_HEADROOM)`.
 /// `EmbeddedPreview` has no edge and uses `MAX_JPEG_BYTES`.
@@ -230,7 +258,6 @@ pub struct Pixels {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     Image,
-    Heif,
     Video,
     Ai,
 }
@@ -299,9 +326,11 @@ pub enum Op {
         cover: u32,
         format: PixelFormat,
     },
+    /// `preview`: the embedded preview of a RAW file, not its raw data.
     Full {
         file: FdSlot,
         format: PixelFormat,
+        preview: bool,
         out: FdSlot,
     },
     /// The main process chooses the session id.
@@ -358,6 +387,9 @@ pub struct Hello {
     /// 0 when Landlock did not apply. The main process logs it and sends no work when it is below
     /// `MIN_LANDLOCK_ABI`.
     pub landlock_abi: u8,
+    /// The threads of the helper, with its main thread. The sandbox allows no other thread. The main process sends no
+    /// work when it asked for another count.
+    pub threads: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -397,7 +429,8 @@ impl Ratio {
 /// The metadata of MED-003. A field that the file does not have is `None`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeInfo {
-    /// The pixel size as the file stores it, before the orientation.
+    /// The pixel size as the file stores it, before the orientation. The size of a HEIC, HEIF or AVIF file is the upright
+    /// one, because the turn of the container is a part of the decode. Its `orientation` is always 1.
     pub size: Size,
     /// EXIF orientation, 1 to 8.
     pub orientation: u8,
@@ -415,6 +448,8 @@ pub struct ProbeInfo {
     pub focal_length: Option<Ratio>,
     pub iso: Option<u32>,
     pub embedded_preview: Option<Size>,
+    /// The file has the structure of a RAW file. The name of the file has no effect.
+    pub raw: bool,
     /// The sub-second part of the capture time in milliseconds, 0 to `MAX_SUBSEC_MS` (EXIF SubSecTimeOriginal).
     pub subsec_ms: Option<u16>,
     /// The burst identifier that the camera writes. The frames of one burst series have the same identifier. 1 to
@@ -422,8 +457,24 @@ pub struct ProbeInfo {
     pub burst_id: Option<String>,
     /// The number of the frame in its burst series, from 1.
     pub seq_no: Option<u32>,
+    /// The camera tells that it took one picture and no series.
+    pub single_shot: bool,
     /// The serial number of the camera body (EXIF BodySerialNumber). 1 to `MAX_ID` ASCII graphic bytes.
     pub body_serial: Option<String>,
+    /// `Some` for a video. `None` for a photo.
+    pub video: Option<Video>,
+}
+
+/// The values that only a video has (MED-031).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Video {
+    /// The length in milliseconds, at most `MAX_DURATION_MS`.
+    pub duration_ms: Option<u64>,
+    /// The time of the file header in seconds since 1970-01-01, from `MIN_CAPTURE_TIME` to `MAX_CAPTURE_TIME`. By the
+    /// standard it is UTC, but some cameras write their local time. `capture_time` is a time with a known clock.
+    pub utc: Option<i64>,
+    /// The four letters of the video format, for example `avc1`. 1 to `MAX_ID` ASCII graphic bytes.
+    pub codec: Option<String>,
 }
 
 /// The video part of a motion photo (LIB-047).
@@ -482,6 +533,8 @@ pub enum Payload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrKind {
     Unsupported,
+    /// The file is a HEIC photo, and the helper has no HEVC decoder (the feature `heic`).
+    NoHeic,
     Corrupt,
     TooLarge,
     Sandbox,

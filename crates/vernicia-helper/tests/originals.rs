@@ -15,6 +15,7 @@ use vernicia_core::db::{Db, Edit, Origin, apply_edit};
 use vernicia_core::import::{self, Media, Mode, Probe, ProbeError, Request};
 use vernicia_core::pool::{Class, Pool};
 use vernicia_core::thumbs::{self, GenError, Generator, Source, THUMB_EDGE, Thumb, Thumbs};
+use vernicia_core::trash::{self, Desk};
 use vernicia_core::{grid, item};
 use vernicia_platform::helper::HelperProc;
 use vernicia_proto::Role;
@@ -127,7 +128,7 @@ fn no_operation_changes_an_original() {
 
     let db = Arc::new(Db::open_at(&lib, &state).unwrap());
     import::recover(&db, &Damaged).unwrap();
-    item::finish_trash(&db).unwrap();
+    trash::refresh(&db, &Desk::none()).unwrap();
     same("open and recovery");
 
     let reader = db.reader().unwrap();
@@ -221,13 +222,13 @@ fn no_operation_changes_an_original() {
         assert_eq!(n, [5, 6, 7, 7][i], "{r:?}");
     }
 
-    let moved = item::trash(&db, &ids).unwrap();
+    let moved = trash::trash(&db, &Desk::none(), &ids).unwrap();
     assert_eq!(moved.done, ids);
     let left = files(&lib);
     for row in &rows {
         assert!(!left.contains_key(&row.file.as_ref().unwrap().rel_path));
     }
-    item::finish_trash(&db).unwrap();
-    assert_eq!(item::restore(&db, &ids).unwrap().done, ids);
+    trash::refresh(&db, &Desk::none()).unwrap();
+    assert_eq!(trash::restore(&db, &Desk::none(), &ids).unwrap().done, ids);
     same("trash and restore");
 }

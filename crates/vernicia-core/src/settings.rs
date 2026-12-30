@@ -63,6 +63,14 @@ pub enum GridView {
     ByDate,
 }
 
+/// The order of the grid of the library (VIEW-017).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridOrder {
+    Oldest,
+    Newest,
+}
+
 /// The transition to the next or the previous picture (VIEW-025).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +79,28 @@ pub enum Transition {
     Fade,
 }
 
-/// The names of the values in the settings file, in the order of the settings dialog.
+/// The look of an object that stands for many pictures (EVT-031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectDesign {
+    Tiles,
+    OneLarge,
+    Stack,
+    Fan,
+    Strip,
+    Folder,
+}
+
+/// The names of the values in the settings file, in the order A to F.
+pub const OBJECT_DESIGNS: [(&str, ObjectDesign); 6] = [
+    ("tiles", ObjectDesign::Tiles),
+    ("one_large", ObjectDesign::OneLarge),
+    ("stack", ObjectDesign::Stack),
+    ("fan", ObjectDesign::Fan),
+    ("strip", ObjectDesign::Strip),
+    ("folder", ObjectDesign::Folder),
+];
+/// The names of the values in the settings file, in the order of the settings of the view.
 pub const RULER_STYLES: [(&str, RulerStyle); 4] = [
     ("ruler", RulerStyle::Ruler),
     ("calendar", RulerStyle::Calendar),
@@ -83,9 +112,11 @@ pub const GRID_VIEWS: [(&str, GridView); 3] = [
     ("by_month", GridView::ByMonth),
     ("by_date", GridView::ByDate),
 ];
+pub const GRID_ORDERS: [(&str, GridOrder); 2] =
+    [("oldest", GridOrder::Oldest), ("newest", GridOrder::Newest)];
 pub const TRANSITIONS: [(&str, Transition); 2] =
     [("slide", Transition::Slide), ("fade", Transition::Fade)];
-/// The times of a transition in milliseconds, in the order of the settings dialog. 0 is no transition.
+/// The times of a transition in milliseconds, in the order of the settings of the view. 0 is no transition.
 pub const TRANSITION_MS: [u32; 4] = [120, 180, 250, 0];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -109,9 +140,20 @@ pub struct Settings {
     pub language: Option<String>,
     pub ruler_style: RulerStyle,
     pub grid_view: GridView,
+    pub grid_order: GridOrder,
     pub transition: Transition,
     /// One of [`TRANSITION_MS`].
     pub transition_ms: u32,
+    /// The viewer shows its metadata panel (VIEW-022).
+    pub viewer_details: bool,
+    /// The pictures of the grid show their indicators (VIEW-016).
+    pub indicators: bool,
+    /// The time of each picture in a slideshow (SET-008).
+    pub slideshow_seconds: u32,
+    /// The look of the objects with many pictures (SET-008).
+    pub object_design: ObjectDesign,
+    /// The size of the pictures of each grid in percent (VIEW-018).
+    pub picture_size: u32,
 }
 
 pub const DEFAULT_TILE_SERVER: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
@@ -119,6 +161,8 @@ pub const DEFAULT_TILE_SERVER: &str = "https://tile.openstreetmap.org/{z}/{x}/{y
 pub const FILE_MAX: u64 = 64 * 1024;
 /// 64 MiB to 16 TiB.
 pub const CACHE_LIMIT_MIB: std::ops::RangeInclusive<u32> = 64..=16 * 1024 * 1024;
+pub const SLIDESHOW_SECONDS: std::ops::RangeInclusive<u32> = 2..=60;
+pub const PICTURE_SIZE: std::ops::RangeInclusive<u32> = 50..=400;
 /// More messages become one `Message::More`.
 pub const MESSAGES_MAX: usize = 20;
 /// The maximum length of a key from the file in a message, escaped.
@@ -140,8 +184,14 @@ impl Default for Settings {
             language: None,
             ruler_style: RulerStyle::MonthBands,
             grid_view: GridView::ByDate,
+            grid_order: GridOrder::Newest,
             transition: Transition::Slide,
             transition_ms: 180,
+            viewer_details: true,
+            indicators: true,
+            slideshow_seconds: 7,
+            object_design: ObjectDesign::OneLarge,
+            picture_size: 100,
         }
     }
 }
@@ -290,13 +340,7 @@ pub fn parse(text: &str) -> Loaded {
             "faces" => boolean(value, &mut s.faces),
             "gpu" => boolean(value, &mut s.gpu),
             "use_more_memory" => boolean(value, &mut s.use_more_memory),
-            "cache_limit_mib" => value.as_integer().ok_or(Reason::WrongType).and_then(|v| {
-                s.cache_limit_mib = u32::try_from(v)
-                    .ok()
-                    .filter(|v| CACHE_LIMIT_MIB.contains(v))
-                    .ok_or(Reason::NotAllowed)?;
-                Ok(())
-            }),
+            "cache_limit_mib" => number(value, CACHE_LIMIT_MIB, &mut s.cache_limit_mib),
             "language" => value.as_str().ok_or(Reason::WrongType).and_then(|v| {
                 if !language_ok(v) {
                     return Err(Reason::NotAllowed);
@@ -306,12 +350,18 @@ pub fn parse(text: &str) -> Loaded {
             }),
             "ruler_style" => choice(value, &RULER_STYLES, &mut s.ruler_style),
             "grid_view" => choice(value, &GRID_VIEWS, &mut s.grid_view),
+            "grid_order" => choice(value, &GRID_ORDERS, &mut s.grid_order),
             "transition" => choice(value, &TRANSITIONS, &mut s.transition),
             "transition_ms" => value.as_integer().ok_or(Reason::WrongType).and_then(|v| {
                 let known = TRANSITION_MS.into_iter().find(|&ms| i64::from(ms) == v);
                 s.transition_ms = known.ok_or(Reason::NotAllowed)?;
                 Ok(())
             }),
+            "viewer_details" => boolean(value, &mut s.viewer_details),
+            "indicators" => boolean(value, &mut s.indicators),
+            "slideshow_seconds" => number(value, SLIDESHOW_SECONDS, &mut s.slideshow_seconds),
+            "object_design" => choice(value, &OBJECT_DESIGNS, &mut s.object_design),
+            "picture_size" => number(value, PICTURE_SIZE, &mut s.picture_size),
             _ => {
                 messages.push(Message::UnknownKey {
                     key: escape(key.as_bytes(), KEY_MAX),
@@ -339,6 +389,17 @@ pub fn parse(text: &str) -> Loaded {
 
 fn boolean(value: &toml::Value, store: &mut bool) -> Result<(), Reason> {
     *store = value.as_bool().ok_or(Reason::WrongType)?;
+    Ok(())
+}
+
+fn number(
+    value: &toml::Value,
+    range: std::ops::RangeInclusive<u32>,
+    store: &mut u32,
+) -> Result<(), Reason> {
+    let v = value.as_integer().ok_or(Reason::WrongType)?;
+    let known = u32::try_from(v).ok().filter(|v| range.contains(v));
+    *store = known.ok_or(Reason::NotAllowed)?;
     Ok(())
 }
 
@@ -673,10 +734,21 @@ language = "zh_TW"
             "ruler_style = \"D\"",
             "ruler_style = 4",
             "grid_view = \"\"",
+            "grid_order = \"new\"",
             "transition = \"off\"",
             "transition_ms = 181",
             "transition_ms = -1",
             "transition_ms = \"180\"",
+            "indicators = \"off\"",
+            "slideshow_seconds = 1",
+            "slideshow_seconds = 61",
+            "slideshow_seconds = 7.5",
+            "object_design = \"a\"",
+            "object_design = 2",
+            "picture_size = 49",
+            "picture_size = 401",
+            "picture_size = 99.5",
+            "picture_size = \"200\"",
         ];
         for case in cases {
             let l = parse(case);
@@ -846,25 +918,39 @@ language = "zh_TW"
         );
     }
 
-    /// SET-007: each choice of the look comes back from the text of the file, and the defaults are the ones of VIEW-004,
-    /// VIEW-008 and VIEW-025.
+    /// SET-007, VIEW-017 and VIEW-022: each choice of the look comes back from the text of the file, and the defaults are the ones of
+    /// VIEW-004, VIEW-008 and VIEW-025.
     #[test]
     fn each_choice_of_the_look_reads_back() {
         let d = Settings::default();
         assert_eq!(d.ruler_style, RulerStyle::MonthBands);
         assert_eq!(d.grid_view, GridView::ByDate);
+        assert_eq!(d.grid_order, GridOrder::Newest);
         assert_eq!((d.transition, d.transition_ms), (Transition::Slide, 180));
-        for i in 0..4 {
+        assert!(d.viewer_details && d.indicators);
+        assert_eq!(
+            (d.slideshow_seconds, d.object_design, d.picture_size),
+            (7, ObjectDesign::OneLarge, 100)
+        );
+        for i in 0..6 {
             let s = Settings {
-                ruler_style: RULER_STYLES[i].1,
+                ruler_style: RULER_STYLES[i % 4].1,
                 grid_view: GRID_VIEWS[i % 3].1,
+                grid_order: GRID_ORDERS[i % 2].1,
                 transition: TRANSITIONS[i % 2].1,
-                transition_ms: TRANSITION_MS[i],
+                transition_ms: TRANSITION_MS[i % 4],
+                viewer_details: i % 2 == 0,
+                indicators: i % 2 == 1,
+                slideshow_seconds: [2, 7, 30, 60][i % 4],
+                object_design: OBJECT_DESIGNS[i].1,
+                picture_size: [50, 73, 100, 400][i % 4],
                 ..Settings::default()
             };
             let text = toml::to_string(&s).unwrap();
-            assert!(text.contains(&format!("ruler_style = \"{}\"", RULER_STYLES[i].0)));
+            assert!(text.contains(&format!("ruler_style = \"{}\"", RULER_STYLES[i % 4].0)));
             assert!(text.contains(&format!("grid_view = \"{}\"", GRID_VIEWS[i % 3].0)));
+            assert!(text.contains(&format!("grid_order = \"{}\"", GRID_ORDERS[i % 2].0)));
+            assert!(text.contains(&format!("object_design = \"{}\"", OBJECT_DESIGNS[i].0)));
             let l = parse(&text);
             assert_eq!((l.settings, l.messages), (s, vec![]));
         }

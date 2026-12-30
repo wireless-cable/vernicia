@@ -16,14 +16,17 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 use libadwaita as adw;
+use vernicia_core::db::Db;
 use vernicia_core::grid::{Entry, FileRef};
 use vernicia_core::log::{Level, log};
 use vernicia_core::pool::lowest_priority;
+use vernicia_core::thumbs::Thumbs;
 use vernicia_core::vault::clean::{Cleaned, clean_backups};
-use vernicia_core::vault::moves::{self, Failure, Note, Stop};
+use vernicia_core::vault::moves::{self, Note, Stop};
 use vernicia_core::vault::slots::{FreePassword, new_lock, prepare_library};
 use vernicia_core::vault::view::{Found, View};
 use vernicia_core::vault::{self as store, Error, ExposeSecret, Key, Kind, SecretString};
+use vernicia_platform::sandbox::end_now;
 use vernicia_viewmodel as vm;
 use vernicia_viewmodel::ErrorMessage;
 use vernicia_viewmodel::grid::{GridModel, Source, ThumbReply};
@@ -32,8 +35,11 @@ use vernicia_viewmodel::vault::{self as text, Page};
 
 use crate::desktop::{self, Guard, Signal};
 use crate::grid::{Files, Library, helper_path};
-use crate::locked::{Handle, Locked};
-use crate::{App, RESOURCES, close, object, preferences, selected, set_actions, set_model, show};
+use crate::locked::{Handle, Locked, erase};
+use crate::{
+    App, RESOURCES, close, current, library_row, object, preferences, selected, set_actions,
+    set_model, show,
+};
 
 /// The commands exist only with this feature. The recovery and the clean of the backups always run: with no store, they do
 /// nothing.
@@ -43,9 +49,6 @@ const HANG: Duration = Duration::from_secs(20);
 /// The same for an unlock for good that runs at the close. Its last step can flush a large file. The journal covers an end
 /// of the program in it.
 const UNLOCK_HANG: Duration = Duration::from_secs(40);
-
-/// See [`slow`].
-const SLOW: &str = "VERNICIA_TEST_VAULT_MS";
 
 /// What the dialog works on.
 #[derive(Default)]
@@ -103,13 +106,15 @@ struct Widgets {
     both_later: gtk::Button,
     /// The top of the main window: the page switcher of the library, or the title and the button of the locked view.
     header: adw::HeaderBar,
-    switcher: adw::ViewSwitcher,
+    main_bar: gtk::Box,
     locked_top: gtk::Box,
     /// The view does not close by itself (VLT-022).
     warning: gtk::Label,
     menu_button: gtk::MenuButton,
     main_menu: gio::MenuModel,
     locked_menu: gio::MenuModel,
+    /// The menu on a picture of the locked view.
+    grid_menu: gio::MenuModel,
 }
 
 /// The state of the locked pictures of one window.
@@ -214,12 +219,13 @@ impl Vault {
                 both_text: object(&vb, "both_text"),
                 both_later: object(&vb, "both_later"),
                 header: object(&b, "header"),
-                switcher: object(&b, "switcher"),
+                main_bar: object(&b, "main_bar"),
                 locked_top: object(&vb, "locked_top"),
                 warning,
                 main_menu: menu_button.menu_model().expect("window.blp has the menu"),
                 menu_button,
                 locked_menu: object(&vb, "locked_menu"),
+                grid_menu: object(&vb, "locked_grid_menu"),
             },
             page: Cell::new(Page::Password),
             flow: RefCell::default(),
@@ -245,6 +251,19 @@ impl Vault {
         self.closing.get() || self.view.borrow().is_some()
     }
 
+    /// The memory for a copy of a shown picture. The close of the locked view erases the copies of its pictures.
+    pub fn bytes(&self, px: Vec<u8>) -> glib::Bytes {
+        match &*self.view.borrow() {
+            Some(l) => crate::locked::bytes(&l.pixels, px),
+            None => glib::Bytes::from_owned(px),
+        }
+    }
+
+    /// The menu on a picture while the locked view shows, in place of the one of the library.
+    pub fn grid_menu(&self) -> Option<gio::MenuModel> {
+        self.in_view().then(|| self.ui.grid_menu.clone())
+    }
+
     /// The view that shows has no known password: a recovery key opened it.
     fn by_key(&self) -> bool {
         self.view
@@ -260,6 +279,11 @@ impl Vault {
     /// No import can start: the window shows or moves locked pictures.
     pub fn busy(&self) -> bool {
         self.in_view() || self.work.borrow().is_some()
+    }
+
+    /// The message when no import can start now.
+    pub fn import_refused(&self) -> Option<ErrorMessage> {
+        self.busy().then(text::import_refused)
     }
 
     fn files(&self) -> Option<Files> {
@@ -362,21 +386,19 @@ pub fn update_actions(app: &App, shown: bool) {
         .open
         .borrow()
         .as_ref()
-        .is_some_and(GridModel::trash_runs);
+        .is_some_and(GridModel::trash_runs)
+        || app.trash.busy();
     let open = matches!(app.library.borrow().page(), lib::Page::Open(_));
     let dialog = app.vault.dialog_open() || app.import_ui.is_open() || preferences::is_open(app);
-    let library = [
-        vm::SHOW_PAGE,
-        vm::PREFERENCES,
-        vm::import::IMPORT_FOLDER,
-        lib::CHOOSE_LIBRARY,
-        lib::USE_DEFAULT_LIBRARY,
-    ];
+    // `set_actions` has the other ones.
+    let library = [vm::PREFERENCES, lib::CHOOSE_LIBRARY];
+    // A slideshow can change the picture right before the command.
+    let still = shown && !app.full.moves();
     let own = [
-        (text::LOCK, shown && !in_view && !moves),
+        (text::LOCK, still && !in_view && !moves),
         (text::OPEN, open && !dialog && !in_view && !moves),
         (text::CLOSE, app.vault.view.borrow().is_some()),
-        (text::UNLOCK, shown && in_view),
+        (text::UNLOCK, still && in_view),
         (text::PASSWORD, !dialog && app.vault.view.borrow().is_some()),
     ];
     for (name, on) in library.map(|n| (n, !in_view)).into_iter().chain(own) {
@@ -481,6 +503,20 @@ fn report(app: &Rc<App>, text: &str) {
     show_page(app, Page::Report);
 }
 
+/// VLT-003: the user closes the report `text`. The messages about changed files in it go out of the database. Without
+/// this, the next start shows them again: a report on a locked screen has no reader.
+async fn told(f: Files, text: String) {
+    let work = move || {
+        let mut all = moves::staying(&f.db)?;
+        all.retain(|s| text::shows(&text, &s.note));
+        moves::told(&f.db, all)
+    };
+    if let Ok(Err(e)) = gio::spawn_blocking(work).await {
+        let what = format!("the messages about changed files stay: {:?}", e.kind);
+        log(Level::Warn, "vault", &what);
+    }
+}
+
 /// Hides the dialog with its file dialog, and forgets each password and key in it.
 fn hide(app: &App) {
     let v = &app.vault;
@@ -563,6 +599,10 @@ fn give_up(app: &Rc<App>) {
 fn cancel(app: &Rc<App>) {
     let v = &app.vault;
     let Some(stop) = v.work.borrow().clone() else {
+        if let (Page::Report, true, Some(f)) = (v.page.get(), v.dialog_open(), v.files()) {
+            // The open of another library closes the dialog, so the report is of this one.
+            glib::spawn_future_local(told(f, v.ui.report_text.text().into()));
+        }
         give_up(app);
         return;
     };
@@ -606,7 +646,7 @@ fn update_recovery(app: &App) {
 }
 
 fn ask_to_lock(app: &Rc<App>) {
-    let model = app.open.borrow().clone();
+    let model = current(app);
     let ids = model.map(|m| m.ids(&selected(app))).unwrap_or_default();
     if refused(app) {
         return;
@@ -626,7 +666,7 @@ fn ask_to_open(app: &Rc<App>) {
 }
 
 fn ask_to_unlock(app: &Rc<App>) {
-    let model = app.open.borrow().clone();
+    let model = current(app);
     let ids = model.map(|m| m.ids(&selected(app))).unwrap_or_default();
     if ids.is_empty() {
         report(app, text::NOTHING_SELECTED);
@@ -730,6 +770,12 @@ async fn run_until<T: Send + 'static>(
         report(app, text::NO_LIBRARY);
         return None;
     };
+    // A lock deletes files of the library: no neighbour picture reads one.
+    let neighbours = app.open.borrow().clone().filter(|_| goes_on);
+    if let Some(m) = &neighbours {
+        m.hold_neighbours(true);
+        crate::prepare(&app.ui.viewer_picture, &app.ui.motion, m);
+    }
     let _guard = Guard::new(true);
     let stop = Stop::default();
     v.goes_on.set(goes_on);
@@ -754,6 +800,9 @@ async fn run_until<T: Send + 'static>(
         r
     };
     v.work.take();
+    if let Some(m) = neighbours {
+        m.hold_neighbours(false);
+    }
     if app.has_left() {
         return None;
     }
@@ -793,6 +842,9 @@ fn try_password(
 }
 
 fn entries(f: &Files) -> Option<Vec<Entry>> {
+    if fails("order") {
+        return None;
+    }
     let r = f.db.reader().and_then(|r| vernicia_core::grid::entries(&r));
     r.map_err(|e| log(Level::Error, "grid", &format!("the grid order: {e}")))
         .ok()
@@ -800,10 +852,12 @@ fn entries(f: &Files) -> Option<Vec<Entry>> {
 
 /// VLT-001: locks `ids` with the lock of `password`.
 async fn lock_with(app: &Rc<App>, password: SecretString, ids: Vec<i64>) {
+    let chosen = ids.clone();
     let work = move |f: Files, stop: Stop| {
+        hold("check");
         let opened = try_password(&f, &password, &stop)?;
-        slow(SLOW);
-        let moved = moves::lock(&f.db, &f.thumbs, &opened, &ids, &stop);
+        hold("work");
+        let moved = moves::lock(&f.db, &f.thumbs, &f.media(&stop.now), &opened, &ids, &stop);
         let mut t = text::moved_text(true, &moved);
         if opened.second {
             t = format!("{t}\n\n{}", text::SECOND);
@@ -813,7 +867,7 @@ async fn lock_with(app: &Rc<App>, password: SecretString, ids: Vec<i64>) {
     let library = library_of(app);
     let what = "vernicia checks the password and locks the pictures…";
     match run(app, true, what, work).await {
-        Some(Ok((t, entries))) => locked(app, &library, &t, entries),
+        Some(Ok((t, entries))) => locked(app, &library, &t, entries, &chosen),
         Some(Err(e)) if is_open(app, &library) => again(app, Page::Password, &e),
         _ => {}
     }
@@ -840,7 +894,7 @@ async fn check_new(app: &Rc<App>) {
         return;
     };
     let work = move |f: Files, stop: Stop| {
-        slow(SLOW);
+        hold("work");
         let vault = store::Vault::open(store::folder(&f.db)?.as_fd())?;
         let free = FreePassword::check(vault.as_ref(), one, &stop.after_entry)?;
         Ok::<_, Error>((free, Key::generate(), vault.is_none()))
@@ -888,21 +942,21 @@ async fn set_password(app: &Rc<App>) {
     };
     clear_new(&app.vault.ui);
     let work = move |f: Files, stop: Stop| {
-        slow(SLOW);
+        hold("work");
         let view = &locked.view;
         view.set_password(&f.db, &f.thumbs, new, &stop.after_entry)
     };
-    let by_key = app.vault.by_key();
     let library = library_of(app);
     let r = run(app, false, "vernicia sets the new password…", work).await;
     let view = app.vault.view.borrow().is_some();
     match r {
         // The view can be closed. The owner must know which password opens the lock now.
-        Some(Ok(sync)) => {
-            tell(app, &library, &text::password_set(by_key, sync.is_ok()));
+        Some(Ok((how, sync))) => {
+            tell(app, &library, &text::password_set(how, sync.is_ok()));
         }
         Some(Err(e)) if view => again(app, Page::New, &e),
-        _ => {}
+        Some(Err(e)) => push(app, text::not_changed(e.kind)),
+        None => {}
     }
 }
 
@@ -973,7 +1027,7 @@ fn save_key(app: &Rc<App>) {
             (Ok(Some(path)), Some(key)) => {
                 let db = files.db.clone();
                 let save = move || {
-                    slow("VERNICIA_TEST_SAVE_MS");
+                    hold("save");
                     text::save_key(&path, db.library(), &key)
                 };
                 let r = gio::spawn_blocking(save).await;
@@ -1010,15 +1064,22 @@ async fn make_lock(app: &Rc<App>) {
         hide(app);
         return;
     };
-    let has_key = has_key(app);
+    let (has_key, chosen) = (has_key(app), ids.clone());
     let library = library_of(app);
     let work = move |f: Files, stop: Stop| {
-        slow(SLOW);
+        hold("work");
         let folder = store::folder(&f.db)?;
         let prepare = || prepare_library(&f.db, &f.thumbs, &stop.after_entry);
         let added = new_lock(folder.as_fd(), &key, free, &prepare, &stop.after_entry)?;
         drop(key);
-        let moved = moves::lock(&f.db, &f.thumbs, &added.opened, &ids, &stop);
+        let moved = moves::lock(
+            &f.db,
+            &f.thumbs,
+            &f.media(&stop.now),
+            &added.opened,
+            &ids,
+            &stop,
+        );
         let mut t = format!("{}\n\n{}", text::NEW_LOCK, text::moved_text(true, &moved));
         if added.sync.is_err() {
             t = format!("{t}\n\n{}", text::NOT_FLUSHED);
@@ -1033,7 +1094,7 @@ async fn make_lock(app: &Rc<App>) {
         app.vault.ui.recovery_wrote.set_active(false);
     }
     match r {
-        Some(Ok((t, entries))) => locked(app, &library, &t, entries),
+        Some(Ok((t, entries))) => locked(app, &library, &t, entries, &chosen),
         Some(Err(e)) if e.kind != Kind::Cancelled => {
             tell(
                 app,
@@ -1047,13 +1108,31 @@ async fn make_lock(app: &Rc<App>) {
     }
 }
 
-/// The UI tests make a work slow with this variable.
+/// A UI test holds a work at `point`: the work waits while the file `point` is in the folder of the variable
+/// `VERNICIA_TEST_HOLD`. The file `<point>.reached` tells the test that the work waits.
 #[cfg_attr(not(feature = "uitest"), expect(unused_variables))]
-fn slow(variable: &str) {
+pub(crate) fn hold(point: &str) {
     #[cfg(feature = "uitest")]
-    if let Some(ms) = std::env::var(variable).ok().and_then(|v| v.parse().ok()) {
-        std::thread::sleep(Duration::from_millis(ms));
+    if let Some(dir) = std::env::var_os("VERNICIA_TEST_HOLD") {
+        let file = std::path::Path::new(&dir).join(point);
+        if file.exists() {
+            std::fs::write(file.with_extension("reached"), "").expect("the folder of the test");
+        }
+        while file.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
+}
+
+/// A UI test lets the read at `point` fail: the file `<point>.fails` is in the folder of [`hold`].
+#[cfg_attr(not(feature = "uitest"), expect(unused_variables))]
+pub(crate) fn fails(point: &str) -> bool {
+    #[cfg(feature = "uitest")]
+    if let Some(dir) = std::env::var_os("VERNICIA_TEST_HOLD") {
+        let file = std::path::Path::new(&dir).join(point);
+        return file.with_extension("fails").exists();
+    }
+    false
 }
 
 /// The open library, to compare it after a work: another library has other items with the same ids.
@@ -1083,17 +1162,28 @@ fn push(app: &Rc<App>, what: String) {
     show(app);
 }
 
-/// A lock ended: the grid shows the rest, and the backups get their clean.
-fn locked(app: &Rc<App>, library: &Weak<Library>, t: &str, entries: Option<Vec<Entry>>) {
+/// A lock of `ids` ended: the grid shows the rest, and the backups get their clean. With no new order, no picture of `ids`
+/// stays, also one that is not in the lock.
+fn locked(
+    app: &Rc<App>,
+    library: &Weak<Library>,
+    t: &str,
+    entries: Option<Vec<Entry>>,
+    ids: &[i64],
+) {
     if !is_open(app, library) {
         tell(app, library, t);
         return;
     }
     let model = app.open.borrow().clone();
-    if let (Some(m), Some(e)) = (model, entries) {
-        m.reload(e);
+    match (model, entries) {
+        (Some(m), Some(e)) => m.reload(e),
+        (Some(m), None) => m.leave_out(ids),
+        (None, _) => {}
     }
     show(app);
+    // The grid has the focus again when the dialog goes: the locked picture had it.
+    crate::shown_pane(app).view.grab_focus();
     report(app, t);
     clean(app);
 }
@@ -1107,10 +1197,16 @@ async fn reload(app: &Rc<App>) {
         return;
     }
     let model = app.open.borrow().clone().filter(|_| !app.vault.in_view());
-    if let (Some(m), Ok(Some(e))) = (model, entries) {
-        m.reload(e);
-        show(app);
+    let Some(m) = model else { return };
+    match entries {
+        Ok(Some(e)) => m.reload(e),
+        // The recovery can end a lock, and nothing tells its pictures.
+        _ => {
+            m.clear();
+            push(app, text::NO_ORDER.to_owned());
+        }
     }
+    show(app);
 }
 
 /// An open view with its grid order.
@@ -1119,6 +1215,7 @@ struct Opened {
     entries: Vec<Entry>,
     found: Found,
     second: bool,
+    slot_gone: bool,
 }
 
 /// VLT-011, VLT-014: opens the view of the lock that `typed` opens. A recovery key needs no slot file.
@@ -1147,6 +1244,8 @@ fn open_locked(f: &Files, typed: &SecretString, stop: &Stop) -> Result<Opened, E
         view.by_password(slot);
     }
     let entries = view.entries()?;
+    // The view can have the last key of the pictures: the owner must know it before the close.
+    let slot_gone = view.slot_gone();
     let locked = helper_path()
         .and_then(|h| Locked::new(view, &h))
         .map_err(|e| Error::new(Kind::Io, format!("The decoder does not start: {e}.")))?;
@@ -1155,6 +1254,7 @@ fn open_locked(f: &Files, typed: &SecretString, stop: &Stop) -> Result<Opened, E
         entries,
         found,
         second,
+        slot_gone,
     })
 }
 
@@ -1186,16 +1286,21 @@ async fn open_view(app: &Rc<App>, typed: SecretString) {
             let locked = Arc::new(o.locked);
             app.vault.view.replace(Some(locked.clone()));
             let model = GridModel::new(o.entries, Handle::new(&locked));
+            let library = app.open.borrow().clone();
+            app.undo
+                .replace(library.map(|m| m.undo_ids()).unwrap_or_default());
             model.set_private();
+            // It would be over the button that closes the view.
+            preferences::close(app);
             let ui = &app.vault.ui;
             ui.header.set_title_widget(Some(&ui.locked_top));
             ui.menu_button.set_menu_model(Some(&ui.locked_menu));
-            app.ui.viewer_panel.set_selectable(false);
             app.ui.stack.set_visible_child_name(vm::PAGES[0]);
             set_model(app, &model);
             signals_changed();
-            let found = text::found_text(&o.found, o.second);
-            if app.vault.by_key() {
+            let found = text::found_text(&o.found, o.second, o.slot_gone);
+            // With no picture, nothing shows that the key belongs to a lock.
+            if app.vault.by_key() && o.found.items > 0 {
                 ask_for_password(app);
                 if let Some(t) = found {
                     let label = &app.vault.ui.new_text;
@@ -1220,7 +1325,7 @@ async fn unlock(app: &Rc<App>) {
     };
     let l = locked.clone();
     let work = move |f: Files, stop: Stop| {
-        slow(SLOW);
+        hold("work");
         let r = l.view.unlock(&f.db, &f.thumbs, &ids, &stop.after_entry);
         r.map(|m| (m, l.view.entries().ok()))
     };
@@ -1268,6 +1373,11 @@ impl Source for Nothing {
 /// Takes each picture and text of the locked view out of the window, and stops its work. It does not wait.
 fn clear(app: &Rc<App>) -> Option<(Arc<Locked>, Guard)> {
     let v = &app.vault;
+    if v.view.borrow().is_none() {
+        return None;
+    }
+    // Its end can show the picture that waited for it. The copy of that picture must come into the list of the view.
+    app.ui.motion.end();
     let locked = v.view.take()?;
     let guard = Guard::new(true);
     v.shows.take();
@@ -1277,7 +1387,7 @@ fn clear(app: &Rc<App>) -> Option<(Arc<Locked>, Guard)> {
         stop.after_entry.store(true, Ordering::Relaxed);
     }
     hide(app);
-    app.ui.motion.end();
+    app.ui.pane.area.end_drags();
     set_model(app, &GridModel::new(Vec::new(), Rc::new(Nothing)));
     let picture = &app.ui.viewer_picture;
     picture.set_paintable(gtk::gdk::Paintable::NONE);
@@ -1288,10 +1398,14 @@ fn clear(app: &Rc<App>) -> Option<(Arc<Locked>, Guard)> {
 }
 
 /// Waits for the end of all work of the view. When a read hangs for [`HANG`], or an unlock for good for [`UNLOCK_HANG`],
-/// the program ends: they have the key. `false` in this case. The process stays protected as long as a read has the key.
+/// the program ends: they have the key. `false` in this case. Before a suspend, it ends at once: a hibernate would write
+/// the key to the disk. The journal covers an unlock for good in each step. The process stays protected as long as a read
+/// has the key.
 async fn wait_for_end(app: &Rc<App>, locked: Arc<Locked>, guard: Guard) -> bool {
     let l = locked.clone();
     if matches!(gio::spawn_blocking(move || l.close()).await, Ok(true)) {
+        // A picture that a helper gave during the close.
+        erase(&locked.pixels);
         return true;
     }
     let step = Duration::from_millis(100);
@@ -1303,7 +1417,16 @@ async fn wait_for_end(app: &Rc<App>, locked: Arc<Locked>, guard: Guard) -> bool 
     }
     while read > 0 && unlock > 0 {
         if locked.view.ended() {
+            erase(&locked.pixels);
             return true;
+        }
+        if desktop::suspends() {
+            log(
+                Level::Error,
+                "window",
+                "the computer suspends, and a read or an unlock hangs: the program ends now",
+            );
+            end_now();
         }
         if app.vault.work.borrow().is_none() {
             read -= 1;
@@ -1318,10 +1441,31 @@ async fn wait_for_end(app: &Rc<App>, locked: Arc<Locked>, guard: Guard) -> bool 
         "a read or an unlock hangs: the program ends",
     );
     guard.keep();
+    erase(&locked.pixels);
     if let Some(a) = app.ui.window.application().and_downcast() {
         close::end(&a);
     }
     false
+}
+
+/// Waits until the window drew two frames, at most 200 ms: a window that nobody sees draws none. The second frame starts
+/// after the compositor took the first one.
+async fn drawn(window: gtk::Window) {
+    let Some(clock) = window.frame_clock() else {
+        return;
+    };
+    let frames = Rc::new(Cell::new(0));
+    let n = frames.clone();
+    let id = clock.connect_after_paint(move |_| n.set(n.get() + 1));
+    // ponytail: a poll, for at most 40 steps of 5 ms.
+    for _ in 0..40 {
+        if frames.get() >= 2 {
+            break;
+        }
+        window.queue_draw();
+        glib::timeout_future(Duration::from_millis(5)).await;
+    }
+    clock.disconnect(id);
 }
 
 /// VLT-021: closes the locked view and shows the library. The pictures go at once. The commands of the library come back
@@ -1331,6 +1475,15 @@ pub fn close_view(app: &Rc<App>) {
         return;
     };
     show(app);
+    let pixels = locked.pixels.clone();
+    // A suspend waits until the screen has no picture of the view. The end of the key does not wait for this.
+    let (window, on_screen) = (app.ui.window.clone().upcast(), Guard::new(true));
+    glib::spawn_future_local(async move {
+        drawn(window).await;
+        // Before a suspend goes on: GTK can hold a picture of an old frame for a long time.
+        erase(&pixels);
+        drop(on_screen);
+    });
     let app = app.clone();
     glib::spawn_future_local(async move {
         let work = close::Work::new();
@@ -1340,21 +1493,30 @@ pub fn close_view(app: &Rc<App>) {
         let library = app.vault.library.borrow().clone();
         let Some(library) = library else { return };
         let files = library.files();
-        let e = gio::spawn_blocking(move || entries(&files)).await;
+        let new = library_row::has_filter(&app);
+        let read = move || {
+            let unseen = new.then(|| crate::grid::unseen(&files.db)).flatten();
+            entries(&files).map(|e| (e, unseen))
+        };
+        let e = gio::spawn_blocking(read).await;
         drop(work);
         if app.has_left() {
             return;
         }
-        let e = e.ok().flatten().unwrap_or_else(|| {
+        let (e, unseen) = e.ok().flatten().unwrap_or_else(|| {
             app.main.borrow_mut().push_error(lib::internal_error());
-            Vec::new()
+            Default::default()
         });
         app.vault.closing.set(false);
         let ui = &app.vault.ui;
-        ui.header.set_title_widget(Some(&ui.switcher));
+        ui.header.set_title_widget(Some(&ui.main_bar));
         ui.menu_button.set_menu_model(Some(&ui.main_menu));
-        app.ui.viewer_panel.set_selectable(true);
-        set_model(&app, &GridModel::new(e, library));
+        let model = GridModel::new(e, library);
+        // The Undo of the last trash is still right (LIB-012).
+        model.set_undo(app.undo.take());
+        library_row::prepare(&app, &model, unseen);
+        set_model(&app, &model);
+        scan(&app);
     });
 }
 
@@ -1371,6 +1533,7 @@ pub fn leave(app: &Rc<App>) {
     v.library.take();
     v.ui.dialog.destroy();
     if let Some((l, guard)) = locked {
+        erase(&l.pixels);
         let app = app.clone();
         glib::spawn_future_local(async move {
             let _work = close::Work::new();
@@ -1379,8 +1542,19 @@ pub fn leave(app: &Rc<App>) {
     }
 }
 
+/// The messages of the recovery of the locks. After an error, only the messages about changed files.
+pub type Recovered = Result<Vec<Note>, (moves::Failure, Vec<Note>)>;
+
+/// The recovery of the locks and unlocks at the open of a library (VLT-003). Call it on a worker thread.
+pub fn recover(db: &Db, thumbs: &Thumbs, stop: &AtomicBool) -> Recovered {
+    moves::recover(db, thumbs, stop).map_err(|e| {
+        let stay = moves::staying(db).unwrap_or_default();
+        (e, stay.into_iter().map(|s| s.note).collect())
+    })
+}
+
 /// A library opened. `moves` is the result of its recovery (VLT-003).
-pub fn opened(app: &Rc<App>, library: &Rc<Library>, moves: Option<Result<Vec<Note>, Failure>>) {
+pub fn opened(app: &Rc<App>, library: &Rc<Library>, moves: Option<Recovered>) {
     let v = &app.vault;
     // The items of a dialog are of the library before this one.
     if let Some(stop) = &*v.work.borrow() {
@@ -1394,18 +1568,33 @@ pub fn opened(app: &Rc<App>, library: &Rc<Library>, moves: Option<Result<Vec<Not
         .store(true, Ordering::Relaxed);
     match moves {
         Some(Ok(notes)) if !notes.is_empty() => report(app, &text::notes_text(&notes)),
-        Some(Err(e)) if e.kind == Kind::Waits => {
-            v.ui.both_text.set_text(&text::keep_both_text(&e));
+        // The rows of `stay` wait for a report: *Keep Both* or the next start shows it.
+        Some(Err((e, stay))) if e.kind == Kind::Waits => {
+            v.ui.both_text.set_text(&text::keep_both_text(&e, &stay));
             show_page(app, Page::KeepBoth);
         }
-        Some(Err(e)) => log(
-            Level::Warn,
-            "vault",
-            &format!("the recovery did not run: {:?}", e.kind),
-        ),
+        Some(Err((e, stay))) => {
+            let what = format!("the recovery did not run: {:?}", e.kind);
+            log(Level::Warn, "vault", &what);
+            if !stay.is_empty() {
+                report(app, &text::notes_text(&stay));
+            }
+        }
         _ => {}
     }
     clean(app);
+    scan(app);
+}
+
+/// VIEW-016: looks for the files of the library that another program changed. Not in the locked view.
+pub fn scan(app: &Rc<App>) {
+    let (library, model) = (
+        app.vault.library.borrow().clone(),
+        app.open.borrow().clone(),
+    );
+    if let (Some(l), Some(m), false) = (library, model, app.vault.in_view()) {
+        crate::scan_later(app, l.scan(&m));
+    }
 }
 
 /// VLT-030: deletes the rows of the locked pictures from the backups, on its own thread with the lowest class. It shows no
@@ -1452,7 +1641,11 @@ async fn low<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Optio
 
 async fn clean_one(app: &Rc<App>, files: Files, stop: Arc<AtomicBool>) {
     let (f, s) = (files.clone(), stop.clone());
-    let mut done = low(move || clean_backups(&f.db, &f.thumbs, &s)).await;
+    let work = move || {
+        hold("clean");
+        clean_backups(&f.db, &f.thumbs, &s)
+    };
+    let mut done = low(work).await;
     while let Some((now, note)) = done.take().and_then(|d: Cleaned| {
         let n = d.note()?;
         Some((d, n))
@@ -1464,7 +1657,7 @@ async fn clean_one(app: &Rc<App>, files: Files, stop: Arc<AtomicBool>) {
         app.main.borrow_mut().push_first(&e);
         show(app);
         // VLT-031: the hashes stay in the database until the message is on the screen.
-        while !on_screen(app, &e) {
+        while !has_shown(app, &e) {
             // A new lock does not wait: its clean starts now, and it finds this backup again.
             let again = app.vault.clean.again.get();
             if stop.load(Ordering::Relaxed) || app.has_left() || again {
@@ -1478,14 +1671,19 @@ async fn clean_one(app: &Rc<App>, files: Files, stop: Arc<AtomicBool>) {
 }
 
 /// True while the window shows the message `e` and is not hidden, or after the user dismissed it.
-fn on_screen(app: &App, e: &ErrorMessage) -> bool {
-    // The UI tests hide the window with this variable: their X server has no window manager.
-    #[cfg(feature = "uitest")]
-    if std::env::var_os("VERNICIA_TEST_HIDDEN").is_some() {
-        return false;
-    }
+fn has_shown(app: &App, e: &ErrorMessage) -> bool {
     let main = app.main.borrow();
     let shown = main.error().is_some_and(|s| s.is(e)) && app.ui.error_revealer.is_child_revealed();
-    let w = &app.ui.window;
-    !main.has_error(e) || (shown && w.is_mapped() && !w.is_suspended())
+    !hidden() && (!main.has_error(e) || (shown && on_screen(&app.ui.window)))
+}
+
+/// True while the desktop does not hide the window.
+fn on_screen(w: &impl IsA<gtk::Window>) -> bool {
+    let w = w.upcast_ref();
+    !hidden() && w.is_mapped() && !w.is_suspended()
+}
+
+/// The UI tests hide the windows with this variable: their X server has no window manager.
+fn hidden() -> bool {
+    cfg!(feature = "uitest") && std::env::var_os("VERNICIA_TEST_HIDDEN").is_some()
 }

@@ -1,6 +1,6 @@
-//! Compiles the Blueprint files of `src/ui` to GtkBuilder files and packs them with `style.css` into the GResource
-//! `vernicia.gresource`, prefix `/io/github/wireless_cable/Vernicia` (the path form of the app ID). A new `.blp`
-//! file in `src/ui` or `src/ui/pages` needs no edit here.
+//! Compiles the Blueprint files of `src/ui` to GtkBuilder files and packs them with `style.css` and the icons into the
+//! GResource `vernicia.gresource`, prefix `/io/github/wireless_cable/Vernicia` (the path form of the app ID). A new
+//! `.blp` file in `src/ui` or `src/ui/pages`, or a new icon in `src/ui/icons`, needs no edit here.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,12 +13,14 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("ui");
     fs::create_dir_all(out.join("pages")).expect("cannot make the output folder");
 
+    // The dialog of the locked pictures belongs to the feature.
+    let vault = env::var_os("CARGO_FEATURE_VAULT").is_some();
     let mut blueprints = Vec::new();
     for dir in ["", "pages"] {
         for entry in fs::read_dir(Path::new(UI).join(dir)).expect("cannot read the ui folder") {
             let name = entry.expect("cannot read the ui folder").file_name();
             let name = name.to_str().expect("a ui file name is not UTF-8");
-            if name.ends_with(".blp") {
+            if name.ends_with(".blp") && (vault || name != "vault.blp") {
                 blueprints.push(Path::new(dir).join(name));
             }
         }
@@ -47,6 +49,19 @@ fn main() {
     );
     for b in &blueprints {
         xml += &format!("    <file>{}</file>\n", b.with_extension("ui").display());
+    }
+    // GTK looks in the folder `icons` of the resources of an application when the icon theme does not have the icon.
+    let icons = Path::new(UI).join("icons");
+    fs::create_dir_all(out.join("icons")).expect("cannot make the output folder");
+    let mut names: Vec<_> = fs::read_dir(&icons)
+        .expect("cannot read the icons folder")
+        .map(|e| e.expect("cannot read the icons folder").file_name())
+        .collect();
+    names.sort();
+    for name in names {
+        fs::copy(icons.join(&name), out.join("icons").join(&name)).expect("cannot copy an icon");
+        let name = name.to_str().expect("an icon name is not UTF-8");
+        xml += &format!("    <file alias=\"icons/scalable/actions/{name}\">icons/{name}</file>\n");
     }
     xml += "    <file>style.css</file>\n  </gresource>\n</gresources>\n";
     let xml_path = out.join("vernicia.gresource.xml");

@@ -25,9 +25,11 @@ use super::super::slots::{FreePassword, new_lock, prepare_library};
 use super::*;
 use crate::import::{Media, MediaKind, Mode as How, Probe, ProbeError, Request, SIDECAR_MAX};
 use crate::pool::Pool;
+use crate::thumbs::Place;
 
 mod clean;
 mod locked_view;
+use clean::{raw, strings};
 
 /// A child process of a test: the root folder. The next variable has its work.
 const CHILD: &str = "VERNICIA_MOVES_TEST_CHILD";
@@ -60,6 +62,15 @@ impl thumbs::Generator for Fake {
     }
 }
 
+/// No helper gives an answer.
+struct NoAnswer;
+
+impl Media for NoAnswer {
+    fn probe(&self, _: &File) -> Result<Probe, ProbeError> {
+        Err(ProbeError::NotDone("no helper".into()))
+    }
+}
+
 /// The helper of the import. A photo starts with `FAKE <capture time> <tag>`.
 impl Media for Fake {
     fn probe(&self, f: &File) -> Result<Probe, ProbeError> {
@@ -79,7 +90,10 @@ impl Media for Fake {
         }
         Ok(Probe {
             kind: MediaKind::Photo,
-            format: "fake".into(),
+            format: match text.contains(" raw") {
+                true => crate::import::RAW.into(),
+                false => "fake".into(),
+            },
             info: ProbeInfo {
                 size: Size {
                     width: 100,
@@ -99,12 +113,15 @@ impl Media for Fake {
                 focal_length: None,
                 iso: None,
                 embedded_preview: None,
+                raw: false,
                 subsec_ms: None,
                 burst_id: None,
                 seq_no: None,
+                single_shot: false,
                 body_serial: None,
+                video: None,
             },
-            phash: None,
+            phash: text.contains(" pair").then_some(0),
             subsec_ms: None,
             burst_id: None,
             seq_no: None,
@@ -406,6 +423,8 @@ fn view(db: &Db, id: i64) -> Vec<String> {
     for (table, rows) in rows {
         for mut row in rows {
             row.retain(|n, _| n != "id" && (!n.ends_with("_id") || n == "model_id"));
+            // An unlock clears the dots.
+            row.retain(|n, _| n != "unseen" && n != "changed");
             // The faces task runs again, and a set gets a new number.
             if table != "ai_state" {
                 out.push(format!("{table}: {row:?}"));
@@ -422,7 +441,7 @@ fn go() -> Stop {
 
 #[track_caller]
 fn lock_ok(o: &Open, key: &Opened, ids: &[i64]) -> Vec<StoreId> {
-    let r = lock(&o.db, &o.thumbs, key, ids, &go());
+    let r = lock(&o.db, &o.thumbs, &Fake, key, ids, &go());
     assert!(r.failed.is_empty() && r.stopped.is_none(), "{r:?}");
     r.done.into_iter().map(|d| d.1).collect()
 }
@@ -437,7 +456,7 @@ fn unlock_ok(o: &Open, key: &Opened, ids: &[StoreId]) -> Vec<i64> {
 /// The one failure of a lock of `id`.
 #[track_caller]
 fn lock_fails(o: &Open, key: &Opened, id: i64) -> (Failure, Vec<Note>) {
-    let mut r = lock(&o.db, &o.thumbs, key, &[id], &go());
+    let mut r = lock(&o.db, &o.thumbs, &Fake, key, &[id], &go());
     assert!(r.done.is_empty(), "{r:?}");
     let e = r.stopped.or_else(|| r.failed.pop().map(|f| f.1));
     (e.expect("an error"), r.notes)
@@ -583,6 +602,49 @@ fn want(w: &World) {
     }
 }
 
+/// VLT-001, VLT-004, LIB-050: a RAW file and its JPEG go into the lock together and come back as one photo that shows
+/// the JPEG. The locked thumbnail is the one of the JPEG. Here the JPEG came later, so its rows are the newer ones.
+#[test]
+fn a_raw_file_and_its_jpeg_lock_together() {
+    let w = World::new("raw-pair");
+    let o = w.open();
+    w.import(&o, &[("X.dng", photo(MAY_1, "raw pair"))]);
+    w.import(&o, &[("X.jpg", photo(MAY_1, "jpeg pair"))]);
+    let id = item(&o.db, "X.dng");
+    assert_eq!(id, item(&o.db, "X.jpg"));
+    let shown = |id| {
+        let c = o.db.reader().unwrap();
+        let d = crate::item::details(&c, id).unwrap().unwrap();
+        let names = d.versions.into_iter().map(|v| (v.seq, v.name));
+        (d.name, names.collect::<Vec<_>>())
+    };
+    let before = shown(id);
+    assert_eq!(before.0, "X.jpg");
+    let files = w.plains();
+    assert_eq!(files.len(), 2);
+    let key = w.new_lock(&o, PASSWORD);
+    let ids = lock_ok(&o, &key, &[id]);
+    assert!(w.plains().is_empty());
+    let v = w.vault();
+    let meta = v.read_meta(&key.key, ids[0], &NEVER).unwrap();
+    assert_eq!(meta.files.len(), 2);
+    let part = Part::Thumb;
+    let digest = meta.thumb.as_ref().unwrap().digest().unwrap();
+    let thumb = v.read(
+        &key.key,
+        Blob { id: ids[0], part },
+        &digest,
+        Vec::new(),
+        &NEVER,
+    );
+    let thumb = String::from_utf8(thumb.unwrap()).unwrap();
+    assert!(thumb.contains("jpeg pair"), "{thumb}");
+    let new = unlock_ok(&o, &key, &ids)[0];
+    w.clean(&o);
+    assert_eq!(w.plains(), files);
+    assert_eq!(shown(new), before);
+}
+
 /// VLT-001 to VLT-004: the files and all rows go into the lock and come back.
 #[test]
 fn a_lock_and_an_unlock_give_the_item_back() {
@@ -687,39 +749,67 @@ fn a_lock_and_an_unlock_give_the_item_back() {
     assert_eq!(w.plains(), files);
 }
 
+/// VIEW-016: a picture in the locked view and a picture after its unlock show no dot. The control: it had both before the
+/// lock.
+#[test]
+fn an_unlock_shows_no_dot() {
+    let w = World::new("no-dot");
+    let o = w.open();
+    let id = rich(&w, &o);
+    exec(
+        &o.db,
+        &format!("UPDATE item SET changed = 1 WHERE id = {id}"),
+    );
+    let dots = |db: &Db, id| {
+        let r = crate::grid::rows(&db.reader().unwrap(), &[id]).unwrap();
+        (r[0].unseen, r[0].changed)
+    };
+    assert_eq!(dots(&o.db, id), (true, true));
+    let key = w.new_lock(&o, PASSWORD);
+    let ids = lock_ok(&o, &key, &[id]);
+    let (v, _) = super::super::view::View::open(&o.db, key.key.clone(), Arc::default()).unwrap();
+    assert_eq!(dots(v.db(), items(v.db())[0]), (false, false));
+    drop(v);
+    let new = unlock_ok(&o, &key, &ids)[0];
+    assert_eq!(dots(&o.db, new), (false, false));
+}
+
+/// Where the item of a kill test is after the recovery.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Library,
+    Store,
+}
+
+/// The kill points of the lock of [`rich`]: four plain files, the thumbnail and the metadata.
+const LOCK_POINTS: [(&str, At); 19] = [
+    ("vault-lock-planned", At::Library),
+    ("vault-lock-encrypted#1", At::Library),
+    ("vault-lock-encrypted#4", At::Library),
+    ("vault-lock-all-encrypted", At::Library),
+    ("vault-lock-journal", At::Library),
+    ("vault-blob-after-link#1", At::Library),
+    ("vault-blob-after-link#6", At::Library),
+    ("vault-lock-placed#1", At::Library),
+    ("vault-lock-placed#6", At::Library),
+    ("vault-lock-read-back", At::Library),
+    ("vault-lock-verified", At::Library),
+    ("vault-lock-deleting", At::Library),
+    ("vault-plain-deleted#1", At::Store),
+    ("vault-plain-deleted#2", At::Store),
+    ("vault-plain-deleted#4", At::Store),
+    ("vault-lock-deleted", At::Store),
+    ("vault-lock-thumbs", At::Store),
+    ("vault-lock-rows", At::Store),
+    ("vault-lock-end", At::Store),
+];
+
 /// Each kill point of the lock, the unlock and the recovery. After the kill, a new process finds each file complete at
 /// least one time. After the recovery, each one is there exactly one time.
 #[test]
 #[cfg(feature = "it")]
 fn a_kill_at_each_step_loses_no_file() {
-    #[derive(Clone, Copy, PartialEq)]
-    enum At {
-        Library,
-        Store,
-    }
     use At::{Library, Store};
-    // Four plain files, the thumbnail and the metadata.
-    let lock_points = [
-        ("vault-lock-planned", Library),
-        ("vault-lock-encrypted#1", Library),
-        ("vault-lock-encrypted#4", Library),
-        ("vault-lock-all-encrypted", Library),
-        ("vault-lock-journal", Library),
-        ("vault-blob-after-link#1", Library),
-        ("vault-blob-after-link#6", Library),
-        ("vault-lock-placed#1", Library),
-        ("vault-lock-placed#6", Library),
-        ("vault-lock-read-back", Library),
-        ("vault-lock-verified", Library),
-        ("vault-lock-deleting", Library),
-        ("vault-plain-deleted#1", Store),
-        ("vault-plain-deleted#2", Store),
-        ("vault-plain-deleted#4", Store),
-        ("vault-lock-deleted", Store),
-        ("vault-lock-thumbs", Store),
-        ("vault-lock-rows", Store),
-        ("vault-lock-end", Store),
-    ];
     let unlock_points = [
         ("vault-unlock-planned", Store),
         ("vault-unlock-temp#1", Store),
@@ -784,7 +874,7 @@ fn a_kill_at_each_step_loses_no_file() {
             Library,
         ),
     ];
-    let all = lock_points
+    let all = LOCK_POINTS
         .iter()
         .map(|p| ("lock", p.0, "", p.1))
         .chain(unlock_points.iter().map(|p| ("unlock", p.0, "", p.1)))
@@ -846,6 +936,13 @@ fn a_kill_at_each_step_loses_no_file() {
     }
 }
 
+/// True when `bytes` has `m`. SQLite looks much faster than a loop in a test build.
+fn has(bytes: &[u8], m: &[u8]) -> bool {
+    thread_local!(static C: Connection = Connection::open_in_memory().unwrap());
+    let q = "SELECT instr(?1, ?2) > 0";
+    C.with(|c| c.query_row(q, [bytes, m], |r| r.get(0)).unwrap())
+}
+
 /// The data of the item of [`rich`] that a file below the folder of the test has.
 fn scan(w: &World) -> BTreeSet<&'static str> {
     let mut found = BTreeSet::new();
@@ -855,7 +952,7 @@ fn scan(w: &World) -> BTreeSet<&'static str> {
         .iter()
         .flat_map(|v| v.to_be_bytes())
         .collect();
-    let markers: [(&str, &[u8]); 10] = [
+    let markers: [(&str, &[u8]); 14] = [
         ("place", &place),
         ("title", b"secret title"),
         ("old title", b"secret old title"),
@@ -866,6 +963,10 @@ fn scan(w: &World) -> BTreeSet<&'static str> {
         ("bytes", b"originaloriginal"),
         ("thumbnail", b"THUMB FAKE 1714564800 orig"),
         ("hash", &sha),
+        ("edited bytes", b"editededited"),
+        ("edited thumbnail", b"THUMB FAKE 1714564800 edit"),
+        ("new bytes", b"rewrittenrewritten"),
+        ("new thumbnail", b"THUMB FAKE 1714564800 rewr"),
     ];
     let mut dirs = vec![w.root.clone()];
     while let Some(d) = dirs.pop() {
@@ -876,7 +977,7 @@ fn scan(w: &World) -> BTreeSet<&'static str> {
             }
             let b = fs::read(e.path()).unwrap();
             for (n, m) in &markers {
-                if b.windows(m.len()).any(|x| x == *m) {
+                if has(&b, m) {
                     found.insert(*n);
                 }
             }
@@ -925,9 +1026,9 @@ fn no_trace_stays_after_a_lock() {
     assert_eq!(stage("closed"), BTreeSet::from(["hash"]));
 }
 
-/// A plain file that changed, that is gone, or that is another file in place of the old one: nothing is deleted.
+/// A plain file that is gone or empty, or a link in its place: nothing is deleted.
 #[test]
-fn a_changed_or_missing_plain_file_stops_the_lock() {
+fn a_missing_plain_file_stops_the_lock() {
     let w = World::new("changed");
     let o = w.open();
     let id = rich(&w, &o);
@@ -943,19 +1044,9 @@ fn a_changed_or_missing_plain_file_stops_the_lock() {
         assert!(w.vault().ids().unwrap().is_empty(), "{what}");
         w.clean(&o);
     };
-    fs::write(&p, b"other bytes").unwrap();
-    refused("changed");
-    // The same size and time: only the hash finds it.
-    let mut other = good.clone();
-    *other.last_mut().unwrap() ^= 1;
-    fs::write(&p, &other).unwrap();
-    File::options()
-        .write(true)
-        .open(&p)
-        .unwrap()
-        .set_modified(time)
-        .unwrap();
-    refused("same size and time");
+    // A program can empty a file before it writes it.
+    fs::write(&p, b"").unwrap();
+    refused("empty");
     fs::remove_file(&p).unwrap();
     refused("missing");
     symlink("a.jpg", &p).unwrap();
@@ -1007,7 +1098,7 @@ fn items_that_cannot_move_change_nothing() {
     exec(
         &o.db,
         &format!(
-            "INSERT INTO import_job VALUES (900, x'61', 'copy', 1, NULL);
+            "INSERT INTO import_job (id, source, mode, started_ts) VALUES (900, x'61', 'copy', 1);
              INSERT INTO import_op (id, job_id, source_path, step, kind, stack_item)
                  VALUES (900, 900, x'61', 'renamed', 'version', {id});"
         ),
@@ -1031,7 +1122,7 @@ fn items_that_cannot_move_change_nothing() {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     assert_eq!((w.plains(), view(&o.db, id)), before);
-    let gone = lock(&o.db, &o.thumbs, &key, &[id + 1000], &go());
+    let gone = lock(&o.db, &o.thumbs, &Fake, &key, &[id + 1000], &go());
     assert_eq!(gone.failed[0].1.kind, Kind::Refused);
     lock_ok(&o, &key, &[id]);
 }
@@ -1219,7 +1310,7 @@ fn a_change_during_the_lock_deletes_no_plain_file() {
             }
         };
         DURING.set(Some(("verified", Box::new(work))));
-        let r = lock(&o.db, &o.thumbs, &key, &[id], &stop);
+        let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &stop);
         assert!(r.done.is_empty(), "{also}");
         assert!(r.notes[0].0.contains("a_modified.jpg"), "{also}");
         assert_eq!(w.plains().len(), good.len() - 1, "{also}");
@@ -1232,48 +1323,326 @@ fn a_change_during_the_lock_deletes_no_plain_file() {
     }
     let kept = w.stored(&[&key.key]).len();
     assert_eq!(kept, 3, "the copy in the store also stays");
-    // An edit in another window that does not know the journal.
+    // A plain file changes after the lock deleted another one, so the lock goes on. The changed file stays.
+    let p = dir.join("a_modified.jpg");
+    let old = fs::read(&p).unwrap();
+    let q = p.clone();
+    let change = move || fs::write(q, b"half of a new fi").unwrap();
+    DURING.set(Some(("deleting", Box::new(change))));
+    let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
+    assert_eq!((r.done.len(), r.notes.len()), (1, 1), "{r:?}");
+    assert!(r.notes[0].0.contains("a_modified.jpg"));
+    assert_eq!(w.plains().len(), 2);
+    w.clean(&o);
+    assert_eq!(fs::read(&p).unwrap(), b"half of a new fi");
+    // The store has the old bytes.
+    let stored = w.stored(&[&key.key]);
+    assert_eq!(stored.len(), kept + 1);
+    assert!(stored.values().all(|f| f.contains(&old)));
+}
+
+/// VLT-001, VLT-003: another program writes a file of the picture during the lock. The lock starts again and takes the new
+/// bytes. The copy of the first try stays in the store, and a note names the file. A file that changes in each try stops the
+/// lock: the plain file has its last bytes, and the picture stays.
+#[test]
+fn a_change_during_the_lock_gives_a_new_try() {
+    fn each_time(p: PathBuf, n: Arc<std::sync::atomic::AtomicUsize>) {
+        let work = move || {
+            let i = n.fetch_add(1, Ordering::Relaxed);
+            fs::write(&p, photo(MAY_1, &format!("write {i}"))).unwrap();
+            each_time(p, n);
+        };
+        DURING.set(Some(("verified", Box::new(work))));
+    }
+    let w = World::new("tries");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
+    let p = w.lib().join("2024/05/01/a_modified.jpg");
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    each_time(p.clone(), n.clone());
+    let (e, _) = lock_fails(&o, &key, id);
+    DURING.take();
+    assert_eq!(n.load(Ordering::Relaxed), TRIES);
+    assert_eq!(e.kind, Kind::Changed);
+    assert!(e.text.contains("a_modified.jpg"), "{e:?}");
+    let last = photo(MAY_1, &format!("write {}", TRIES - 1));
+    assert_eq!(fs::read(&p).unwrap(), last);
+    assert_eq!((items(&o.db).len(), w.plains().len()), (2, 5));
+    w.clean(&o);
+
+    for (i, point) in ["refreshed", "read back", "verified"].iter().enumerate() {
+        let w = World::new(&format!("new-try-{i}"));
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        let new = photo(MAY_1, "rewritten");
+        let (p, b) = (w.lib().join("2024/05/01/a_modified.jpg"), new.clone());
+        DURING.set(Some((
+            point,
+            Box::new(move || {
+                fs::write(p, b).unwrap();
+            }),
+        )));
+        let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
+        assert!(DURING.take().is_none(), "the point was reached");
+        assert!(r.failed.is_empty() && r.stopped.is_none(), "{point}: {r:?}");
+        assert_eq!((r.done.len(), w.plains().len()), (1, 1), "{point}");
+        // Before the first copy, there is nothing to keep.
+        let kept = usize::from(i > 0);
+        assert_eq!(r.notes.len(), kept, "{point}: {r:?}");
+        let stored = w.stored(&[&key.key]);
+        assert_eq!(stored.len(), 1 + kept, "{point}");
+        assert!(stored[&r.done[0].1.to_string()].contains(&new), "{point}");
+        w.clean(&o);
+    }
+}
+
+/// VLT-003: an edit in another window that does not know the journal. The new try locks the new values.
+#[test]
+fn an_edit_during_the_lock_gives_a_new_try() {
+    let w = World::new("edit-try");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
     let db = o.db.clone();
     let edit = move || exec(&db, "UPDATE item SET rating = 1");
-    assert_eq!(run("read back", Box::new(edit)).0.kind, Kind::Changed);
-    assert_eq!(w.plains(), good);
-    // A plain file changes: both copies stay, and a note names the file.
-    for (n, point) in ["read back", "verified", "deleting"]
-        .into_iter()
-        .enumerate()
+    DURING.set(Some(("read back", Box::new(edit))));
+    let store = lock_ok(&o, &key, &[id])[0];
+    assert!(DURING.take().is_none(), "the point was reached");
+    let meta = w.vault().read_meta(&key.key, store, &NEVER).unwrap();
+    assert_eq!(meta.rows["item"][0]["rating"], Value::Int(1));
+    assert_eq!(w.stored(&[&key.key]).len(), 1);
+    w.clean(&o);
+}
+
+/// VLT-003: a program writes a file in its place, and it stops between two writes with the file open. It goes on after the
+/// lock. No byte of it is lost: the lock does not start, or this file stays. Controls: a program that only reads the file, and
+/// a program that closed it.
+#[test]
+fn a_file_that_a_program_still_writes_stays() {
+    use std::io::Write;
+    for (i, point) in [
+        "before",
+        "read back",
+        "verified",
+        "deleting",
+        "reader",
+        "closed",
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let p = dir.join("a_modified.jpg");
-        let old = fs::read(&p).unwrap();
-        let time = fs::metadata(&p).unwrap().modified().unwrap();
-        let q = p.clone();
-        let change = move || fs::write(q, b"half of a new fi").unwrap();
-        if point != "deleting" {
-            let (e, notes) = run(point, Box::new(change));
-            assert!(e.text.contains("a_modified.jpg"), "{e:?}");
-            assert!(notes[0].0.contains("a_modified.jpg"), "{notes:?}");
-            assert_eq!(w.plains().len(), good.len());
-        } else {
-            // The other files were deleted, so the lock goes on. The changed file stays.
-            DURING.set(Some((point, Box::new(change))));
-            let r = lock(&o.db, &o.thumbs, &key, &[id], &go());
-            assert_eq!((r.done.len(), r.notes.len()), (1, 1), "{r:?}");
-            assert!(r.notes[0].0.contains("a_modified.jpg"));
-            assert_eq!(w.plains().len(), 2);
-            w.clean(&o);
+        let w = World::new(&format!("writer-{i}"));
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        let p = w.lib().join("2024/05/01/a_modified.jpg");
+        let full = photo(MAY_1, "a slow copy of a new picture");
+        let (one, two) = full.split_at(full.len() / 2);
+        let file = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (q, f, half) = (p.clone(), file.clone(), one.to_vec());
+        let open = move || {
+            // No write now: the times are the ones that the lock knows.
+            f.replace(Some(File::options().append(true).open(&q).unwrap()));
+        };
+        match point {
+            "before" | "closed" => {
+                let mut f = File::create(&p).unwrap();
+                f.write_all(&half).unwrap();
+                if point == "closed" {
+                    f.write_all(two).unwrap();
+                } else {
+                    file.replace(Some(f));
+                }
+            }
+            "reader" => {
+                fs::write(&p, &full).unwrap();
+                file.replace(Some(File::open(&p).unwrap()));
+            }
+            point => {
+                fs::write(&p, &half).unwrap();
+                DURING.set(Some((point, Box::new(open))));
+            }
         }
-        assert_eq!(fs::read(&p).unwrap(), b"half of a new fi", "{point}");
-        // The store has the old bytes.
-        let stored = w.stored(&[&key.key]);
-        assert_eq!(stored.len(), kept + n + 1);
-        assert!(stored.values().all(|f| f.contains(&old)));
-        fs::write(&p, &old).unwrap();
-        File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(time)
-            .unwrap();
+        let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
+        assert!(DURING.take().is_none(), "the point was reached");
+        if ["reader", "closed"].contains(&point) {
+            assert_eq!((r.done.len(), w.plains().len()), (1, 1), "{point}: {r:?}");
+            let stored = w.stored(&[&key.key]);
+            assert!(stored[&r.done[0].1.to_string()].contains(&full), "{point}");
+            w.clean(&o);
+            continue;
+        }
+        let mut f = file.take().unwrap();
+        f.write_all(two).unwrap();
+        drop(f);
+        assert_eq!(fs::read(&p).unwrap(), full, "{point}: {r:?}");
+        if point == "deleting" {
+            // The other files are in the store. This one stays with a message.
+            assert_eq!((r.done.len(), w.plains().len()), (1, 2), "{r:?}");
+            assert!(r.notes[0].0.contains("a_modified.jpg"), "{r:?}");
+        } else {
+            assert_eq!(r.failed[0].1.kind, Kind::Changed, "{point}: {r:?}");
+            assert!(r.failed[0].1.text.contains("a_modified.jpg"), "{point}");
+            assert_eq!(w.plains().len(), 5, "{point}");
+            lock_ok(&o, &key, &[id]);
+        }
+        w.clean(&o);
     }
+}
+
+/// VLT-001: no helper gives an answer about a changed RAW photo, and then the lock stops for another reason. The photo keeps
+/// its RAW mark, and the next scan reads the file. The control: the scan with no helper takes nothing.
+#[test]
+fn a_file_that_no_helper_read_gets_a_new_scan() {
+    let w = World::new("no-answer-stops");
+    let o = w.open();
+    w.import(&o, &[("a.jpg", photo(MAY_1, "one raw"))]);
+    let id = items(&o.db)[0];
+    let key = w.new_lock(&o, PASSWORD);
+    let p = w.lib().join("2024/05/01/a.jpg");
+    let new = photo(MAY_1, "two raw");
+    fs::write(&p, &new).unwrap();
+    let db = w.lib().join(".vernicia/vernicia.db");
+    let state = || strings(&raw(&db), "SELECT format || ' ' || state FROM file");
+    let slot = w.lib().join(".vernicia/vault/slots").join(&key.slot.0);
+    DURING.set(Some((
+        "verified",
+        Box::new(move || fs::remove_file(slot).unwrap()),
+    )));
+    let r = lock(&o.db, &o.thumbs, &NoAnswer, &key, &[id], &go());
+    assert_eq!(r.stopped.unwrap().kind, Kind::SlotGone);
+    let want = [format!("{} ok", crate::import::RAW)];
+    assert_eq!(state(), want);
+    let root = o.db.library_fd().unwrap();
+    let scan = |media: &dyn Media| {
+        let mut all = Vec::new();
+        crate::changed::scan(
+            &o.db,
+            root.as_fd(),
+            media,
+            &NEVER,
+            &Default::default(),
+            |n| all.extend(n),
+        )
+        .unwrap();
+        all
+    };
+    assert!(scan(&NoAnswer).is_empty());
+    let found = scan(&Fake);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file.sha256, super::super::tests::sha256(&new));
+    assert_eq!(state(), want);
+    w.clean(&o);
+}
+
+/// VLT-001: no helper gives an answer about the changed file, or no decoder reads it. The lock takes its bytes.
+#[test]
+fn a_changed_file_that_no_helper_reads_is_locked() {
+    let all: [(&str, &dyn Media); 2] = [("no-answer", &NoAnswer), ("no-decoder", &Fake)];
+    for (name, media) in all {
+        let w = World::new(name);
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        fs::write(w.lib().join("2024/05/01/a.jpg"), b"other bytes").unwrap();
+        let r = lock(&o.db, &o.thumbs, media, &key, &[id], &go());
+        assert_eq!((r.done.len(), r.notes.len()), (1, 0), "{name}: {r:?}");
+        let stored = w.stored(&[&key.key]);
+        assert!(stored[&r.done[0].1.to_string()].contains(&b"other bytes".to_vec()));
+        w.clean(&o);
+    }
+}
+
+/// The lock stops for another reason after it took the changed file. The library has the picture with its new values.
+#[test]
+fn a_lock_that_stops_keeps_the_new_values() {
+    let w = World::new("stops-late");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
+    let p = w.lib().join("2024/05/01/a.jpg");
+    let new = photo(MAY_1, "rewritten");
+    fs::write(&p, &new).unwrap();
+    let slot = w.lib().join(".vernicia/vault/slots").join(&key.slot.0);
+    let lose = move || fs::remove_file(slot).unwrap();
+    DURING.set(Some(("verified", Box::new(lose))));
+    let (e, _) = lock_fails(&o, &key, id);
+    assert_eq!(e.kind, Kind::SlotGone);
+    assert_eq!(fs::read(&p).unwrap(), new);
+    let row = crate::grid::rows(&o.db.reader().unwrap(), &[id]).unwrap();
+    let sha = row[0].file.as_ref().unwrap().sha256;
+    assert_eq!(sha, super::super::tests::sha256(&new));
+    assert!(row[0].changed);
+    w.clean(&o);
+}
+
+/// VLT-002, VLT-003: another program changed the file, and vernicia dies at each step of the lock. No file is lost. After the
+/// recovery and one more lock, no file of vernicia has the old bytes, the new bytes or a thumbnail of them.
+#[test]
+#[cfg(feature = "it")]
+fn a_kill_in_the_lock_of_a_changed_file_leaves_no_old_data() {
+    let first = [("vault-lock-refreshed", At::Library)];
+    for (point, end) in first.into_iter().chain(LOCK_POINTS) {
+        let w = World::new("kill-changed");
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        old_pictures(&o, id);
+        assert!(scan(&w).contains("thumbnail"), "control");
+        let new = photo(MAY_1, "rewritten");
+        fs::write(w.lib().join("2024/05/01/a.jpg"), &new).unwrap();
+        drop(o);
+        w.killed(&format!("lock {id}"), point);
+        let copies = |t: &str| {
+            let (lib, store) = w.count(&[&key.key]).get(&new).copied().unwrap_or_default();
+            assert!(lib + store >= 1, "{point} {t}: {lib} {store}");
+            (lib, store)
+        };
+        copies("after the kill");
+        let text = w.done("recover");
+        assert!(text.contains("notes: []"), "{point}: {text}");
+        let want = if end == At::Library { (1, 0) } else { (0, 1) };
+        assert_eq!(copies("after the recovery"), want, "{point}");
+        let o = w.open();
+        if end == At::Library {
+            lock_ok(&o, &key, &[id]);
+        }
+        assert_eq!(copies("at the end"), (0, 1), "{point}");
+        assert_eq!(scan(&w), BTreeSet::from(["hash"]), "{point}");
+        assert_eq!(previews_left(&w), 0, "{point}");
+        w.clean(&o);
+    }
+}
+
+/// Puts the thumbnail and the stored preview of each version of `item` into the cache.
+fn old_pictures(o: &Open, item: i64) {
+    let c = o.db.reader().unwrap();
+    let space = thumbs::namespace(o.db.library(), &o.db.library_id().unwrap());
+    for f in rows::version_files(&c, item).unwrap() {
+        let key = thumbs::library_key(&space, &f.sha256);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let source = Source::Path {
+            path: o.db.library().join(&f.rel_path),
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+        };
+        let _h = o
+            .thumbs
+            .request(key, source, Class::VisibleThumbnail, move |r| {
+                tx.send(r.is_ok()).unwrap();
+            });
+        assert!(rx.recv().unwrap());
+        let p = o.thumbs.previews();
+        assert!(p.put(&key, 2560, b"\xff\xd8\xff\xd9", p.purges()).unwrap());
+    }
+}
+
+/// The count of the stored previews.
+fn previews_left(w: &World) -> usize {
+    let edges = names_below(&w.root.join("cache/previews")).into_iter();
+    edges.map(|d| fs::read_dir(d).unwrap().count()).sum()
 }
 
 /// The files in the folders of `dir`.
@@ -1288,6 +1657,34 @@ fn names_below(dir: &Path) -> Vec<PathBuf> {
         .filter(|d| d.is_dir())
         .flat_map(sub)
         .collect()
+}
+
+/// VLT-003: a file of the store has other bytes before the read back. The lock stops, and each plain file stays.
+#[test]
+fn a_copy_that_changes_before_the_read_back_stops_the_lock() {
+    let w = World::new("read-back");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
+    let good = w.plains();
+    for part in ["0", "m", "t"] {
+        let v = w.lib().join(".vernicia/vault");
+        let change = move || {
+            let mut all = names_below(&v).into_iter();
+            let p = all.find(|p| p.extension().is_some_and(|e| e == part));
+            let p = p.unwrap();
+            let mut b = fs::read(&p).unwrap();
+            *b.last_mut().unwrap() ^= 1;
+            fs::write(&p, b).unwrap();
+        };
+        DURING.set(Some(("in the store", Box::new(change))));
+        let (e, _) = lock_fails(&o, &key, id);
+        assert!(DURING.take().is_none(), "the point was reached");
+        assert_eq!(e.kind, Kind::Damaged, "{part}");
+        assert_eq!(w.plains(), good, "{part}");
+        w.clean(&o);
+    }
+    lock_ok(&o, &key, &[id]);
 }
 
 /// A second holder of the lock of the import or of the trash, and a stop by the owner.
@@ -1311,14 +1708,14 @@ fn a_running_import_and_a_stop_keep_the_items() {
     }
     let stop = go();
     stop.after_entry.store(true, Ordering::Relaxed);
-    let r = lock(&o.db, &o.thumbs, &key, &[id, z], &stop);
+    let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id, z], &stop);
     assert_eq!(
         (r.done.len(), r.stopped.unwrap().kind),
         (0, Kind::Cancelled)
     );
     let stop = go();
     stop.now.store(true, Ordering::Relaxed);
-    let r = lock(&o.db, &o.thumbs, &key, &[id, z], &stop);
+    let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id, z], &stop);
     assert_eq!(
         (r.done.len(), r.stopped.unwrap().kind),
         (0, Kind::Cancelled)
@@ -1357,7 +1754,10 @@ fn an_edit_or_the_trash_during_a_lock_is_refused() {
     let trashed =
         |r: crate::item::Moved| (r.failed.first().map(|f| f.1.clone()), w.plains() == before);
     let refused = (Some("This picture is in use. Try again.".to_owned()), true);
-    assert_eq!(trashed(crate::item::trash(&o.db, &[id]).unwrap()), refused);
+    assert_eq!(
+        trashed(crate::trash::trash(&o.db, &crate::trash::Desk::none(), &[id]).unwrap()),
+        refused
+    );
     // An import could add a version to the item.
     let r = w.import(&o, &[("new.jpg", photo(MAY_1 + 70, "new"))]);
     assert!(r.stopped.unwrap().contains("did not end its last work"));
@@ -1367,10 +1767,10 @@ fn an_edit_or_the_trash_during_a_lock_is_refused() {
         &format!("UPDATE item SET trashed_at = 5 WHERE id = {id}"),
     );
     assert_eq!(
-        trashed(crate::item::restore(&o.db, &[id]).unwrap()),
+        trashed(crate::trash::restore(&o.db, &crate::trash::Desk::none(), &[id]).unwrap()),
         refused
     );
-    let _ = crate::item::finish_trash(&o.db).unwrap();
+    let _ = crate::trash::refresh(&o.db, &crate::trash::Desk::none()).unwrap();
     assert_eq!(w.plains(), before);
     exec(
         &o.db,
@@ -1379,7 +1779,7 @@ fn an_edit_or_the_trash_during_a_lock_is_refused() {
     exec(&o.db, "DELETE FROM vault_op");
     edit(id).unwrap();
     assert_eq!(
-        trashed(crate::item::trash(&o.db, &[id]).unwrap()),
+        trashed(crate::trash::trash(&o.db, &crate::trash::Desk::none(), &[id]).unwrap()),
         (None, false),
         "control"
     );
@@ -1532,7 +1932,14 @@ fn an_unclear_sidecar_stays() {
         "INSERT INTO sidecar (rel_path) VALUES (CAST('2024/05/01/p.jpg.xmp' AS BLOB))",
     );
     let key = w.new_lock(&o, PASSWORD);
-    let r = lock(&o.db, &o.thumbs, &key, &[item(&o.db, "p.jpg")], &go());
+    let r = lock(
+        &o.db,
+        &o.thumbs,
+        &Fake,
+        &key,
+        &[item(&o.db, "p.jpg")],
+        &go(),
+    );
     assert_eq!(number(&o.db, "SELECT count(*) FROM sidecar"), 0);
     let names: Vec<_> = r
         .notes
@@ -1546,7 +1953,14 @@ fn an_unclear_sidecar_stays() {
     // The other picture: `p.xmp` is clear now. A sidecar above the limit stays.
     let big = File::create(dir.join("p.png.xmp")).unwrap();
     big.set_len(SIDECAR_MAX + 1).unwrap();
-    let r = lock(&o.db, &o.thumbs, &key, &[item(&o.db, "p.png")], &go());
+    let r = lock(
+        &o.db,
+        &o.thumbs,
+        &Fake,
+        &key,
+        &[item(&o.db, "p.png")],
+        &go(),
+    );
     assert_eq!((r.done.len(), r.notes.len()), (1, 1), "{r:?}");
     assert!(r.notes[0].0.contains("p.png.xmp"));
     assert!(!dir.join("p.xmp").exists());
@@ -2024,7 +2438,14 @@ fn an_unknown_state_keeps_the_row() {
         "{}",
         e.text
     );
-    let r = lock(&o.db, &o.thumbs, &key, &[item(&o.db, "z.jpg")], &go());
+    let r = lock(
+        &o.db,
+        &o.thumbs,
+        &Fake,
+        &key,
+        &[item(&o.db, "z.jpg")],
+        &go(),
+    );
     assert!(r.done.is_empty() && r.failed.is_empty());
     assert_eq!(r.stopped.unwrap().text, e.text);
     assert_eq!(number(&o.db, "SELECT count(*) FROM vault_op"), 1);
@@ -2116,7 +2537,7 @@ fn full_disk_child(w: &World) {
             let room = st.f_bavail * st.f_frsize;
             fs::write(&fill, vec![0; room.saturating_sub(free) as usize]).unwrap();
             let (done, failed) = if work == "lock" {
-                let r = lock(&o.db, &o.thumbs, &key, &place, &go());
+                let r = lock(&o.db, &o.thumbs, &Fake, &key, &place, &go());
                 (
                     r.done.len(),
                     r.failed.len() + usize::from(r.stopped.is_some()),
@@ -2201,6 +2622,50 @@ fn a_failed_delete_of_the_thumbnails_waits() {
     assert_eq!((w.plains().len(), items(&o.db).len()), (1, 1));
 }
 
+/// VLT-002: a lock deletes the stored previews of all versions of the picture, also the mark of a failed one. Control: the
+/// preview of the other picture stays.
+#[test]
+fn a_lock_deletes_the_stored_previews() {
+    let w = World::new("previews");
+    let o = w.open();
+    let id = rich(&w, &o);
+    let key = w.new_lock(&o, PASSWORD);
+    let library = o.db.library_id().unwrap();
+    o.thumbs.set_place(Place::new(o.db.library(), &library));
+    let space = thumbs::namespace(o.db.library(), &library);
+    let files = rows::version_files(&o.db.reader().unwrap(), id).unwrap();
+    let locked = files.iter().map(|f| thumbs::library_key(&space, &f.sha256));
+    let other = thumbs::library_key(&space, &[9; 32]);
+    let previews = o.thumbs.previews();
+    for (i, k) in locked.chain([other]).enumerate() {
+        let jpeg: &[u8] = if i == 1 { b"" } else { b"\xff\xd8\xff\xd9" };
+        assert!(previews.put(&k, 2560, jpeg, previews.purges()).unwrap());
+    }
+    let edges = || names_below(&w.root.join("cache/previews")).into_iter();
+    let count = || {
+        edges()
+            .map(|d| fs::read_dir(d).unwrap().count())
+            .sum::<usize>()
+    };
+    assert_eq!(count(), files.len() + 1);
+    assert!(files.len() > 1, "a picture with versions");
+    // A link in place of the folder: the lock stops before the first delete and names the folder.
+    let (folder, away) = (w.root.join("cache/previews"), w.root.join("away"));
+    let before = w.plains();
+    fs::rename(&folder, &away).unwrap();
+    symlink(&away, &folder).unwrap();
+    let (e, _) = lock_fails(&o, &key, id);
+    assert!(e.text.contains(folder.to_str().unwrap()), "{}", e.text);
+    assert!(!e.text.contains("windows"), "{}", e.text);
+    assert_eq!(w.plains(), before);
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&away, &folder).unwrap();
+    w.clean(&o);
+    lock_ok(&o, &key, &[id]);
+    assert!(previews.get(&other).is_some());
+    assert_eq!(count(), 1);
+}
+
 /// The log of each error of these tests has no name, path, text or hash of a picture. The kill tests check the log of
 /// each of their processes. Controls: the scan finds a mark, and the log has the lines of the module.
 #[test]
@@ -2209,7 +2674,9 @@ fn the_log_names_no_picture() {
     assert!(found.is_err(), "control");
     let mut lines = 0;
     for name in [
-        "a_changed_or_missing_plain_file_stops_the_lock",
+        "a_missing_plain_file_stops_the_lock",
+        "a_change_during_the_lock_gives_a_new_try",
+        "a_lock_that_stops_keeps_the_new_values",
         "items_that_cannot_move_change_nothing",
         "a_lost_slot_file_stops_the_lock",
         "a_running_import_and_a_stop_keep_the_items",
@@ -2356,11 +2823,14 @@ fn a_second_process_waits_or_stops() {
         if is_lock {
             let id = item(&o.db, "a.jpg");
             assert_eq!(edit(id, 1), Err(db::Kind::Busy), "{work}");
-            assert!(crate::item::trash(&o.db, &[id]).is_err(), "{work}");
+            assert!(
+                crate::trash::trash(&o.db, &crate::trash::Desk::none(), &[id]).is_err(),
+                "{work}"
+            );
         }
         if *work == "import" {
             // The full wait of a lock, one time.
-            let r = lock(&o.db, &o.thumbs, &key, &[z], &go());
+            let r = lock(&o.db, &o.thumbs, &Fake, &key, &[z], &go());
             assert_eq!((r.done.len(), r.stopped.unwrap().kind), (0, Kind::Busy));
         } else {
             let e = Work::open(&o.db, &o.thumbs, Duration::ZERO)
@@ -2478,6 +2948,16 @@ fn a_delete_needs_a_good_copy_and_an_unchanged_file() {
     assert!(journal().is_none());
     fs::write(&store, &good).unwrap();
     assert!(journal().is_some(), "control");
+    // A good copy of another file is no proof.
+    let b = Blob {
+        id: StoreId::random().unwrap(),
+        part: Part::File(0),
+    };
+    let another = v.encrypt(&key, b, &b"another file"[..], &NEVER).unwrap();
+    let another = v.place(another).unwrap();
+    let seen = v.checked(&key, &another, &NEVER).unwrap();
+    let e = Copied::read_back(&another, seen, state()).err();
+    assert_eq!(e.unwrap().kind, Kind::Damaged);
     // The copy goes away after the proof.
     let p = proof().unwrap();
     fs::rename(&store, w.root.join("copy")).unwrap();
@@ -2750,6 +3230,93 @@ fn the_recovery_keeps_only_a_changed_file() {
     }
 }
 
+/// VLT-003: another program changes a file, and the lock or the recovery ends with the picture in the store. The program
+/// stops before the user saw the message: each next start gives it again, until [`told`]. Then the path is in no file of
+/// the database.
+#[test]
+#[cfg(feature = "it")]
+fn a_message_about_a_changed_file_waits_for_the_user() {
+    let deleted = "vault-plain-deleted#1";
+    for (work, first, second) in [
+        ("lock", deleted, "vault-lock-rows"),
+        ("lock", deleted, "vault-lock-end"),
+        ("unlock", "vault-unlock-placed#4", ""),
+        ("no kill", "", ""),
+    ] {
+        let w = World::new("stay");
+        let o = w.open();
+        let id = rich(&w, &o);
+        let key = w.new_lock(&o, PASSWORD);
+        let dir = w.lib().join("2024/05/01");
+        let own = [dir.join("a_modified.jpg"), dir.join("a.jpg")];
+        if work == "no kill" {
+            let p = own[0].clone();
+            let change = move || fs::write(p, b"changed").unwrap();
+            DURING.set(Some(("deleting", Box::new(change))));
+            // The end of the row fails: the message has no row before the end.
+            let on_writer =
+                |q: &'static str| write(&o.db, move |tx| tx.execute_batch(q).map_err(sql));
+            on_writer(
+                "CREATE TEMP TRIGGER full BEFORE DELETE ON main.vault_op \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .unwrap();
+            let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
+            assert_eq!(r.stopped.unwrap().kind, Kind::Waits);
+            assert_eq!(r.notes.len(), 0);
+            assert_eq!(number(&o.db, "SELECT count(*) FROM vault_op"), 1);
+            assert_eq!(number(&o.db, "SELECT count(*) FROM vault_stay"), 0);
+            on_writer("DROP TRIGGER temp.full").unwrap();
+            drop(o);
+        } else {
+            let arg = match work {
+                "lock" => id.to_string(),
+                _ => lock_ok(&o, &key, &[id])[0].to_string(),
+            };
+            drop(o);
+            w.killed(&format!("{work} {arg}"), first);
+            fs::write(own.iter().find(|p| p.exists()).unwrap(), b"changed").unwrap();
+            if !second.is_empty() {
+                w.killed("recover", second);
+            }
+        }
+        let path = own.iter().find(|p| p.exists()).unwrap();
+        let rel = path.strip_prefix(w.lib()).unwrap();
+        let in_database = || {
+            let files =
+                ["vernicia.db", "vernicia.db-wal"].map(|n| w.lib().join(".vernicia").join(n));
+            let all = files.map(|p| fs::read(p).unwrap_or_default()).concat();
+            let rel = rel.as_os_str().as_bytes();
+            all.windows(rel.len()).any(|b| b == rel)
+        };
+        let vault = w.lib().join(".vernicia/vault");
+        let away = w.root.join("away");
+        // The message does not need the store.
+        for store in [true, false] {
+            if !store {
+                fs::rename(&vault, &away).unwrap();
+            }
+            let o = w.open();
+            let notes = recover(&o.db, &o.thumbs, &NEVER).unwrap();
+            if !store {
+                fs::rename(&away, &vault).unwrap();
+            }
+            assert_eq!(notes.len(), 1, "{work} {second} {store}");
+            assert!(notes[0].0.starts_with(&name(rel)), "{}", notes[0].0);
+            assert!(notes[0].0.contains("still readable"));
+            assert_eq!(number(&o.db, "SELECT count(*) FROM vault_op"), 0);
+        }
+        assert!(in_database(), "control");
+        let o = w.open();
+        told(&o.db, staying(&o.db).unwrap()).unwrap();
+        assert_eq!(recover(&o.db, &o.thumbs, &NEVER).unwrap().len(), 0);
+        drop(o);
+        assert!(!in_database(), "{work} {second}");
+        assert_eq!(fs::read(path).unwrap(), b"changed");
+        assert_eq!(w.stored(&[&key.key]).len(), 1);
+    }
+}
+
 /// The window closes during the recovery: it ends with the row, before a file changes. The next one ends the lock.
 #[test]
 #[cfg(feature = "it")]
@@ -2935,7 +3502,7 @@ fn a_hard_link_gives_a_note() {
     let key = w.new_lock(&o, PASSWORD);
     let other = w.root.join("other.jpg");
     fs::hard_link(w.lib().join("2024/05/01/a.jpg"), &other).unwrap();
-    let r = lock(&o.db, &o.thumbs, &key, &[id], &go());
+    let r = lock(&o.db, &o.thumbs, &Fake, &key, &[id], &go());
     assert_eq!((r.done.len(), r.notes.len()), (1, 1));
     assert!(r.notes[0].0.starts_with("2024/05/01/a.jpg: ") && r.notes[0].0.contains("hard link"));
     assert_eq!(fs::read(other).unwrap(), photo(MAY_1, "original"));
@@ -3192,18 +3759,15 @@ fn a_lock_with_no_plain_file_left_ends_after_a_change_of_the_slot_files() {
         }
         let text =
             "Open the lock and check the picture. When no password opens it, use the recovery key.";
-        assert!(
-            notes[0]
-                .0
-                .starts_with("2024/05/01/a.jpg: this picture is locked")
-        );
-        assert!(notes[0].0.ends_with(text), "{}", notes[0].0);
+        let locked = &notes.last().unwrap().0;
+        assert!(locked.starts_with("2024/05/01/a.jpg: this picture is locked"));
+        assert!(locked.ends_with(text), "{locked}");
         assert_eq!(items(&o.db).len(), 1, "{case}");
         assert_eq!(w.stored(&[&key.key]).len(), 1, "{case}");
         assert_eq!(notes.len(), if case == "changed" { 2 } else { 1 });
         if case == "changed" {
             assert!(
-                notes[1]
+                notes[0]
                     .0
                     .starts_with("2024/05/01/a.jpg: another program changed")
             );
@@ -3369,6 +3933,14 @@ fn a_temp_file_stays_when_the_store_is_gone() {
     fs::rename(&away, &store).unwrap();
     assert!(recover(&o.db, &o.thumbs, &NEVER).unwrap().is_empty());
     assert!(!temp.exists());
+    // The same with no row of the journal.
+    assert_eq!(number(&o.db, "SELECT count(*) FROM vault_op"), 0);
+    fs::rename(&store, &away).unwrap();
+    assert!(recover(&o.db, &o.thumbs, &NEVER).unwrap().is_empty());
+    fs::write(&temp, b"plain").unwrap();
+    let notes = recover(&o.db, &o.thumbs, &NEVER).unwrap();
+    assert!(notes[0].0.contains(": vault-1. Copy"), "{notes:?}");
+    assert!(temp.exists());
 }
 
 /// While the lock waited, the picture went into the trash, or a new picture made one of its sidecars unclear: nothing
@@ -3404,6 +3976,47 @@ fn a_row_that_does_not_fit_its_item_deletes_nothing() {
     }
 }
 
+/// VLT-041: the owner moves the folder of the store away, and the next lock makes a new store. Later, the old store comes
+/// back with its picture. No file of a store has the public key of its lock.
+#[test]
+fn a_store_that_moved_away_comes_back() {
+    let w = World::new("new-start");
+    let o = w.open();
+    let first = rich(&w, &o);
+    let second = items(&o.db).into_iter().find(|i| *i != first).unwrap();
+    let key = w.new_lock(&o, PASSWORD);
+    lock_ok(&o, &key, &[first]);
+    let vault = w.lib().join(".vernicia/vault");
+    let [old, new] = ["old", "new"].map(|n| w.root.join(n));
+    let before = locked_view::files_below(&vault);
+    drop(o);
+    fs::rename(&vault, &old).unwrap();
+
+    let o = w.open();
+    assert_eq!(recover(&o.db, &o.thumbs, &NEVER).unwrap().len(), 0);
+    let other = w.new_lock(&o, "the second password");
+    lock_ok(&o, &other, &[second]);
+    assert_eq!(w.stored(&[&key.key, &other.key]).len(), 1);
+    drop(o);
+    fs::rename(&vault, &new).unwrap();
+    fs::rename(&old, &vault).unwrap();
+    let o = w.open();
+    assert_eq!(recover(&o.db, &o.thumbs, &NEVER).unwrap().len(), 0);
+    assert!(locked_view::files_below(&vault) == before);
+    unlock_ok(&o, &w.opened(PASSWORD), &w.vault().ids().unwrap());
+    assert_eq!(items(&o.db).len(), 1);
+
+    let public = key.key.public().to_string();
+    assert!(
+        public.starts_with("age1pq") && public.len() > 1000,
+        "control"
+    );
+    for b in before.values() {
+        let (parts, _) = public.as_bytes().as_chunks::<40>();
+        assert!(!parts.iter().any(|p| b.windows(40).any(|b| b == p)));
+    }
+}
+
 /// Each table of the schema goes into the metadata file, or it is in this list with a reason.
 fn all_tables(o: &Open) {
     let c = o.db.reader().unwrap();
@@ -3418,11 +4031,15 @@ fn all_tables(o: &Open) {
     // frames. The rows of an import do not come back. The others are of the locked pictures themselves.
     let no = [
         "burst",
+        "import_group",
+        "import_group_item",
         "import_job",
         "import_op",
         "vault_op",
         "vault_op_file",
         "vault_clean",
+        "vault_stay",
+        "trash_file",
     ];
     let mut left: BTreeSet<_> = all
         .filter(|n| {
@@ -3494,7 +4111,7 @@ fn random_child(w: &World, seed: u64) {
         match r.next(8) {
             0..=3 if !ids.is_empty() => {
                 let some: Vec<_> = (0..1 + r.next(4)).map(|_| ids[r.next(ids.len())]).collect();
-                let m = lock(&o.db, &o.thumbs, key, &some, &go());
+                let m = lock(&o.db, &o.thumbs, &Fake, key, &some, &go());
                 println!("lock: {} done", m.done.len());
                 assert!(m.stopped.is_none() && m.failed.is_empty(), "{m:?}");
             }
@@ -3521,7 +4138,8 @@ fn random_child(w: &World, seed: u64) {
                 let n = r.next(1 << 30);
                 let (name, bytes) = new_photo(n);
                 let src = w.root.join("src");
-                fs::create_dir(src.join(n.to_string())).unwrap();
+                // A kill can come in `World::import` before it makes the source folder again.
+                fs::create_dir_all(src.join(n.to_string())).unwrap();
                 fs::write(src.join(&name), bytes).unwrap();
                 // The parent counts the picture from the line `import`. After a kill before this line, the source is
                 // there, or the library has the picture.
@@ -3587,6 +4205,8 @@ fn facts(w: &World, o: &Open, keys: &[&Key]) -> BTreeMap<Vec<u8>, Vec<String>> {
                 row.retain(|n, _| {
                     n != "id" && n != "rel_path" && n != "burst_frame" && !n.ends_with("_id")
                 });
+                // An unlock clears the dots.
+                row.retain(|n, _| n != "unseen" && n != "changed");
                 if table != "ai_state" {
                     text.push(format!("{table}: {row:?}"));
                 }

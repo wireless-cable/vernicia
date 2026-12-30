@@ -1,32 +1,76 @@
 /* The look of vernicia. Each colour has a name here. Widgets use the classes below, never inline style.
    Sizes are in em, so they follow the system text size (UI-005). Do not set a font size. */
 
-@define-color vernicia_status_bg @headerbar_bg_color;
-@define-color vernicia_error_bg @error_bg_color;
-@define-color vernicia_error_fg @error_fg_color;
-@define-color vernicia_locked_bg @warning_bg_color;
-@define-color vernicia_locked_fg @warning_fg_color;
+:root {
+  --vernicia-status-bg: var(--headerbar-bg-color);
+  --vernicia-error-bg: var(--error-bg-color);
+  --vernicia-error-fg: var(--error-fg-color);
+  --vernicia-locked-bg: var(--warning-bg-color);
+  --vernicia-locked-fg: var(--warning-fg-color);
+  --vernicia-placeholder-bg: rgb(from var(--view-fg-color) r g b / calc(alpha * 0.08));
+  --vernicia-full-bg: rgb(0 0 0);
+  --vernicia-full-fg: rgb(255 255 255);
+  --vernicia-control-bg: rgb(0 0 0 / 70%);
+  --vernicia-control-hover-bg: rgb(60 60 60 / 80%);
+  --vernicia-control-edge: rgb(255 255 255 / 25%);
+  --vernicia-mark-bg: rgb(from var(--window-bg-color) r g b / calc(alpha * 0.8));
+}
 
 .status-line {
-  background-color: @vernicia_status_bg;
+  background-color: var(--vernicia-status-bg);
   padding: 0.5em 1em;
   border-spacing: 1em;
 }
 
+.status-bar {
+  min-height: 1.8em;
+  padding: 0.2em 1em;
+}
+
+/* The button is not higher than the bar. */
+.work > button {
+  min-height: 1.8em;
+  padding: 0 0.6em;
+  font-weight: normal;
+}
+
+.work spinner,
+.work-ring {
+  color: var(--accent-color);
+  min-width: 1.1em;
+  min-height: 1.1em;
+}
+
+.work-list > contents {
+  padding: 0.4em 1em;
+}
+
+.work-row {
+  min-width: 23em;
+  padding: 0.7em 0;
+}
+
+.work-row:not(:first-child) {
+  border-top: 1px solid var(--border-color);
+}
+
 .error-line {
-  background-color: @vernicia_error_bg;
-  color: @vernicia_error_fg;
+  background-color: var(--vernicia-error-bg);
+  color: var(--vernicia-error-fg);
   padding: 0.5em 1em;
   border-spacing: 1em;
+}
+
+/* The settings of the view below the main bar. */
+.view-settings {
+  background-color: var(--vernicia-status-bg);
+  padding: 0.5em 1em;
 }
 
 /* The library grid. The picture draws its `color` when it has no thumbnail. src/thumb.rs sets the size of a cell and the
    gap between the pictures: at most scales of the display, only a size in steps of 4 pixels gives equal gaps. */
-@define-color vernicia_placeholder_bg alpha(@view_fg_color, 0.08);
-@define-color vernicia_mark_bg alpha(@window_bg_color, 0.8);
-
 .grid-thumb {
-  color: @vernicia_placeholder_bg;
+  color: var(--vernicia-placeholder-bg);
 }
 
 /* The full date next to the ruler during its drag. */
@@ -39,20 +83,204 @@
 
 /* The colors of the date ruler. */
 .grid-ruler-accent {
-  color: @accent_color;
+  color: var(--accent-color);
 }
 
 .grid-ruler-block {
-  color: @accent_bg_color;
+  color: var(--accent-bg-color);
 }
 
 .grid-ruler-block-text {
-  color: @accent_fg_color;
+  color: var(--accent-fg-color);
 }
 
 /* The background of the page of the viewer. */
 .viewer-motion {
-  color: @window_bg_color;
+  color: var(--window-bg-color);
+}
+
+/* A slider for a scale (slider.rs). It is not higher than the bar of the window. */
+.scale-slider > scale {
+  min-width: 11em;
+  min-height: 0.25em;
+  padding: 0.3em 0.7em 0;
+}
+
+.scale-slider > scale > trough {
+  min-height: 0.25em;
+}
+
+.scale-slider > scale > trough > slider {
+  min-width: 0.85em;
+  min-height: 0.85em;
+  margin: -0.3em -0.45em;
+  border-radius: 50%;
+  transform: none;
+}
+
+.scale-slider > scale > marks.bottom {
+  margin-top: 0.35em;
+}
+
+.scale-slider > scale > marks indicator {
+  min-height: 0.35em;
+  min-width: 0.12em;
+}
+
+/* The neutral picture of a video in the viewer. */
+.viewer-video {
+  -gtk-icon-size: 6em;
+  background-color: var(--vernicia-placeholder-bg);
+  border-radius: 0.5em;
+  padding: 4em 8em;
+}
+
+/* The line over the lower edge of the picture in the viewer. */
+.viewer-message {
+  padding: 0.5em 1em;
+  margin: 1em;
+  border-radius: 0.5em;
+}
+
+/* The small pictures over the lower edge of the viewer (strip.rs). */
+.viewer-strip {
+  background-color: var(--vernicia-control-bg);
+  color: var(--vernicia-full-fg);
+  border-radius: 0.7em;
+  border-spacing: 0.15em;
+  margin: 0.7em;
+  padding: 0.3em 0.4em;
+  transition: opacity 200ms;
+}
+
+.viewer-strip > label {
+  font-weight: bold;
+  margin: 0 0.6em;
+}
+
+.viewer-strip > button {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 0.2em;
+  outline-offset: -0.2em;
+}
+
+.viewer-strip > button .grid-thumb {
+  color: rgb(255 255 255 / 15%);
+}
+
+.viewer-strip > button:not(:checked):not(:hover) .grid-thumb {
+  opacity: 0.6;
+}
+
+/* The main picture of the series. */
+.viewer-strip .main-mark {
+  -gtk-icon-size: 0.9em;
+  color: var(--vernicia-full-fg);
+  background-color: var(--vernicia-control-bg);
+  border-radius: 0 0 0 0.3em;
+  padding: 0.1em;
+}
+
+.viewer-strip > button:checked {
+  background-color: var(--vernicia-full-fg);
+}
+
+.viewer-strip > button:focus-visible {
+  outline: 0.2em solid var(--accent-bg-color);
+}
+
+/* The buttons over the picture in the viewer. */
+.viewer-button {
+  margin: 0.7em;
+}
+
+/* The panel shows. */
+.viewer-button:checked {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 60%, transparent);
+}
+
+/* The viewer on the full screen. The colors are the same in the light and in the dark style. */
+.viewer-full {
+  background-color: var(--vernicia-full-bg);
+}
+
+/* What is over the picture there. */
+.fullscreen-control {
+  background-color: var(--vernicia-control-bg);
+  color: var(--vernicia-full-fg);
+  box-shadow: 0 0 0 1px var(--vernicia-control-edge);
+  border-radius: 0.7em;
+  font-weight: bold;
+  padding: 0.65em 1em;
+}
+
+/* As high as a button. */
+label.fullscreen-control {
+  padding-top: 0.95em;
+  padding-bottom: 0.95em;
+}
+
+.fullscreen-place,
+.scale-slider.fullscreen-control,
+button.circular.fullscreen-control {
+  margin: 1.2em;
+}
+
+button.circular.fullscreen-control {
+  border-radius: 50%;
+  padding: 1em;
+  -gtk-icon-size: 1.5em;
+}
+
+button.fullscreen-control:hover {
+  background-color: var(--vernicia-control-hover-bg);
+}
+
+button.fullscreen-control.locked-view-button {
+  background-color: var(--vernicia-locked-bg);
+  color: var(--vernicia-locked-fg);
+}
+
+button.fullscreen-control:focus-visible {
+  outline: 0.2em solid var(--vernicia-full-fg);
+  outline-offset: 0.1em;
+}
+
+.fullscreen-buttons {
+  margin: 1.2em;
+}
+
+/* Below the first row of the controls, so that they do not meet in a narrow window. */
+.fullscreen-locked {
+  margin: 5em 1.2em 1.2em;
+}
+
+.fullscreen-control,
+.fullscreen-buttons,
+.fullscreen-locked {
+  transition: opacity 200ms;
+}
+
+.fullscreen-hidden {
+  opacity: 0;
+}
+
+.fullscreen-line {
+  background-color: var(--vernicia-control-bg);
+  color: var(--vernicia-full-fg);
+}
+
+/* The metadata panel of the viewer. */
+.viewer-panel {
+  background-color: var(--sidebar-bg-color);
+  color: var(--sidebar-fg-color);
+}
+
+.viewer-panel > viewport > box {
+  padding: 1em;
+  border-spacing: 1em;
 }
 
 /* The lines of the dates are under the grid view. The area has the background. */
@@ -73,8 +301,8 @@
 }
 
 .library-grid > child:selected {
-  background-color: @accent_bg_color;
-  outline: 0.2em solid @accent_bg_color;
+  background-color: var(--accent-bg-color);
+  outline: 0.2em solid var(--accent-bg-color);
   outline-offset: -0.2em;
 }
 
@@ -83,27 +311,134 @@
 }
 
 .library-grid > child:focus-visible {
-  outline: 0.2em solid @view_fg_color;
+  outline: 0.2em solid var(--view-fg-color);
   outline-offset: -0.2em;
 }
 
 /* Both states show: the focus line at the edge, and the frame of the selection inside it. */
 .library-grid > child:selected:focus-visible .grid-thumb {
-  outline: 0.2em solid @accent_bg_color;
+  outline: 0.2em solid var(--accent-bg-color);
   outline-offset: -0.4em;
 }
 
+/* The objects with many pictures (src/object.rs), as the cells of the library grid. */
+.object-grid {
+  padding: 0.2em;
+}
+
+.object-grid > flowboxchild {
+  padding: 0;
+  border-radius: 0;
+  transition: none;
+}
+
+.object-grid > flowboxchild:hover,
+.object-grid > flowboxchild:active {
+  background: none;
+}
+
+.object-grid > flowboxchild:hover .grid-thumb {
+  filter: brightness(1.12);
+}
+
+.object-grid > flowboxchild:focus-visible {
+  outline: 0.2em solid var(--view-fg-color);
+  outline-offset: -0.2em;
+}
+
 .grid-marks {
-  background-color: @vernicia_mark_bg;
+  background-color: var(--vernicia-mark-bg);
   border-radius: 0.3em;
   padding: 0.15em;
   margin: 0.45em;
   border-spacing: 0.2em;
 }
 
+/* The name in a cell of the trash with no thumbnail. The length of a video is below its name. */
+.trash-name {
+  margin: 2.4em 0.6em;
+}
+
+.trash-name.video {
+  margin-bottom: 2em;
+}
+
 /* The import dialog. */
 .import-box {
   padding: 1em;
+}
+
+/* The report. The lines of a group are one card, but each line is a row of the list. */
+.import-report {
+  background: none;
+}
+
+.import-report > row {
+  background: none;
+  padding: 0;
+}
+
+.import-group {
+  padding: 0.8em 0.2em 0.5em;
+}
+
+.import-line {
+  background-color: var(--card-bg-color);
+  color: var(--card-fg-color);
+  border-top: 1px solid var(--card-shade-color);
+  padding: 0.6em 0.8em;
+}
+
+/* The folder is half transparent: without a color of its own, its selected text is black in the dark style too. */
+.import-line label > selection {
+  color: var(--card-fg-color);
+}
+
+.import-line.first {
+  border-top: none;
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+.import-line.last {
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+.import-preview {
+  background-color: var(--vernicia-placeholder-bg);
+  border-radius: 0.4em;
+  min-width: 6em;
+  min-height: 4.4em;
+  padding: 0;
+}
+
+.import-preview > overlay {
+  border-radius: 0.4em;
+}
+
+/* A file with no picture has an icon and nothing to open. */
+.import-preview:disabled {
+  filter: none;
+  opacity: 1;
+}
+
+.import-preview:hover,
+.import-preview:focus-visible {
+  outline: 0.2em solid var(--accent-color);
+  outline-offset: 0.05em;
+}
+
+.import-open {
+  border-radius: 0.5em;
+  font-weight: bold;
+  opacity: 0;
+  padding: 0.2em 0.6em;
+}
+
+.import-preview:hover .import-open,
+.import-preview:focus-visible .import-open {
+  opacity: 1;
 }
 
 /* What belongs to a radio button of the recovery page. */
@@ -126,11 +461,19 @@
 
 /* The button at the top of the window while locked pictures show. */
 .locked-view-button {
-  background-color: @vernicia_locked_bg;
-  color: @vernicia_locked_fg;
+  background-color: var(--vernicia-locked-bg);
+  color: var(--vernicia-locked-fg);
   font-weight: bold;
 }
 
 .locked-view-button:hover {
   filter: brightness(1.08);
+}
+
+/* The count of the pictures of a drag. */
+.drag-count {
+  margin: 6px;
+  padding: 2px 8px;
+  border-radius: 9px;
+  font-weight: bold;
 }

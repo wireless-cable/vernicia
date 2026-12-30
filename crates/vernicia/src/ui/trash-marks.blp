@@ -1,0 +1,64 @@
+using Gtk 4.0;
+
+// The texts over a cell of the trash (LIB-051). The picture of the cell has all of them in its accessible name. A name
+// shows only for an entry with no picture: in the middle for a photo, and below the play sign for a video.
+Overlay cell {
+  [overlay]
+  Label photo_name {
+    can-target: false;
+    accessible-role: presentation;
+    halign: center;
+    valign: center;
+    justify: center;
+    wrap: true;
+    wrap-mode: word_char;
+    lines: 4;
+    ellipsize: middle;
+
+    styles [
+      "caption",
+      "trash-name",
+    ]
+  }
+
+  [overlay]
+  Label video_name {
+    can-target: false;
+    accessible-role: presentation;
+    halign: center;
+    valign: end;
+    ellipsize: middle;
+
+    styles [
+      "caption",
+      "trash-name",
+      "video",
+    ]
+  }
+
+  [overlay]
+  Box trouble {
+    can-target: false;
+    accessible-role: presentation;
+    halign: start;
+    valign: start;
+
+    styles [
+      "grid-marks",
+    ]
+
+    Image {
+      icon-name: "dialog-warning-symbolic";
+      accessible-role: presentation;
+    }
+
+    Label trouble_text {
+      accessible-role: presentation;
+      ellipsize: end;
+
+      styles [
+        "caption",
+      ]
+    }
+  }
+}

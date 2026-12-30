@@ -1,11 +1,147 @@
 using Gtk 4.0;
 using Adw 1;
 
-// Placeholder. PAGE_LOOK in src/main.rs gives the title and the icon.
-Adw.StatusPage page {
-  description: _("No events yet.");
+// The Events page (EVT-030). The glue shows the child of `stack` for its level. PAGE_LOOK in src/main.rs gives the title and
+// the icon. src/object.rs draws the objects.
+Box page {
+  orientation: vertical;
 
   accessibility {
     label: _("Events page");
+  }
+
+  // Not at the first level, and not over the viewer.
+  Box bar {
+    visible: false;
+
+    styles [
+      "status-line",
+    ]
+
+    Button back {
+      action-name: "events.back";
+
+      child: Adw.ButtonContent back_content {
+        icon-name: "go-previous-symbolic";
+      };
+    }
+
+    Label title {
+      ellipsize: end;
+
+      styles [
+        "heading",
+      ]
+    }
+
+    Label count {
+      ellipsize: end;
+
+      styles [
+        "dimmed",
+      ]
+    }
+  }
+
+  Stack stack {
+    vexpand: true;
+
+    // The time until the first read of the library.
+    StackPage {
+      name: "loading";
+
+      child: Adw.Bin {};
+    }
+
+    StackPage {
+      name: "empty";
+
+      child: Adw.StatusPage {
+        description: _("No events yet.");
+      };
+    }
+
+    StackPage {
+      name: "events";
+
+      child: ScrolledWindow {
+        hscrollbar-policy: never;
+
+        FlowBox events {
+          valign: start;
+          halign: center;
+          homogeneous: true;
+          max-children-per-line: 1000;
+          selection-mode: none;
+
+          styles [
+            "object-grid",
+          ]
+
+          accessibility {
+            label: _("Events");
+          }
+        }
+      };
+    }
+
+    StackPage {
+      name: "imports";
+
+      child: ScrolledWindow {
+        hscrollbar-policy: never;
+
+        FlowBox imports {
+          valign: start;
+          halign: center;
+          homogeneous: true;
+          max-children-per-line: 1000;
+          selection-mode: none;
+
+          styles [
+            "object-grid",
+          ]
+
+          accessibility {
+            label: _("Imports, the newest first");
+          }
+        }
+      };
+    }
+
+    StackPage {
+      name: "grid";
+
+      child: ScrolledWindow grid_scroll {
+        hscrollbar-policy: never;
+
+        child: $VerniciaGridArea grid_area {
+          grid: GridView grid_view {
+            max-columns: 1;
+            enable-rubberband: true;
+            tab-behavior: item;
+
+            styles [
+              "library-grid",
+            ]
+
+            accessibility {
+              label: _("Photos and videos of the import, newest first");
+            }
+          };
+
+          styles [
+            "view",
+          ]
+        };
+      };
+    }
+
+    // The viewer of the library page comes here while this page shows a picture.
+    StackPage {
+      name: "viewer";
+
+      child: Adw.Bin viewer {};
+    }
   }
 }

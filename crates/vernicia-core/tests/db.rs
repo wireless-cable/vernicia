@@ -126,6 +126,11 @@ const SCHEMA: &[&str] = &[
     "sidecar_outbox",
     "import_job",
     "import_op",
+    "import_group",
+    "import_group_item",
+    "import_group_item_group",
+    "import_group_empty",
+    "import_group_gone",
     "camera",
     "lens",
     "tag",
@@ -177,9 +182,11 @@ const SCHEMA: &[&str] = &[
     "vault_op",
     "vault_op_file",
     "vault_clean",
+    "vault_stay",
+    "trash_file",
 ];
 
-/// UT-LIB-004: a new library gets schema version 6 with each table, index and trigger, and no backup. The control:
+/// UT-LIB-004: a new library gets the newest schema version with each table, index and trigger, and no backup. The control:
 /// the file does not exist before the open.
 #[test]
 fn migration_from_empty() {
@@ -196,12 +203,12 @@ fn migration_from_empty() {
     for n in SCHEMA {
         assert!(names.iter().any(|x| x == n), "{n} is missing");
     }
-    assert_eq!(write(&db, |c| user_version(c).unwrap()), 6);
-    assert_eq!(latest(), 6);
+    assert_eq!(write(&db, |c| user_version(c).unwrap()), 11);
+    assert_eq!(latest(), 11);
     // A second open migrates nothing and makes no backup.
     drop(db);
     let db = open(&lib).expect("open again");
-    assert_eq!(write(&db, |c| user_version(c).unwrap()), 6);
+    assert_eq!(write(&db, |c| user_version(c).unwrap()), 11);
     assert!(!lib.join(DIR).join(db::BACKUP_DIR).exists());
 }
 
@@ -1049,6 +1056,62 @@ fn reader_after_a_folder_swap() {
     assert_eq!(listing(&lib.join(DIR)), before);
 }
 
+/// The path of the library has a symlink, and the folder gets another name while the library is open. The open
+/// connection and a new one work on, and nothing appears at the old name. Then the folder opens at its new name.
+#[test]
+fn a_renamed_library_folder_works_on() {
+    let base = library("renamed");
+    let [real, new, alias] = ["real", "new", "alias"].map(|n| base.join(n));
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let db = open(&alias).expect("open");
+    write(&db, |c| add_item(c, "a.jpg", 0, None));
+    let rows = "SELECT count(*) FROM item";
+    assert_eq!(count(&db.reader().expect("the control reader"), rows), 1);
+    fs::rename(&real, &new).unwrap();
+    write(&db, |c| add_item(c, "b.jpg", 1, None));
+    let r = db.reader().expect("a reader after the rename");
+    assert_eq!(count(&r, rows), 2);
+    assert_eq!(
+        r.path().map(PathBuf::from),
+        Some(new.canonicalize().unwrap().join(DIR).join(FILE))
+    );
+    drop(r);
+    drop(db);
+    assert!(!real.exists());
+    let db = open(&new).expect("open at the new name");
+    assert_eq!(count(&db.reader().unwrap(), rows), 2);
+}
+
+/// A stop leaves rows only in the `-wal`. The next open has them, also through a symlink. The control: the database
+/// file without its `-wal` does not have them.
+#[test]
+fn the_wal_of_a_stop_is_read() {
+    let lib = library("left-wal");
+    let db = open(&lib).expect("open");
+    write(&db, |c| add_item(c, "a.jpg", 0, None));
+    // The files of this moment are the ones that a kill leaves.
+    let after = |name: &str, files: &[&str]| {
+        let to = library(name);
+        fs::create_dir(to.join(DIR)).unwrap();
+        for f in files {
+            fs::copy(lib.join(DIR).join(f), to.join(DIR).join(f)).unwrap();
+        }
+        let alias = to.with_extension("alias");
+        let _ = fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&to, &alias).unwrap();
+        let db = open(&alias).map_err(|e| e.to_string())?;
+        db.reader()
+            .map_err(|e| e.to_string())?
+            .query_row("SELECT count(*) FROM item", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())
+    };
+    let wal = format!("{FILE}-wal");
+    assert!(fs::metadata(lib.join(DIR).join(&wal)).unwrap().len() > 0);
+    assert_eq!(after("left-wal-copy", &[FILE, &wal]), Ok(1));
+    assert_ne!(after("left-wal-none", &[FILE]), Ok(1), "control");
+}
+
 /// S-6: a library folder that other users can write opens. The open logs a warning only.
 #[test]
 fn shared_library_folder_opens() {
@@ -1174,6 +1237,12 @@ fn library_through_a_symlinked_parent() {
     let db = open(&base.join("alias/photos")).expect("open through the symlink");
     assert_eq!(db.path(), base.join("real/photos").join(DIR).join(FILE));
     assert!(base.join("real/photos").join(DIR).join(FILE).exists());
+    // LIB-004: an old library there also gets its backup.
+    v1_library(&base.join("real/old"), 4096, 0);
+    drop(open(&base.join("alias/old")).expect("a migration through the symlink"));
+    let backups = base.join("real/old").join(DIR).join(db::BACKUP_DIR);
+    let b = Connection::open(backups.join("vernicia-v1.db")).unwrap();
+    assert_eq!(user_version(&b).unwrap(), 1);
 }
 
 #[test]
@@ -1888,11 +1957,17 @@ fn columns(c: &Connection) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The values of the columns `of` of each row, one line for each row.
+/// The values of the columns `of` of each row, one line for each row. An import that ended is not there: version 10 deletes its job.
 fn all_rows(c: &Connection, of: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (table, cols) in of {
-        let mut s = c.prepare(&format!("SELECT {cols} FROM {table}")).unwrap();
+        let open = match table.as_str() {
+            "import_job" => "WHERE ended_ts IS NULL",
+            _ => "",
+        };
+        let mut s = c
+            .prepare(&format!("SELECT {cols} FROM {table} {open}"))
+            .unwrap();
         let n = s.column_count();
         let mut q = s.query([]).unwrap();
         while let Some(r) = q.next().unwrap() {
@@ -1959,7 +2034,7 @@ fn v4_library_migrates() {
     let c = raw(&lib);
     assert_eq!(user_version(&c).unwrap(), latest());
     assert_eq!(all_rows(&c, &old), before);
-    for t in ["vault_op", "vault_op_file", "vault_clean"] {
+    for t in ["vault_op", "vault_op_file", "vault_clean", "vault_stay"] {
         assert_eq!(count(&c, &format!("SELECT count(*) FROM {t}")), 0);
     }
     let b = Connection::open(lib.join(DIR).join(db::BACKUP_DIR).join("vernicia-v4.db")).unwrap();
@@ -1975,7 +2050,9 @@ fn migration_6_stops_at_a_row_of_the_journal() {
         drop(open(&lib).expect("open"));
         let c = raw(&lib);
         c.execute_batch(&format!(
-            "DROP TABLE vault_op_file; DROP TABLE vault_op; DROP TABLE vault_clean; {} PRAGMA user_version = 5;",
+            "DROP TRIGGER import_group_gone; DROP TABLE import_group_item; DROP TABLE import_group; \
+             ALTER TABLE import_job DROP COLUMN group_ts; ALTER TABLE import_job DROP COLUMN group_id; \
+             ALTER TABLE item DROP COLUMN burst_fixed; ALTER TABLE item DROP COLUMN unseen; ALTER TABLE item DROP COLUMN changed; DROP TABLE trash_file; DROP TABLE vault_stay; DROP TABLE vault_op_file; DROP TABLE vault_op; DROP TABLE vault_clean; {} PRAGMA user_version = 5;",
             include_str!("../src/db/0005_v5.sql")
         ))
         .unwrap();
@@ -1992,6 +2069,306 @@ fn migration_6_stops_at_a_row_of_the_journal() {
         );
         assert_eq!(count(&c, "SELECT count(*) FROM vault_op"), rows);
     }
+}
+
+/// LIB-004, VLT-003: a version 6 library with an open row in the journal migrates to the newest version. Each value of each
+/// table is the same, and the new table is empty. The backup has version 6 and the same rows. A build
+/// without the store refuses the open row before the migration.
+#[test]
+fn v6_library_migrates() {
+    let lib = library("v6-migration");
+    v3_library(&lib);
+    let mut c = raw(&lib);
+    db::migrate(&mut c, &lib.join(DIR), &MIGRATIONS[..6]).unwrap();
+    c.execute_batch(
+        "INSERT INTO vault_op VALUES (1, 'lock', 1, zeroblob(16), 'verified', NULL); \
+         INSERT INTO vault_op_file VALUES (1, '0', x'61', 5, zeroblob(32), 9, zeroblob(32)); \
+         INSERT INTO vault_clean VALUES (zeroblob(32))",
+    )
+    .unwrap();
+    assert_eq!(user_version(&c).unwrap(), 6);
+    let old = columns(&c);
+    assert!(!old.iter().any(|(t, _)| t == "vault_stay"), "control");
+    let before = all_rows(&c, &old);
+    drop(c);
+    let bytes = fs::read(db_path(&lib)).unwrap();
+    let opened = open(&lib);
+    if !vernicia_core::HAS_VAULT {
+        assert_eq!(opened.err().expect("refused").kind, Kind::NoVault);
+        assert!(fs::read(db_path(&lib)).unwrap() == bytes, "a file changed");
+        let c = raw(&lib);
+        assert_eq!(user_version(&c).unwrap(), 6);
+        assert_eq!(all_rows(&c, &old), before);
+        return;
+    }
+    drop(opened.expect("open"));
+    let c = raw(&lib);
+    assert_eq!(user_version(&c).unwrap(), latest());
+    assert_eq!(all_rows(&c, &old), before);
+    assert_eq!(count(&c, "SELECT count(*) FROM vault_stay"), 0);
+    let b = Connection::open(lib.join(DIR).join(db::BACKUP_DIR).join("vernicia-v6.db")).unwrap();
+    assert_eq!(user_version(&b).unwrap(), 6);
+    assert_eq!(all_rows(&b, &old), before);
+}
+
+/// VIEW-016: each picture that is in the library before version 9 counts as looked at, and its file did not change. The
+/// other values of each table are the same. The control: a row with the value 2 is refused.
+#[test]
+fn v8_library_migrates() {
+    let lib = library("v8-migration");
+    v3_library(&lib);
+    let mut c = raw(&lib);
+    db::migrate(&mut c, &lib.join(DIR), &MIGRATIONS[..8]).unwrap();
+    assert_eq!(user_version(&c).unwrap(), 8);
+    let old = columns(&c);
+    let before = all_rows(&c, &old);
+    let items = count(&c, "SELECT count(*) FROM item");
+    assert!(items > 0, "control");
+    drop(c);
+    drop(open(&lib).expect("open"));
+    let c = raw(&lib);
+    assert_eq!(user_version(&c).unwrap(), latest());
+    assert_eq!(all_rows(&c, &old), before);
+    let clear = "SELECT count(*) FROM item WHERE unseen = 0 AND changed = 0";
+    assert_eq!(count(&c, clear), items);
+    for n in ["unseen", "changed"] {
+        assert!(c.execute(&format!("UPDATE item SET {n} = 2"), []).is_err());
+    }
+}
+
+/// EVT-030: an import from before version 10 has no group, and an open one gets none. The jobs that ended are gone: they have the
+/// time and the source of their import.
+#[test]
+fn v9_library_migrates() {
+    let lib = library("v9-migration");
+    v3_library(&lib);
+    let mut c = raw(&lib);
+    db::migrate(&mut c, &lib.join(DIR), &MIGRATIONS[..9]).unwrap();
+    let old = columns(&c);
+    let before = all_rows(&c, &old);
+    let jobs = |c: &Connection, ended: &str| {
+        count(
+            c,
+            &format!("SELECT count(*) FROM import_job WHERE ended_ts IS {ended}"),
+        )
+    };
+    assert_eq!((jobs(&c, "NULL"), jobs(&c, "NOT NULL")), (1, 1), "control");
+    drop(c);
+    drop(open(&lib).expect("open"));
+    let c = raw(&lib);
+    assert_eq!(user_version(&c).unwrap(), 11);
+    assert_eq!(all_rows(&c, &old), before);
+    assert_eq!((jobs(&c, "NULL"), jobs(&c, "NOT NULL")), (1, 0));
+    let new = "SELECT (SELECT count(*) FROM import_group) + (SELECT count(*) FROM import_group_item) \
+               + (SELECT count(*) FROM import_job WHERE group_ts IS NOT NULL OR group_id IS NOT NULL)";
+    assert_eq!(count(&c, new), 0);
+}
+
+/// LIB-046: version 11 takes the series apart that the old rule by time made of single shots, and an import then leaves their
+/// pictures alone. These series stay: three frames with small gaps, one with the burst tag, one with a number in each frame, one
+/// with a cover of the user, and frames of a Canon camera that are too fast for a hand.
+#[test]
+fn v10_library_migrates() {
+    let lib = library("v10-migration");
+    v3_library(&lib);
+    let mut c = raw(&lib);
+    db::migrate(&mut c, &lib.join(DIR), &MIGRATIONS[..10]).unwrap();
+    c.execute_batch(
+        "INSERT INTO camera (id, make, model) VALUES (901, 'Canon', 'X'), (902, 'Sony', 'Y')",
+    )
+    .unwrap();
+    // (camera, the milliseconds of the frames, the tag, numbers, the frame of the cover, stays)
+    type Set = (i64, &'static [i64], Option<&'static str>, bool, usize, bool);
+    let sets: [Set; 11] = [
+        (902, &[0, 400], None, false, 0, false),
+        (902, &[0, 400, 900], None, false, 0, false),
+        (902, &[0, 400, 899], None, false, 0, true),
+        (902, &[0, 990], Some("TAG"), false, 0, true),
+        (902, &[0, 990], None, true, 0, true),
+        (902, &[0, 990], None, false, 1, true),
+        (901, &[0, 400, 800], None, false, 0, false),
+        (901, &[0, 149, 298], None, false, 0, true),
+        (901, &[0, 150, 298], None, false, 0, false),
+        (901, &[0, 50], None, false, 0, false),
+        (902, &[900, 1300, 1700, 2100], None, false, 0, true),
+    ];
+    for (i, (camera, frames, tag, numbers, cover, _)) in (1..).zip(sets) {
+        let id = |f: usize| 10_000 + i * 100 + f as i64;
+        for (f, ms) in frames.iter().enumerate() {
+            c.execute(
+                "INSERT INTO item (id, kind, capture_ts, date_known, day, camera_id, subsec_ms, seq_no, camera_burst) \
+                 VALUES (?1, 'photo', ?2, 1, 0, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id(f), i * 1000 + ms / 1000, camera, ms % 1000, numbers.then_some(f as i64 + 1), tag],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO burst (id, cover_id) VALUES (?1, ?2)",
+            [500 + i, id(cover)],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE item SET burst_id = ?1 WHERE id BETWEEN ?2 AND ?2 + 99",
+            [500 + i, id(0)],
+        )
+        .unwrap();
+    }
+    // Two real bursts and single shots in one old series: 0 to 400 ms, 1000 ms, and 1900 to 2100 ms.
+    for (f, ms) in [0, 100, 200, 300, 400, 1000, 1900, 2000, 2100]
+        .into_iter()
+        .enumerate()
+    {
+        c.execute(
+            "INSERT INTO item (id, kind, capture_ts, date_known, day, camera_id, subsec_ms) \
+             VALUES (?1, 'photo', ?2, 1, 0, 902, ?3)",
+            [20_000 + f as i64, 90_000 + ms / 1000, ms % 1000],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO burst (id, cover_id) VALUES (600, 20000); UPDATE item SET burst_id = 600 WHERE id >= 20000",
+    )
+    .unwrap();
+    let old = columns(&c);
+    let others = count(&c, "SELECT count(*) FROM item WHERE id < 10000");
+    drop(c);
+    drop(open(&lib).expect("open"));
+    let c = raw(&lib);
+    assert_eq!(user_version(&c).unwrap(), 11);
+    for (i, set) in (1..).zip(sets) {
+        let (from, n) = (10_000 + i * 100, set.1.len() as i64);
+        let state = |what: &str| {
+            let range = format!("id BETWEEN {from} AND {from} + 99");
+            count(
+                &c,
+                &format!("SELECT count(*) FROM item WHERE {range} AND {what}"),
+            )
+        };
+        let (stays, goes) = if set.5 { (n, 0) } else { (0, n) };
+        assert_eq!(state(&format!("burst_id = 500 + {i}")), stays, "{set:?}");
+        assert_eq!(
+            state("burst_id IS NULL AND burst_fixed = 1 AND burst_frame = 0"),
+            goes,
+            "{set:?}"
+        );
+        assert_eq!(
+            state("burst_frame = 0"),
+            if set.5 { 1 } else { n },
+            "{set:?}"
+        );
+    }
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM item WHERE id < 10000 AND burst_fixed = 0"
+        ),
+        others
+    );
+    let sets = "SELECT i.id * 100000 + coalesce(b.cover_id, 0) + i.burst_fixed FROM item i \
+                LEFT JOIN burst b ON b.id = i.burst_id WHERE i.id >= 20000 ORDER BY i.id";
+    let mut s = c.prepare(sets).unwrap();
+    let have: Vec<i64> = s
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let covers = [
+        20_000, 20_000, 20_000, 20_000, 20_000, 1, 20_006, 20_006, 20_006,
+    ];
+    let want: Vec<i64> = (20_000..)
+        .zip(covers)
+        .map(|(i, c)| i * 100_000 + c)
+        .collect();
+    assert_eq!(have, want);
+    assert_eq!(columns(&c).len(), old.len());
+}
+
+/// VLT-007: a build without the store refuses a library with a lock or an unlock that did not end, and changes nothing. A
+/// build with the store opens it. The control: the lists of the clean and of the changed files refuse no library, and
+/// their rows stay.
+#[test]
+fn a_build_without_the_store_refuses_an_unfinished_lock() {
+    let lib = library("no-vault");
+    let run = |sql: &str| {
+        let c = Connection::open(db_path(&lib)).unwrap();
+        c.execute_batch(sql).unwrap();
+    };
+    let rows = || {
+        let c = Connection::open(db_path(&lib)).unwrap();
+        ["vault_op", "vault_op_file", "vault_clean", "vault_stay"].map(|t| {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+    };
+    drop(open(&lib).expect("a new library"));
+    run("INSERT INTO vault_clean VALUES (zeroblob(32)); INSERT INTO vault_stay VALUES (1, X'61')");
+    drop(open(&lib).expect("nothing waits"));
+    assert_eq!(rows(), [0, 0, 1, 1]);
+    for op in [
+        "'lock', 1, 'planned', NULL",
+        "'lock', 1, 'verified', NULL",
+        "'lock', 1, 'deleting', zeroblob(32)",
+        "'unlock', NULL, 'planned', NULL",
+        "'unlock', 1, 'recorded', NULL",
+    ] {
+        run(&format!(
+            "DELETE FROM vault_op; \
+             INSERT INTO vault_op (id, store_id, direction, item_id, step, slots_sha256) \
+             VALUES (1, zeroblob(16), {op}); \
+             INSERT INTO vault_op_file (op_id, part) VALUES (1, 'm')"
+        ));
+        let before = fs::read(db_path(&lib)).unwrap();
+        let kind = open(&lib).err().map(|e| e.kind);
+        if vernicia_core::HAS_VAULT {
+            assert_eq!(kind, None, "{op}");
+        } else {
+            assert_eq!(kind, Some(Kind::NoVault), "{op}");
+            assert_eq!(fs::read(db_path(&lib)).unwrap(), before, "{op}");
+        }
+        assert_eq!(rows(), [1, 1, 1, 1], "{op}");
+    }
+}
+
+/// VLT-007: the row of the lock is only in the `-wal`, first with a second connection and then with none. The refusal
+/// changes neither file. The accepted offer of a rebuild (LIB-048) also gives the refusal and moves no file, because
+/// the database is not damaged.
+#[test]
+fn a_build_without_the_store_refuses_a_lock_in_the_wal() {
+    let lib = library("no-vault-wal");
+    drop(open(&lib).expect("a new library"));
+    let wal = lib.join(DIR).join(format!("{FILE}-wal"));
+    let old = fs::read(db_path(&lib)).unwrap();
+    let c = raw(&lib);
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    c.execute_batch(
+        "INSERT INTO vault_op (id, store_id, direction, item_id, step) \
+         VALUES (1, zeroblob(16), 'lock', 1, 'planned')",
+    )
+    .unwrap();
+    let files = || (fs::read(db_path(&lib)).unwrap(), fs::read(&wal).unwrap());
+    let before = files();
+    assert!(before.0 == old && !before.1.is_empty(), "control");
+    if vernicia_core::HAS_VAULT {
+        drop(open(&lib).expect("a build with the store"));
+        return;
+    }
+    let refused = || {
+        for how in [db::How::Existing, db::How::Rebuild] {
+            let e = Db::open_with(&lib, &state(), how, &|| ()).err();
+            assert_eq!(e.map(|e| e.kind), Some(Kind::NoVault));
+            assert!(files() == before, "a file changed");
+            assert!(!lib.join(DIR).join(db::REBUILD).exists());
+        }
+    };
+    refused();
+    drop(c);
+    refused();
 }
 
 /// VLT-003, B7: the CHECKs of the journal and of the clean list. The controls: the good rows of a lock and of an unlock.
@@ -2081,6 +2458,14 @@ fn the_journal_of_locked_pictures_refuses_bad_rows() {
             c.execute_batch("INSERT INTO vault_clean VALUES (zeroblob(31))")
                 .is_err()
         );
+        let stay = |rel: &str| {
+            c.execute_batch(&format!("INSERT INTO vault_stay (rel_path) VALUES ({rel})"))
+        };
+        stay("x'61'").unwrap();
+        stay("zeroblob(4096)").unwrap();
+        for bad in ["NULL", "x''", "'a'", "zeroblob(4097)"] {
+            assert!(stay(bad).is_err(), "{bad}");
+        }
     });
 }
 
@@ -2342,17 +2727,37 @@ fn free_space_child() {
             .join("vernicia-v1.db")
             .exists()
     );
+    // The library has another path through a bind mount, and a symlink goes to this path. The migration makes its backup.
+    let (mount, link) = (fs_root.join("mount"), fs_root.join("link"));
+    fs::create_dir(&mount).unwrap();
+    std::os::unix::fs::symlink(&mount, &link).unwrap();
+    v1_library(&fs_root.join("old"), 4096, 0);
+    let bind = std::process::Command::new("mount")
+        .arg("--bind")
+        .args([&fs_root.join("old"), &mount])
+        .status();
+    assert!(bind.unwrap().success());
+    let db = open(&link).expect("the library on the bind mount migrates");
+    assert_eq!(db.path(), mount.join(DIR).join(FILE), "control");
+    drop(db);
+    let b = Path::new(DIR).join(db::BACKUP_DIR).join("vernicia-v1.db");
+    let b = Connection::open(fs_root.join("old").join(b)).unwrap();
+    assert_eq!(user_version(&b).unwrap(), 1);
+    drop(b);
     // VLT-010: the work before the first picture lock needs space for the `-wal`. The control: without the large file, it
     // runs.
-    let db = open(&small).expect("open again");
-    let no = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let large = fs_root.join("large");
-    fs::write(&large, vec![1; 20 << 20]).unwrap();
-    let e = db.drop_old_text(&no).expect_err("no space");
-    assert_eq!(e.kind, Kind::Full, "{e}");
-    fs::remove_file(&large).unwrap();
-    assert!(db.drop_old_text(&no).expect("the work"));
-    drop(db);
+    #[cfg(feature = "vault")]
+    {
+        let db = open(&small).expect("open again");
+        let no = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let large = fs_root.join("large");
+        fs::write(&large, vec![1; 20 << 20]).unwrap();
+        let e = db.drop_old_text(&no).expect_err("no space");
+        assert_eq!(e.kind, Kind::Full, "{e}");
+        fs::remove_file(&large).unwrap();
+        assert!(db.drop_old_text(&no).expect("the work"));
+        drop(db);
+    }
     // 24 MiB in use: the backup needs 24 MiB and 64 MiB spare, and the file system has less than 60 MiB free.
     let big = fs_root.join("big");
     v1_library(&big, 4096, 24);
@@ -2379,6 +2784,25 @@ fn free_space_child() {
     // Control: with free space, the same database is damaged.
     fs::remove_dir_all(&big).unwrap();
     assert_eq!(open(&damaged).err().unwrap().kind, Kind::Corrupt);
+    // A library on a read-only mount.
+    let ro = fs_root.join("ro");
+    fs::create_dir(&ro).unwrap();
+    let old = fs_root.join("old");
+    let bytes = fs::read(db_path(&old)).unwrap();
+    for args in [&["--bind"][..], &["-o", "remount,bind,ro"]] {
+        let s = std::process::Command::new("mount")
+            .args(args)
+            .args((args.len() == 1).then_some(&old))
+            .arg(&ro)
+            .status();
+        assert!(s.unwrap().success());
+    }
+    assert!(fs::write(ro.join("x"), b"x").is_err(), "control");
+    let e = open(&ro).err().expect("read-only");
+    assert_eq!(e.kind, Kind::Unsafe);
+    assert!(e.to_string().contains("Read-only file system"), "{e}");
+    assert_eq!(fs::read(db_path(&old)).unwrap(), bytes);
+    drop(open(&old).expect("control"));
     println!("free space child: ok");
 }
 

@@ -1,17 +1,15 @@
-//! One library item: the details of the viewer (VIEW-022), the open of its file for the viewer decode, and the trash
-//! (LIB-012). Each call runs on a worker thread, never on the UI thread.
+//! One library item: the details of the viewer (VIEW-022), the open of its file for the viewer decode, and the files of an
+//! item in the trash of the older versions (LIB-012). Each call runs on a worker thread, never on the UI thread.
 //!
-//! The trash moves each file of an item (each version and each sidecar) to `.vernicia/trash/<item id>/<path>` and sets
-//! `item.trashed_at`. No file is deleted. Each path comes from the database and gets the check of the import (B7).
-//! Each move uses the safe placement of the import (`place_file`): each folder opens below the library folder with no
-//! symlink follow, and a move never replaces a file.
+//! An older version moved each file of an item (each version and each sidecar) to `.vernicia/trash/<item id>/<path>` and set
+//! `item.trashed_at`. [`crate::trash`] does not do this now, but it calls this module for an item with such files. Each path
+//! comes from the database and gets the check of the import (B7). Each move uses the safe placement of the import
+//! (`place_file`): each folder opens below the library folder with no symlink follow, and a move never replaces a file.
 //!
-//! Order: the trash sets `trashed_at` and then moves the files. The restore moves the files and then clears
-//! `trashed_at`. Each file move accepts a file that is already at its target. Thus a crash between two steps leaves an
-//! item that a restore or a second trash puts right, and no file is lost. At the next start, [`finish_trash`]
+//! The restore moves the files and then clears `trashed_at`. Each file move accepts a file that is already at its target. Thus
+//! a crash between two steps leaves an item that the next restore puts right, and no file is lost. [`finish_old`]
 //! undoes a stopped trash and ends a stopped restore: the files of an item with files at both places go back. It
-//! clears the mark of an item with no file in the trash. Each call holds `flock(LOCK_EX)` on `.vernicia/trash`, so two
-//! calls never move the files of one item at the same time.
+//! clears the mark of an item with no file in the trash.
 
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -27,15 +25,46 @@ use vernicia_failpoint::failpoint;
 use crate::db::{Db, Error, Kind, sql};
 use crate::grid::FileRef;
 use crate::import::{
-    db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file, shown, split,
+    RAW, db_rel, delete_source, file_id, open_dirs, open_dotv, open_file, place_file, shown, split,
+    stat_beneath,
 };
 use crate::log::{Level, log};
+use crate::pinned::real_path;
+use crate::work::Count;
 
-/// One version of an item: its number (0 is the original) and its file name.
+/// One version of an item: its number (0 is the original), its file name, and true for a RAW file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Version {
     pub seq: i64,
     pub name: String,
+    pub raw: bool,
+}
+
+/// A picture that the viewer shows (VIEW-032): the item `item` with its current file, or with the file of `version`, the row
+/// id of another version of this item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Pic {
+    pub item: i64,
+    pub version: Option<i64>,
+}
+
+impl From<i64> for Pic {
+    fn from(item: i64) -> Self {
+        Self {
+            item,
+            version: None,
+        }
+    }
+}
+
+/// One picture of a series or one version of a photo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub pic: Pic,
+    /// From the database, as [`Details::name`].
+    pub name: String,
+    /// `None` when the path fails the check (B7).
+    pub file: Option<FileRef>,
 }
 
 /// The values of the metadata panel (VIEW-022). Text values come from the database: the view model shows them only
@@ -43,9 +72,15 @@ pub struct Version {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Details {
     pub id: i64,
+    /// The version that the caller asked for. `None`: the current one.
+    pub version: Option<i64>,
     pub video: bool,
+    /// The length of a video in seconds, cut to a full second. `None` when it is not known.
+    pub seconds: Option<u32>,
     /// The file of the current version, else of the original. `None` when the path fails the check (B7).
     pub file: Option<FileRef>,
+    /// `file` is a RAW file.
+    pub raw: bool,
     pub name: String,
     /// The wall-clock time of the camera in seconds. `None` outside the capture time range of the probe check.
     pub capture_ts: Option<i64>,
@@ -66,6 +101,10 @@ pub struct Details {
     /// Latitude and longitude.
     pub position: Option<(f64, f64)>,
     pub versions: Vec<Version>,
+    /// The pictures of the burst series of the item in the order of their capture, from [`sets`].
+    pub series: Vec<Part>,
+    /// The versions of the item with no RAW file, the original first, from [`sets`].
+    pub edits: Vec<Part>,
 }
 
 /// A text of the database is loaded only up to this many bytes. Each length is in bytes (`CAST AS BLOB`): `length`
@@ -80,12 +119,13 @@ const DETAILS: &str = "SELECT i.kind = 'video', i.capture_ts, i.date_known, \
      i.exposure_time, i.f_number, i.iso, i.focal_length, i.width, i.height, i.lat, i.lon, \
      CASE WHEN length(CAST(f.rel_path AS BLOB)) <= 4096 THEN f.rel_path END, \
      CASE WHEN length(CAST(f.sha256 AS BLOB)) = 32 THEN f.sha256 END, f.size, f.mtime, \
-     CASE WHEN length(CAST(f.name AS BLOB)) <= 1024 THEN f.name END \
+     CASE WHEN length(CAST(f.name AS BLOB)) <= 1024 THEN f.name END, \
+     CASE WHEN i.kind = 'video' THEN CAST(i.duration AS INTEGER) END, f.format = ?2 \
      FROM item i \
      LEFT JOIN camera c ON c.id = i.camera_id \
      LEFT JOIN lens l ON l.id = i.lens_id \
-     LEFT JOIN version v ON v.id = coalesce(i.current_version_id, \
-       (SELECT id FROM version WHERE item_id = i.id AND seq = 0)) \
+     LEFT JOIN version v ON v.id = coalesce(?3, i.current_version_id, \
+       (SELECT id FROM version WHERE item_id = i.id AND seq = 0)) AND (?3 IS NULL OR v.item_id = i.id) \
      LEFT JOIN file f ON f.id = v.file_id \
      WHERE i.id = ?1";
 
@@ -99,30 +139,109 @@ fn within(v: Option<f64>, (lo, hi): (vernicia_proto::Ratio, vernicia_proto::Rati
     v.filter(|v| (ratio(lo)..=ratio(hi)).contains(v))
 }
 
-/// The details of item `id`, `None` when it does not exist.
-pub fn details(conn: &Connection, id: i64) -> Result<Option<Details>, Error> {
-    let d = conn
-        .query_row(DETAILS, [id], |r| {
-            let path: Option<Vec<u8>> = r.get(13)?;
-            let sha: Option<Vec<u8>> = r.get(14)?;
-            let size: Option<i64> = r.get(15)?;
-            let mtime: Option<i64> = r.get(16)?;
-            let file = (|| {
-                Some(FileRef {
-                    rel_path: db_rel(path.as_deref()?)?.to_owned(),
-                    sha256: sha?.try_into().ok()?,
-                    size: u64::try_from(size?).ok()?,
-                    mtime_ns: mtime?,
+/// The file of a row with its path, sha256, size and modification time in the columns from `at`.
+fn file_ref(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<FileRef>> {
+    let path: Option<Vec<u8>> = r.get(at)?;
+    let sha: Option<Vec<u8>> = r.get(at + 1)?;
+    let size: Option<i64> = r.get(at + 2)?;
+    let mtime: Option<i64> = r.get(at + 3)?;
+    Ok((|| {
+        Some(FileRef {
+            rel_path: db_rel(path.as_deref()?)?.to_owned(),
+            sha256: sha?.try_into().ok()?,
+            size: u64::try_from(size?).ok()?,
+            mtime_ns: mtime?,
+        })
+    })())
+}
+
+/// The most pictures of a series or of the versions of one photo that [`sets`] gives.
+const PARTS_MAX: usize = 1000;
+
+/// Fills the series and the versions of `d` (VIEW-032). A set with one picture stays empty.
+pub fn sets(conn: &Connection, d: &mut Details) -> Result<(), Error> {
+    const FILE: &str = "CASE WHEN length(CAST(f.name AS BLOB)) <= 1024 THEN f.name END, \
+         CASE WHEN length(CAST(f.rel_path AS BLOB)) <= 4096 THEN f.rel_path END, \
+         CASE WHEN length(CAST(f.sha256 AS BLOB)) = 32 THEN f.sha256 END, f.size, f.mtime";
+    let read = |query: String| {
+        let mut stmt = conn.prepare(&query).map_err(sql)?;
+        let parts = stmt
+            .query_map([d.id], |r| {
+                Ok(Part {
+                    pic: Pic {
+                        item: r.get(0)?,
+                        version: r.get(1)?,
+                    },
+                    name: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    file: file_ref(r, 3)?,
                 })
-            })();
+            })
+            .map_err(sql)?;
+        let parts = parts.collect::<Result<Vec<_>, _>>().map_err(sql)?;
+        Ok::<_, Error>(if parts.len() > 1 { parts } else { Vec::new() })
+    };
+    let series = read(format!(
+        "SELECT i.id, NULL, {FILE} FROM item i \
+         LEFT JOIN version v ON v.id = coalesce(i.current_version_id, \
+           (SELECT id FROM version WHERE item_id = i.id AND seq = 0)) \
+         LEFT JOIN file f ON f.id = v.file_id \
+         WHERE i.burst_id = (SELECT burst_id FROM item WHERE id = ?1) AND i.trashed_at IS NULL AND i.hidden = 0 \
+         ORDER BY i.capture_ts, coalesce(i.subsec_ms, 0), coalesce(i.seq_no, 0), i.id LIMIT {PARTS_MAX}"
+    ))?;
+    // The current version is the item itself.
+    let edits = read(format!(
+        "SELECT v.item_id, nullif(v.id, coalesce(i.current_version_id, \
+           (SELECT id FROM version WHERE item_id = i.id AND seq = 0))), {FILE} \
+         FROM item i JOIN version v ON v.item_id = i.id JOIN file f ON f.id = v.file_id \
+         WHERE i.id = ?1 AND f.format IS NOT '{RAW}' ORDER BY v.seq LIMIT {PARTS_MAX}"
+    ))?;
+    (d.series, d.edits) = (series, edits);
+    Ok(())
+}
+
+/// VIEW-032: the picture `item` becomes the main picture (the cover) of its series in the place of `cover`. The triggers of the
+/// schema change the marks of the two. No file changes. The call fails, and nothing changes, when the two are not in one series
+/// with this cover, when the new one is hidden or in the trash, and while a lock moves a picture of the series.
+pub fn set_cover(db: &Db, item: i64, cover: i64) -> Result<(), Error> {
+    let n = db
+        .writer()
+        .call(move |c| {
+            c.execute(
+                "UPDATE burst SET cover_id = ?1 WHERE cover_id = ?2 AND cover_id <> ?1 \
+                 AND id = (SELECT burst_id FROM item WHERE id = ?1 AND trashed_at IS NULL AND hidden = 0) \
+                 AND NOT EXISTS (SELECT 1 FROM item i JOIN vault_op o ON o.item_id = i.id WHERE i.burst_id = burst.id)",
+                [item, cover],
+            )
+            .map_err(sql)
+        })
+        .recv()
+        .map_err(|_| Error::new(Kind::Writer, "the writer job stopped"))??;
+    match n {
+        1 => Ok(()),
+        _ => Err(Error::new(Kind::NoItem, "the series changed")),
+    }
+}
+
+/// The details of the item of `pic`, `None` when it does not exist. For another version than the current one, the file is
+/// the one of this version, and the pixel size is not known: the database has the size of the current one.
+pub fn details(conn: &Connection, pic: impl Into<Pic>) -> Result<Option<Details>, Error> {
+    let pic = pic.into();
+    let id = pic.item;
+    let d = conn
+        .query_row(DETAILS, rusqlite::params![id, RAW, pic.version], |r| {
+            let file = file_ref(r, 13)?;
+            let size: Option<i64> = r.get(15)?;
             let (lat, lon): (Option<f64>, Option<f64>) = (r.get(11)?, r.get(12)?);
             let iso: Option<i64> = r.get(7)?;
             let ts: i64 = r.get(1)?;
             let time = vernicia_proto::MIN_CAPTURE_TIME..=vernicia_proto::MAX_CAPTURE_TIME;
             Ok(Details {
                 id,
+                version: pic.version,
                 video: r.get::<_, Option<bool>>(0)? == Some(true),
                 file,
+                seconds: crate::grid::seconds(r.get(18)?),
+                raw: r.get::<_, Option<bool>>(19)? == Some(true),
                 name: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
                 capture_ts: time.contains(&ts).then_some(ts),
                 date_known: r.get::<_, i64>(2)? == 1,
@@ -136,15 +255,19 @@ pub fn details(conn: &Connection, id: i64) -> Result<Option<Details>, Error> {
                 focal_length: within(r.get(8)?, vernicia_proto::FOCAL_LENGTH_RANGE),
                 width: r
                     .get::<_, Option<i64>>(9)?
+                    .filter(|_| pic.version.is_none())
                     .filter(|w| u32::try_from(*w).is_ok_and(|w| w > 0)),
                 height: r
                     .get::<_, Option<i64>>(10)?
+                    .filter(|_| pic.version.is_none())
                     .filter(|h| u32::try_from(*h).is_ok_and(|h| h > 0)),
                 bytes: size.filter(|b| *b >= 0),
                 position: lat.zip(lon).filter(|(lat, lon)| {
                     (-90.0..=90.0).contains(lat) && (-180.0..=180.0).contains(lon)
                 }),
                 versions: Vec::new(),
+                series: Vec::new(),
+                edits: Vec::new(),
             })
         })
         .optional()
@@ -152,8 +275,9 @@ pub fn details(conn: &Connection, id: i64) -> Result<Option<Details>, Error> {
     let Some(mut d) = d else { return Ok(None) };
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT v.seq, CASE WHEN length(CAST(f.name AS BLOB)) <= {TEXT_MAX} THEN f.name END \
-             FROM version v JOIN file f ON f.id = v.file_id WHERE v.item_id = ?1 ORDER BY v.seq LIMIT 100"
+            "SELECT v.seq, CASE WHEN length(CAST(f.name AS BLOB)) <= {TEXT_MAX} THEN f.name END, \
+             f.format = '{RAW}' FROM version v JOIN file f ON f.id = v.file_id WHERE v.item_id = ?1 \
+             ORDER BY v.seq LIMIT 100"
         ))
         .map_err(sql)?;
     d.versions = stmt
@@ -161,6 +285,7 @@ pub fn details(conn: &Connection, id: i64) -> Result<Option<Details>, Error> {
             Ok(Version {
                 seq: r.get(0)?,
                 name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                raw: r.get(2)?,
             })
         })
         .map_err(sql)?
@@ -177,14 +302,7 @@ pub fn details(conn: &Connection, id: i64) -> Result<Option<Details>, Error> {
 /// They do not stop an attacker who can write the library folder: such a program can set the modification time back
 /// (`utimensat`) and keep the size. The helper treats each file as hostile (B1).
 pub fn open(root: BorrowedFd<'_>, file: &FileRef) -> Result<File, Error> {
-    let (f, st) = open_file(root, &file.rel_path, None).map_err(|e| {
-        let kind = if e.kind() == std::io::ErrorKind::NotFound {
-            Kind::Io
-        } else {
-            Kind::Unsafe
-        };
-        Error::new(kind, format!("{}: {e}", file.rel_path.display()))
-    })?;
+    let (f, st) = open_plain(root, &file.rel_path)?;
     if st.st_size as u64 != file.size || crate::pinned::mtime_ns(&st) != file.mtime_ns {
         return Err(Error::new(
             Kind::Unsafe,
@@ -195,6 +313,46 @@ pub fn open(root: BorrowedFd<'_>, file: &FileRef) -> Result<File, Error> {
         ));
     }
     Ok(f)
+}
+
+/// [`open`] of the path `rel` with no check of the size and the modification time.
+fn open_plain(root: BorrowedFd<'_>, rel: &Path) -> Result<(File, rustix::fs::Stat), Error> {
+    open_file(root, rel, None).map_err(|e| {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            Kind::Io
+        } else {
+            Kind::Unsafe
+        };
+        Error::new(kind, format!("{}: {e}", rel.display()))
+    })
+}
+
+/// The absolute path of `file` for another program (B7), after the checks of the path as in [`open`]. A file that changed
+/// after the import has its location too. The path comes from the kernel and not from the text of the database. A file that
+/// is not at its place below `root` any more is `Unsafe`.
+pub fn location(root: BorrowedFd<'_>, file: &FileRef) -> Result<PathBuf, Error> {
+    located(root, file).map(|(_, path)| path)
+}
+
+/// [`location`] with the open file. A second open by the path can get another file, or wait for good at a FIFO.
+pub fn located(root: BorrowedFd<'_>, file: &FileRef) -> Result<(File, PathBuf), Error> {
+    let rel = &file.rel_path;
+    let (f, _) = open_plain(root, rel)?;
+    let path = place(root, &f, rel)?;
+    Ok((f, path))
+}
+
+/// The path of the open file `file`, which must be `rel` below `root` now. Another program can move a folder of the path
+/// away from `root` after the open. The kernel adds a mark to the path of a deleted file, so it is refused too.
+pub(crate) fn place(root: BorrowedFd<'_>, file: &File, rel: &Path) -> Result<PathBuf, Error> {
+    let path = real_path(file, rel)?;
+    match path == real_path(root, rel)?.join(rel) {
+        true => Ok(path),
+        false => Err(Error::new(
+            Kind::Unsafe,
+            format!("{}: the file moved", rel.display()),
+        )),
+    }
 }
 
 /// A text from the database for the screen (B7), at most `max_chars` characters: the text rule of the reply check of
@@ -227,11 +385,13 @@ pub const LONG_PATH: &str = "the library database has a file path longer than 40
 /// An item with more files than this is not moved: a list from the database is hostile (B7).
 const FILES_MAX: usize = 1000;
 
-/// The result of [`trash`] or [`restore`]: the items that moved, and a reason for each item that did not.
+/// The result of [`crate::trash::trash`] or [`crate::trash::restore`]: the items that moved, and a reason for each item that did not.
 #[derive(Debug, Default, PartialEq)]
 pub struct Moved {
     pub done: Vec<i64>,
     pub failed: Vec<(i64, String)>,
+    /// The items that did not get their turn before a cancel.
+    pub left: Vec<i64>,
 }
 
 /// The paths of the files of item `id`: the file of each version and each sidecar of these files. `Err` when a path
@@ -284,7 +444,7 @@ pub(crate) fn files(conn: &Connection, id: i64) -> Result<Result<Vec<PathBuf>, S
     Ok(Ok(out))
 }
 
-/// The wait of [`trash`], [`restore`] and [`finish_trash`] for the lock of `.vernicia/trash`.
+/// The wait of the calls of [`crate::trash`] for the lock of `.vernicia/trash`.
 const TRASH_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The library folder and `.vernicia/trash` (mode 0700) of `db`, with no symlink follow, and the lock of the trash
@@ -293,13 +453,13 @@ const TRASH_LOCK_WAIT: Duration = Duration::from_secs(1);
 /// `Ok(None)` when another holder keeps the lock for more than [`TRASH_LOCK_WAIT`]. A library with a path longer than
 /// 4096 bytes in its rows ([`Db::long_paths`]) is refused: each check of a shared path is an index search, and an
 /// index search loads each long key on its way.
-struct Bin {
-    root: OwnedFd,
+pub(crate) struct Bin {
+    pub(crate) root: OwnedFd,
     trash: OwnedFd,
     _lock: OwnedFd,
 }
 
-fn open_bin(db: &Db) -> Result<Option<Bin>, Error> {
+pub(crate) fn open_bin(db: &Db) -> Result<Option<Bin>, Error> {
     if db.long_paths() {
         return Err(Error::new(
             Kind::BadValue,
@@ -329,7 +489,7 @@ fn open_bin(db: &Db) -> Result<Option<Bin>, Error> {
 }
 
 /// [`open_bin`] for a call of the user: a busy trash is an error.
-fn open_bin_now(db: &Db) -> Result<Bin, Error> {
+pub(crate) fn open_bin_now(db: &Db) -> Result<Bin, Error> {
     open_bin(db)?.ok_or_else(|| {
         Error::new(
             Kind::Io,
@@ -416,86 +576,45 @@ fn binned(id: i64, rel: &Path) -> PathBuf {
 /// symlink follow. An error means that it is not known.
 pub(crate) fn in_trash(lib: BorrowedFd<'_>, id: i64, rel: &Path) -> rustix::io::Result<bool> {
     let p = Path::new(crate::db::DIR).join(TRASH).join(binned(id, rel));
-    let (parent, name) = split(&p);
-    match open_dirs(lib, parent, false)
-        .and_then(|d| rustix::fs::statat(&d, name, AtFlags::SYMLINK_NOFOLLOW))
-    {
+    match stat_beneath(lib, &p) {
         Ok(st) => Ok(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile),
         Err(Errno::NOENT | Errno::NOTDIR) => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// Moves the files `paths` of item `id` from the library folder to its trash folder, or back with `back`. On an error,
-/// the files go back, and the error names the file. With `back`, only the files that this call moved go to the trash
-/// again: a crafted row can give the item a live file (B7), and a file that is only at its library path must stay. A
-/// file that was at both names is in the trash only after that. The flag of the error is false when a file did not go
-/// back: then the item has files at both places.
-fn move_item(bin: &Bin, id: i64, paths: &[PathBuf], back: bool) -> Result<(), (String, bool)> {
-    let step = |p: &PathBuf, back: bool| {
-        let (root, trash, t) = (bin.root.as_fd(), bin.trash.as_fd(), binned(id, p));
-        match back {
-            true => move_file(trash, &t, root, p),
-            false => move_file(root, p, trash, &t),
-        }
-    };
+/// Moves the files `paths` of item `id` from its trash folder to the library folder. On an error, the files that this call
+/// moved go to the trash folder again, and the error names the file. A file that is only at its library path stays there: a
+/// crafted row can give the item a live file (B7). A file that was at both names is in the trash folder only after that.
+fn move_back(bin: &Bin, id: i64, paths: &[PathBuf]) -> Result<(), String> {
+    let (root, trash) = (bin.root.as_fd(), bin.trash.as_fd());
     let mut undo = Vec::new();
     for p in paths {
-        let moved = step(p, back);
-        if let Err(e) = moved {
-            let mut back_all = true;
-            for done in undo {
-                if let Err(b) = step(done, !back) {
-                    back_all = false;
-                    log(
-                        Level::Warn,
-                        "trash",
-                        &format!(
-                            "{}: the file stays where it is: {b}",
-                            shown(done.as_os_str().as_bytes())
-                        ),
-                    );
+        match move_file(trash, &binned(id, p), root, p) {
+            Ok(true) => undo.push(p),
+            Ok(false) => {}
+            Err(e) => {
+                for done in undo {
+                    if let Err(b) = move_file(root, done, trash, &binned(id, done)) {
+                        log(
+                            Level::Warn,
+                            "trash",
+                            &format!(
+                                "{}: the file stays where it is: {b}",
+                                shown(done.as_os_str().as_bytes())
+                            ),
+                        );
+                    }
                 }
+                return Err(format!("{}: {e}", shown(p.as_os_str().as_bytes())));
             }
-            return Err((
-                format!("{}: {e}", shown(p.as_os_str().as_bytes())),
-                back_all,
-            ));
-        }
-        if !back || moved == Ok(true) {
-            undo.push(p);
         }
     }
     Ok(())
 }
 
-/// Sets `trashed_at` of each item of `ids` to `at`, in one transaction. An item keeps its first trash time.
-fn set_trashed(db: &Db, ids: Vec<i64>, at: Option<i64>) -> Result<(), Error> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    db.writer()
-        .call(move |c| {
-            let tx = c.transaction().map_err(sql)?;
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "UPDATE item SET trashed_at = ?1 WHERE id = ?2 \
-                         AND (trashed_at IS NULL) = (?1 IS NOT NULL)",
-                    )
-                    .map_err(sql)?;
-                for id in ids {
-                    stmt.execute(rusqlite::params![at, id]).map_err(sql)?;
-                }
-            }
-            tx.commit().map_err(sql)
-        })
-        .recv()
-        .map_err(|_| Error::new(Kind::Writer, "the writer job stopped"))?
-}
-
 /// The file lists of `ids`. An item whose list fails the check goes into `failed`.
-fn lists(
+pub(crate) fn lists(
     db: &Db,
     ids: &[i64],
     failed: &mut Vec<(i64, String)>,
@@ -523,102 +642,68 @@ fn lists(
     Ok(out)
 }
 
-/// LIB-012: moves the items `ids` with each file (each version and its sidecars) to `.vernicia/trash/<id>/<path>`.
-/// No file is deleted. The item gets `trashed_at` first, and then its files move. An item whose files do not all move
-/// gets its moved files back, and it leaves the trash. When a file does not go back, the item stays in the trash, so
-/// that a restore puts all its files back. A trashed cover of a burst set gives its place to the next frame (the
-/// triggers of the schema). The call holds the lock of the trash folder, and it fails when another holder keeps the
-/// lock. Run it on a worker thread.
-pub fn trash(db: &Db, ids: &[i64]) -> Result<Moved, Error> {
-    let bin = open_bin_now(db)?;
-    let mut m = Moved::default();
-    let items = lists(db, ids, &mut m.failed)?;
-    set_trashed(
-        db,
-        items.iter().map(|i| i.0).collect(),
-        Some(crate::db::now_ms()),
-    )?;
-    failpoint!("trash-after-mark");
-    let mut back = Vec::new();
+/// Moves the files of the items `items` back from the numbered folders of the older versions to their paths, and then clears
+/// `trashed_at`. A file at the path of a restore stays, and its item stays in the trash. The caller holds the lock `bin`.
+pub(crate) fn restore_old(
+    db: &Db,
+    bin: &Bin,
+    items: Vec<(i64, Vec<PathBuf>)>,
+    mut m: Moved,
+    count: &Count,
+) -> Moved {
+    let mut done = Vec::new();
     for (id, paths) in items {
-        match move_item(&bin, id, &paths, false) {
-            Ok(()) => m.done.push(id),
-            Err((e, back_all)) => {
-                if back_all {
-                    back.push(id);
-                }
-                m.failed.push((id, e));
-            }
+        if count.cancelled() {
+            m.left.push(id);
+            continue;
         }
-    }
-    // After the mark, an error goes into `failed`: `done` tells the caller what moved.
-    if let Err(e) = set_trashed(db, back.clone(), None) {
-        for f in m.failed.iter_mut().filter(|f| back.contains(&f.0)) {
-            f.1 += &format!("; the item stays in the trash: {e}");
-        }
-    }
-    Ok(m)
-}
-
-/// LIB-012: moves the files of the items `ids` back from the trash to their paths, and then clears `trashed_at`. A
-/// file at the path of a restore stays, and its item stays in the trash. A restored frame of a burst set is a frame
-/// again, not the cover. The call holds the lock of the trash folder, and it fails when another holder keeps the lock.
-/// Run it on a worker thread.
-pub fn restore(db: &Db, ids: &[i64]) -> Result<Moved, Error> {
-    let bin = open_bin_now(db)?;
-    let mut m = Moved::default();
-    let items = lists(db, ids, &mut m.failed)?;
-    Ok(restore_items(db, &bin, items, m))
-}
-
-/// The moves of [`restore`] and [`finish_trash`] under the lock `bin`.
-fn restore_items(db: &Db, bin: &Bin, items: Vec<(i64, Vec<PathBuf>)>, mut m: Moved) -> Moved {
-    for (id, paths) in items {
-        match move_item(bin, id, &paths, true) {
-            Ok(()) => m.done.push(id),
-            Err((e, _)) => m.failed.push((id, e)),
+        match move_back(bin, id, &paths) {
+            Ok(()) => done.push(id),
+            Err(e) => m.failed.push((id, e)),
         }
     }
     failpoint!("restore-after-move");
     // After the moves, an error goes into `failed`. The item stays in the trash, and the next start clears its mark
-    // (`finish_trash`).
-    if let Err(e) = set_trashed(db, m.done.clone(), None) {
-        for id in m.done.drain(..) {
+    // (`finish_old`).
+    match crate::trash::live(db, bare(&done)) {
+        Ok(()) => m.done.extend(done),
+        Err(e) => {
+            let why = format!("the item stays in the trash: {e}");
             m.failed
-                .push((id, format!("the item stays in the trash: {e}")));
+                .extend(done.into_iter().map(|id| (id, why.clone())));
         }
     }
     m
 }
 
-/// The start recovery of the trash (LIB-012), for each item with `trashed_at`:
+/// The items `ids` for [`crate::trash::live`]: they have no row in `trash_file`.
+fn bare(ids: &[i64]) -> Vec<crate::trash::Stay> {
+    ids.iter().map(|&id| (id, Vec::new())).collect()
+}
+
+/// The start recovery of the numbered folders of the older versions, for each item with `trashed_at` and no row in
+/// `trash_file`:
 ///
 /// - No file of the item is in its trash folder: a crash or an error stopped the trash before its first move, or the
 ///   restore after its last move, or another program wrote the mark. The mark goes, the item is in the grid again,
 ///   and no file moves.
 /// - Some files are in the trash folder, and a file is at its library path only, or at both names as one file (a crash
-///   after the link): the files in the trash folder go back as in [`restore`], and the mark goes. The recovery never
+///   after the link): the files in the trash folder go back as in [`restore_old`], and the mark goes. The recovery never
 ///   moves a file that is only at its library path: a crafted row can give a live file to an item in the trash (B7).
 /// - The files are in the trash folder only: the item does not change. A file at neither place does not count.
 /// - A stat fails with another error than "no such file" or "not a folder": it is not known where the files are. The
 ///   item goes into `failed`, its mark stays, and no file moves.
 ///
-/// Thus a second call changes nothing. No folder is made for an item whose files do not move. The call holds the lock
-/// of the trash folder. When another holder keeps the lock, it does nothing: a trash or a restore runs now. Run it on
-/// a worker thread, after the open of the database.
-pub fn finish_trash(db: &Db) -> Result<Moved, Error> {
-    let Some(bin) = open_bin(db)? else {
-        log(
-            Level::Warn,
-            "trash",
-            "the recovery of the trash does not run: another holder has the lock of the trash folder",
-        );
-        return Ok(Moved::default());
-    };
+/// Thus a second call changes nothing. No folder is made for an item whose files do not move. The caller holds the lock
+/// `bin`.
+pub(crate) fn finish_old(db: &Db, bin: &Bin) -> Result<Moved, Error> {
     let ids: Vec<i64> = {
         let reader = db.reader()?;
         let mut stmt = reader
-            .prepare("SELECT id FROM item WHERE trashed_at IS NOT NULL")
+            .prepare(
+                "SELECT id FROM item WHERE trashed_at IS NOT NULL \
+                 AND NOT EXISTS (SELECT 1 FROM trash_file WHERE item_id = item.id)",
+            )
             .map_err(sql)?;
         stmt.query_map([], |r| r.get(0))
             .map_err(sql)?
@@ -631,18 +716,12 @@ pub fn finish_trash(db: &Db) -> Result<Moved, Error> {
     let mut m = Moved::default();
     let items = lists(db, &ids, &mut m.failed)?;
     // The regular file at `rel`, with no symlink follow. Only these two errors mean that no file is there.
-    let at = |dir: BorrowedFd<'_>, rel: &Path| {
-        let (parent, name) = split(rel);
-        match open_dirs(dir, parent, false)
-            .and_then(|d| rustix::fs::statat(&d, name, AtFlags::SYMLINK_NOFOLLOW))
-        {
-            Ok(st) => Ok(
-                (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
-                    .then(|| file_id(&st)),
-            ),
-            Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
-            Err(e) => Err(format!("{}: {e}", shown(rel.as_os_str().as_bytes()))),
-        }
+    let at = |dir: BorrowedFd<'_>, rel: &Path| match stat_beneath(dir, rel) {
+        Ok(st) => Ok(
+            (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile).then(|| file_id(&st)),
+        ),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", shown(rel.as_os_str().as_bytes()))),
     };
     let (mut undo, mut clear) = (Vec::new(), Vec::new());
     for (id, paths) in items {
@@ -668,12 +747,54 @@ pub fn finish_trash(db: &Db) -> Result<Moved, Error> {
             Ok(_) => {}
         }
     }
-    if let Err(e) = set_trashed(db, clear.clone(), None) {
+    if let Err(e) = crate::trash::live(db, bare(&clear)) {
         m.failed.extend(
             clear
                 .into_iter()
                 .map(|id| (id, format!("the mark stays: {e}"))),
         );
     }
-    Ok(restore_items(db, &bin, undo, m))
+    Ok(restore_old(db, bin, undo, m, &Count::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// B7: a folder that leaves the library between the open and the read of the path keeps the end of the path, but its
+    /// file has no location. The same is true for a deleted file. Control: the place before each change.
+    #[test]
+    fn a_file_that_leaves_the_library_has_no_location() {
+        let dir = std::env::temp_dir().join(format!("vernicia-place-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib/2024")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (lib, rel) = (dir.join("lib"), Path::new("2024/a.jpg"));
+        std::fs::write(lib.join(rel), "a").unwrap();
+        let root = File::open(&lib).unwrap();
+        let file = File::open(lib.join(rel)).unwrap();
+        let now = || place(root.as_fd(), &file, rel).map_err(|e| e.kind);
+        assert_eq!(now(), Ok(lib.join(rel)));
+        std::fs::rename(lib.join("2024"), dir.join("2024")).unwrap();
+        assert_eq!(now(), Err(Kind::Unsafe));
+        std::fs::rename(dir.join("2024"), lib.join("2024")).unwrap();
+        assert_eq!(now(), Ok(lib.join(rel)));
+        std::fs::remove_file(lib.join(rel)).unwrap();
+        assert_eq!(now(), Err(Kind::Unsafe));
+
+        // The file of the check stays open when a FIFO takes its place. An open of the FIFO would wait for good.
+        std::fs::write(lib.join(rel), "BM").unwrap();
+        let file = FileRef {
+            rel_path: rel.into(),
+            sha256: [0; 32],
+            size: 0,
+            mtime_ns: 0,
+        };
+        let (open, path) = located(root.as_fd(), &file).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+        rustix::fs::mknodat(&root, rel, FileType::Fifo, mode, 0).unwrap();
+        assert_eq!(std::io::read_to_string(open).unwrap(), "BM");
+        assert_eq!(located(root.as_fd(), &file).unwrap_err().kind, Kind::Unsafe);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

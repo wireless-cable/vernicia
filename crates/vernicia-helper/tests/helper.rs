@@ -225,13 +225,78 @@ fn hello_is_logged() {
     assert_eq!(hello.len(), 1, "{lines:?}");
     assert!(
         hello[0].starts_with(&format!(
-            "hello: protocol {}, role Image, Landlock ABI ",
+            "hello: protocol {}, role Image, threads 1, Landlock ABI ",
             vernicia_proto::PROTO_VERSION
         )) && hello[0].contains(", layers [")
             && hello[0].contains("Seccomp"),
         "{}",
         hello[0]
     );
+}
+
+/// The kernel shows the threads of a helper with 8 threads, and each one has the two seccomp filters and no new privileges. A
+/// helper has one thread when the slot does not ask for more. The threads take little of the address space: with an arena of
+/// `malloc` for each one, 8 threads take 448 MiB more.
+#[test]
+fn each_thread_of_the_viewer_helper_has_the_filter() {
+    // The count of seccomp filters. This process can have filters too, for example in the build of the Flatpak package.
+    let filters = |status: &str| -> u32 {
+        let count = status.split("\nSeccomp_filters:").nth(1).unwrap();
+        count.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    let own = filters(&std::fs::read_to_string("/proc/self/status").unwrap());
+    let mut space = vec![];
+    for (mut p, count) in [(slot(&[]), 1), (slot(&[]).with_threads(8), 8)] {
+        p.request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", p.pid().unwrap())).unwrap();
+        let states: Vec<String> = tasks
+            .map(|t| std::fs::read_to_string(t.unwrap().path().join("status")).unwrap())
+            .collect();
+        assert_eq!(states.len(), count);
+        let peak = states[0].split("VmPeak:").nth(1).unwrap();
+        space.push(
+            peak.split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                >> 10,
+        );
+        for s in &states {
+            assert!(s.contains("\nSeccomp:\t2\n"), "{s}");
+            assert_eq!(filters(s), own + 2, "{s}");
+            assert!(s.contains("\nNoNewPrivs:\t1\n"), "{s}");
+        }
+    }
+    assert!(space[1] < space[0] + 128, "{space:?} MiB");
+}
+
+/// A helper whose `Hello` names another count of threads than the slot asked for gets no work: more threads, and fewer.
+/// A count that is not valid gives no `Hello`.
+#[test]
+fn another_count_of_threads_is_refused() {
+    use vernicia_proto::Error;
+    let refused = |mut p: HelperProc| {
+        let r = p.request(Op::Ping, &[], vec![], DEADLINE).map(drop);
+        assert_eq!(p.pid(), None);
+        r.unwrap_err()
+    };
+    // The helper takes the first of the two counts.
+    for (p, n) in [
+        (slot(&["--threads", "2"]), 2),
+        (slot(&["--threads", "2"]).with_threads(4), 2),
+        (slot(&["--threads", "4"]).with_threads(1), 4),
+    ] {
+        let e = refused(p);
+        assert!(
+            matches!(e, ProcError::Hello(Error::Threads(got)) if got == n),
+            "{e:?}"
+        );
+    }
+    for bad in ["0", "9", "x", "-1"] {
+        let e = refused(slot(&["--threads", bad]));
+        assert!(matches!(e, ProcError::Channel(_)), "{bad}: {e:?}");
+    }
 }
 
 /// The helper reads with `pread`: the offset of the main process fd stays where it was.
@@ -555,6 +620,64 @@ mod it {
         assert!(std::fs::read(&path).unwrap().is_empty());
     }
 
+    /// An open for reading and the count of the CPUs do not end the helper, with 1 and with 8 threads: the same process
+    /// answers the next request. The file stays closed. Control: with no layer, the open works.
+    #[test]
+    fn a_read_open_is_an_error_and_the_helper_lives() {
+        let path = tmp("read-refused");
+        std::fs::write(&path, b"x").unwrap();
+        let read = format!("read-refused:{}", path.display());
+        let (got, _) = ping_raw(&["--it-no-sandbox", "--it-ping", &read], &[]);
+        assert!(format!("{got:?}").contains("the file opened"), "{got:?}");
+        for threads in [1, 8] {
+            for action in [read.as_str(), "cpus"] {
+                let mut p = slot(&["--it-ping", action]).with_threads(threads);
+                let pids = [(); 2].map(|()| {
+                    let (got, _) = p.request(Op::Ping, &[], vec![], DEADLINE).unwrap();
+                    got.into_result()
+                        .unwrap_or_else(|e| panic!("{action}: {e:?}"));
+                    p.pid().unwrap()
+                });
+                assert_eq!(pids[0], pids[1], "{action}");
+            }
+        }
+    }
+
+    /// The probes of IT-ARC-010 in each thread of the viewer helper, with the pool that decodes RAW files. The control is
+    /// the same thread with no layer. A signal to itself is a violation too, and only `abort` works.
+    #[test]
+    fn it_arc_010_each_thread() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = format!("connect:{}", l.local_addr().unwrap().port());
+        let path = tmp("write-thread");
+        let write = format!("write:{}", path.display());
+        for k in ["0", "1", "2", "3", "4", "5", "6", "7"] {
+            let run = |free: bool, action: &str| {
+                let mut args = vec!["--threads", "8", "--it-thread", k, "--it-ping", action];
+                args.extend(free.then_some("--it-no-sandbox"));
+                let f = File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(tmp("write-fd-thread"))
+                    .unwrap();
+                let (got, signal) = ping_raw(&args, &[f.as_fd()]);
+                (ok(&got), signal)
+            };
+            for (action, signal) in [
+                (connect.as_str(), SIGSYS),
+                (write.as_str(), SIGSYS),
+                ("write-fd", SIGXFSZ),
+                ("raise:0", SIGSYS),
+            ] {
+                assert_eq!(run(true, action), (true, Some(SIGKILL)), "{k} {action}");
+                assert_eq!(run(false, action), (false, Some(signal)), "{k} {action}");
+            }
+            const SIGABRT: i32 = 6;
+            assert_eq!(run(false, "abort"), (false, Some(SIGABRT)), "{k}");
+        }
+    }
+
     /// A hung helper is killed at the deadline. The next file goes to a new helper.
     #[test]
     fn it_arc_011_hang() {
@@ -628,20 +751,22 @@ mod it {
     }
 
     /// A helper that sleeps or uses the CPU in a request ends when the process of the app ends: by an exit while
-    /// another thread waits for the reply, as at the limit of the close, by SIGKILL, and by a crash.
+    /// another thread waits for the reply, as at the limit of the close, by SIGKILL, and by a crash. In a helper with 8
+    /// threads, the last one uses the CPU.
     #[test]
     fn a_helper_that_hangs_ends_with_the_app() {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
-        for action in ["hang", "busy"] {
+        for (action, threads) in [("hang", "1"), ("busy", "1"), ("busy", "8")] {
             for end in ["exit", "kill", "abort"] {
                 let mut app = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "it::app_child", "--ignored"])
                     .args(["--nocapture", "--test-threads=1"])
                     .env("VERNICIA_TEST_ACTION", action)
                     .env("VERNICIA_TEST_END", end)
+                    .env("VERNICIA_TEST_THREADS", threads)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -677,6 +802,8 @@ mod it {
     #[test]
     #[ignore = "a child process of a_helper_that_hangs_ends_with_the_app"]
     fn app_child() {
+        // The abort of this process writes no core file into the source folder.
+        vernicia_platform::sandbox::no_core_file().unwrap();
         let action = std::env::var("VERNICIA_TEST_ACTION").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let log = Box::new(move || {
@@ -685,8 +812,12 @@ mod it {
                 let _ = tx.send(l.ends_with(b"hang"));
             }) as _
         });
-        let mut p =
-            HelperProc::new(Path::new(BIN), &["--it-ping", &action], Role::Image, log).unwrap();
+        let threads: u8 = (std::env::var("VERNICIA_TEST_THREADS").unwrap().parse()).unwrap();
+        let last = (threads - 1).to_string();
+        let args = ["--it-ping", &action, "--it-thread", &last];
+        let mut p = HelperProc::new(Path::new(BIN), &args, Role::Image, log)
+            .unwrap()
+            .with_threads(threads);
         let file = input(
             &format!("app-{}.png", std::process::id()),
             &encoded(16, 16, ImageFormat::Png),

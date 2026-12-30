@@ -108,7 +108,8 @@ fn media(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// UT-TST-011: the work tree has no sample file and no Shotwell database, also not one that git ignores. The control:
+/// UT-TST-011: the work tree has no sample file and no Shotwell database, also not one that git ignores. Only the WebP
+/// files in `docs/screenshots` are there. The control:
 /// the check finds a photo and a database in a folder of the test.
 #[test]
 fn the_repository_has_no_photo_and_no_database() {
@@ -121,5 +122,8 @@ fn the_repository_has_no_photo_and_no_database() {
     assert_eq!(found.len(), 2, "{found:?}");
     let mut found = Vec::new();
     media(root(), &mut found);
+    // The pictures of the README. `tools/export-public.py` checks the content of each one.
+    let shots = root().join("docs/screenshots");
+    found.retain(|p| p.parent() != Some(&shots) || p.extension() != Some("webp".as_ref()));
     assert_eq!(found, Vec::<PathBuf>::new());
 }

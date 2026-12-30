@@ -1,0 +1,6 @@
+# A version of a crate that is younger than 3 days does not come into Cargo.lock. Versions that are in Cargo.lock stay.
+[registry]
+global-min-publish-age = "3 days"
+
+[resolver]
+incompatible-publish-age = "deny"

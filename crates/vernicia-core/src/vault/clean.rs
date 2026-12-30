@@ -175,8 +175,10 @@ fn library(db: &Db) -> Result<OwnedFd, Error> {
 }
 
 const ALL: &str = "SELECT sha256 FROM vault_clean";
-/// Without the pictures that are in the library again.
-const LOCKED: &str = "SELECT sha256 FROM vault_clean c WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.sha256 = c.sha256)";
+/// Without the pictures that are in the library again. A hash in `imported_hash` with an item is of a picture in the library
+/// too: its file had these bytes before another program changed it. The clean would delete its rows from an old backup.
+const LOCKED: &str = "SELECT sha256 FROM vault_clean c WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.sha256 = c.sha256) \
+                      AND NOT EXISTS (SELECT 1 FROM imported_hash h WHERE h.sha256 = c.sha256 AND h.item_id IS NOT NULL)";
 
 fn hashes(db: &Db, query: &str) -> Result<Vec<[u8; 32]>, Error> {
     let c = db.reader()?;
@@ -526,7 +528,8 @@ fn find(c: &Connection, version: i64, want: &[[u8; 32]]) -> Result<Hits, Error> 
     let any = one("SELECT EXISTS (SELECT 1 FROM temp.hit_file) \
               OR EXISTS (SELECT 1 FROM main.import_op WHERE sha256 IN want)")?
         || version >= 5
-            && one("SELECT EXISTS (SELECT 1 FROM vault_op) OR EXISTS (SELECT 1 FROM vault_clean)")?;
+            && one("SELECT EXISTS (SELECT 1 FROM vault_op) OR EXISTS (SELECT 1 FROM vault_clean)")?
+        || version >= 7 && one("SELECT EXISTS (SELECT 1 FROM vault_stay)")?;
     let mut s = c.prepare("SELECT id FROM temp.hit").map_err(sql)?;
     let items = s.query_map([], |r| r.get(0)).map_err(sql)?;
     Ok(Hits {
@@ -679,8 +682,9 @@ impl<'a> Clean<'a> {
                         // turn between them. The next pass looks for it.
                         let again = missed.contains(h);
                         tx.execute(
-                            "DELETE FROM vault_clean WHERE sha256 = ?1 \
-                             AND (NOT ?2 OR EXISTS (SELECT 1 FROM file WHERE sha256 = ?1))",
+                            &format!(
+                                "DELETE FROM vault_clean WHERE sha256 = ?1 AND (NOT ?2 OR ?1 NOT IN ({LOCKED}))"
+                            ),
                             params![&h[..], again],
                         )
                         .map_err(sql)?;
@@ -839,9 +843,9 @@ impl<'a> Clean<'a> {
 
         // The new file has only the pages in use, so no old part of a text.
         let new = b.temp(NEW).map_err(super::io)?;
-        let target = pinned::proc_link(Path::new("/proc"), &*b.dir, &b.shown)?.join(NEW);
-        c.execute("VACUUM INTO ?1", [target.to_string_lossy()])
-            .map_err(sql)?;
+        #[cfg(test)]
+        moves::tests::during("clean-made");
+        pinned::vacuum_into(&c, &b.dir, NEW, &b.shown)?.map_err(sql)?;
         drop(c);
         #[cfg(test)]
         moves::tests::during("clean-vacuumed");
@@ -925,7 +929,7 @@ impl<'a> Clean<'a> {
         // does not know the lock.
         let done = moves::write(self.db, move |tx| {
             let mut s = tx
-                .prepare("SELECT 1 FROM file WHERE sha256 = ?1")
+                .prepare(&format!("SELECT 1 WHERE ?1 NOT IN ({LOCKED})"))
                 .map_err(sql)?;
             for h in &want {
                 if s.exists([&h[..]]).map_err(sql)? {
@@ -993,6 +997,17 @@ fn delete(c: &mut Connection, version: i64, hits: &Hits) -> Result<(), Error> {
     if version >= 5 {
         run("DELETE FROM vault_op; DELETE FROM vault_clean")?;
     }
+    if version >= 7 {
+        run("DELETE FROM vault_stay")?;
+    }
+    if version >= 10 {
+        // A job has the time of its import. The id of a group that is not there tells that there was one.
+        run(
+            "DELETE FROM import_job WHERE id NOT IN (SELECT job_id FROM import_op) \
+                 AND ifnull(group_id NOT IN (SELECT group_id FROM import_group_item), 1); \
+             UPDATE import_job SET group_id = NULL WHERE group_id NOT IN (SELECT group_id FROM import_group_item)",
+        )?;
+    }
     rows::clear_places(&tx)?;
     // The index of an older version keeps the words of old texts.
     run("INSERT INTO item_fts (item_fts) VALUES ('rebuild')")?;
@@ -1001,7 +1016,7 @@ fn delete(c: &mut Connection, version: i64, hits: &Hits) -> Result<(), Error> {
 
 /// The rows of each table that go, as a condition on the backup. The delete does not use it. A table that is not here
 /// loses no row.
-const GONE: [(&str, &str); 24] = [
+const GONE: [(&str, &str); 29] = [
     ("item", "id IN hit"),
     ("version", "item_id IN hit"),
     ("file", "id IN hit_file"),
@@ -1015,11 +1030,20 @@ const GONE: [(&str, &str); 24] = [
     ("ai_state", "item_id IN hit"),
     ("history", "item_id IN hit"),
     ("item_geo", "id IN hit"),
+    ("trash_file", "item_id IN hit"),
     ("item_fts", "rowid IN hit"),
+    ("import_op", OP_GONE),
+    ("import_group_item", "item_id IN hit"),
     (
-        "import_op",
-        "sha256 IN want OR final_path IN (SELECT rel_path FROM file WHERE id IN hit_file UNION ALL \
-         SELECT rel_path FROM sidecar WHERE file_id IN hit_file OR id IN hit_sidecar)",
+        "import_group",
+        "id IN (SELECT group_id FROM import_group_item WHERE item_id IN hit) \
+         AND id NOT IN (SELECT group_id FROM import_group_item WHERE item_id NOT IN hit)",
+    ),
+    // Only from version 10: [`same_table`].
+    (
+        "import_job",
+        "id NOT IN (SELECT job_id FROM import_op WHERE NOT ifnull(({OP}), 0)) \
+         AND ifnull(group_id NOT IN (SELECT group_id FROM import_group_item WHERE item_id NOT IN hit), 1)",
     ),
     (
         "tag",
@@ -1042,7 +1066,11 @@ const GONE: [(&str, &str); 24] = [
     ("vault_op", "1"),
     ("vault_op_file", "1"),
     ("vault_clean", "1"),
+    ("vault_stay", "1"),
 ];
+
+const OP_GONE: &str = "sha256 IN want OR final_path IN (SELECT rel_path FROM file WHERE id IN hit_file UNION ALL \
+     SELECT rel_path FROM sidecar WHERE file_id IN hit_file OR id IN hit_sidecar)";
 
 /// For a table with one value for each item.
 const USED: &str = "id IN (SELECT {T}_id FROM item WHERE id IN hit) \
@@ -1052,8 +1080,8 @@ const USED: &str = "id IN (SELECT {T}_id FROM item WHERE id IN hit) \
 /// there with the same values, and `new` has no more rows. Gives the first table with a difference. `old` has the temp
 /// tables of [`find`].
 ///
-/// Only these values can differ: the item of a hash in `imported_hash` whose item is gone, and the state of a burst that
-/// lost a frame.
+/// Only these values can differ: the item of a hash in `imported_hash` whose item is gone, the group of an import job whose
+/// group is gone, and the state of a burst that lost a frame.
 fn other_rows(
     old: &Connection,
     new: &Connection,
@@ -1147,8 +1175,10 @@ fn same_table(old: &Connection, new: &Connection, table: &str) -> Result<bool, E
         "sqlite_sequence" => order.push("name"),
         _ => {}
     }
-    let gone = GONE.iter().find(|g| g.0 == table).map_or("0", |g| g.1);
-    let gone = gone.replace("{T}", table);
+    let old_job = table == "import_job" && !names.contains(&"group_id");
+    let gone = GONE.iter().find(|g| g.0 == table && !old_job);
+    let gone = gone.map_or("0", |g| g.1);
+    let gone = gone.replace("{T}", table).replace("{OP}", OP_GONE);
     let query = |frame: &str, burst: &str, is_old: bool| {
         let cols: Vec<_> = names
             .iter()
@@ -1158,6 +1188,11 @@ fn same_table(old: &Connection, new: &Connection, table: &str) -> Result<bool, E
                 }
                 ("imported_hash", "item_id") if is_old => {
                     "CASE WHEN item_id NOT IN hit THEN item_id END".to_owned()
+                }
+                ("import_job", "group_id") if is_old => {
+                    "CASE WHEN group_id IN (SELECT group_id FROM import_group_item WHERE item_id NOT IN hit) \
+                     THEN group_id END"
+                        .to_owned()
                 }
                 _ => format!("\"{n}\""),
             })

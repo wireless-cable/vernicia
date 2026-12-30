@@ -214,24 +214,27 @@ impl State {
 }
 
 /// Connects the script to the frame clock of `window` and makes the window fullscreen. Call it before the window shows.
-pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
-    let Some(path) = std::env::var_os("VERNICIA_PERF") else {
-        return;
-    };
+pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) -> Option<Phase> {
+    let path = std::env::var_os("VERNICIA_PERF")?;
     let now = Instant::now();
     let phases = std::env::var("VERNICIA_PERF_SCROLL").unwrap_or_default();
+    let viewer = phases == "viewer";
     let mut state = State {
         out: BufWriter::new(File::create(path).expect("the output file of VERNICIA_PERF")),
-        phases: phases
-            .split_whitespace()
-            .map(|p| {
-                let (speed, seconds) = p.split_once(':').expect("SPEED:SECONDS");
-                (
-                    speed.parse().expect("a speed"),
-                    seconds.parse().expect("seconds"),
-                )
-            })
-            .collect(),
+        phases: if viewer {
+            vec![(0.0, 1e9); END]
+        } else {
+            phases
+                .split_whitespace()
+                .map(|p| {
+                    let (speed, seconds) = p.split_once(':').expect("SPEED:SECONDS");
+                    (
+                        speed.parse().expect("a speed"),
+                        seconds.parse().expect("seconds"),
+                    )
+                })
+                .collect()
+        },
         start: now.checked_sub(age()).expect("a start time"),
         begin: now,
         parts_us: [0; 3],
@@ -243,7 +246,11 @@ pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
     };
     state.started("window");
     let state = Rc::new(RefCell::new(state));
-    window.fullscreen();
+    match viewer {
+        true => window.maximize(),
+        false => window.fullscreen(),
+    }
+    let phase = viewer.then(|| Phase(state.clone()));
     let grid = grid.clone();
     window.connect_realize(move |w| {
         let clock = w.frame_clock().expect("a realized window has a clock");
@@ -283,6 +290,29 @@ pub fn start(window: &adw::ApplicationWindow, grid: &gtk::GridView) {
         });
         clock.begin_updating();
     });
+    phase
+}
+
+/// The last phase: the program quits.
+pub const END: usize = 20;
+
+/// The phase of the next frames, for `fullscreen::measure`.
+pub struct Phase(Rc<RefCell<State>>);
+
+impl Phase {
+    pub fn ready(&self) -> bool {
+        self.0.borrow().phase.is_some()
+    }
+
+    pub fn set(&self, phase: usize) {
+        let mut s = self.0.borrow_mut();
+        let at = s.last_tick;
+        s.phase = Some((phase, at));
+    }
+
+    pub fn note(&self, text: &str) {
+        self.0.borrow_mut().line(format_args!("note {text}"));
+    }
 }
 
 /// The scroll position of the library. The one of the grid view is another one in a view with sections.

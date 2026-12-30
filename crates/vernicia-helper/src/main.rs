@@ -12,15 +12,18 @@ use std::ops::AddAssign;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
-use vernicia_decode::{meta, motion, phash};
+use vernicia_decode::heif::{self, Heif};
+use vernicia_decode::raw::{self, Jpeg, Raw};
+use vernicia_decode::tone::{self, Look};
+use vernicia_decode::{meta, motion, phash, video};
 use vernicia_platform::channel::{Channel, MAX_FDS};
-use vernicia_platform::helper::MAX_REQUESTS;
+use vernicia_platform::helper::{MAX_REQUESTS, MAX_THREADS, THREADS_ARG};
 use vernicia_platform::outbuf::OutMap;
 use vernicia_platform::sandbox::{self, Applied, Policy, SandboxError};
 use vernicia_proto::{
     Bounded, CaptureTime, ErrKind, FdSlot, Gps, Hello, HelperError, MAX_ERR_TEXT, MAX_PIXELS,
-    Motion, Op, PROTO_VERSION, Payload, ProbeInfo, Ratio, Reply, Request, Role, Size, decode,
-    encode, is_format_char, text_ok,
+    Motion, Op, PROTO_VERSION, Payload, ProbeInfo, Ratio, Reply, Request, Role, Size, Video,
+    decode, encode, is_format_char, text_ok,
 };
 
 /// The maximum size in bytes of a decoded image. An RGBA16 image of 400 MP has 3.2 GB.
@@ -29,6 +32,11 @@ const MAX_DECODED_BYTES: u64 = 1600 << 20;
 const OOM_SCORE_ADJ: &str = "500";
 /// The JPEG quality of a thumbnail.
 const JPEG_QUALITY: u8 = 85;
+/// The JPEG quality of a stored preview (VIEW-014).
+const PREVIEW_QUALITY: u8 = 90;
+/// The stored preview of a HEIC photo with more pixels comes from a decode in parts, which needs less memory. The viewer
+/// shows no full image of such a photo, so there is nothing to be the same as.
+const MAX_WHOLE_HEIF: u64 = 50_000_000;
 /// The EXIF reader sees only this many bytes of a file. A TIFF container is read to this length.
 // ponytail: a TIFF whose EXIF IFD lies past 8 MiB gives no metadata. Upgrade: an own IFD walk with pread.
 const MAX_EXIF_SCAN: u64 = 8 << 20;
@@ -39,7 +47,8 @@ const MAX_PNG_CHUNKS: usize = 4096;
 const MAX_ALLOC: u64 = MAX_DECODED_BYTES + (64 << 20);
 /// The text of an `Err` reply whose own text fails the text check of `check_reply`.
 const HIDDEN_ERR_TEXT: &str = "the error text has characters that the reply check refuses";
-/// The formats of MED-001 that the image role decodes. HEIF, AVIF, RAW and video get `Unsupported`.
+/// The formats of MED-001 that the crate `image` decodes. See [`raw_of`] for RAW, and [`heif_of`] for HEIC, HEIF and AVIF.
+/// See [`video_probe`] for a video.
 const FORMATS: [ImageFormat; 6] = [
     ImageFormat::Jpeg,
     ImageFormat::Png,
@@ -55,6 +64,15 @@ const POLICY: Policy = Policy {
     // fds 0 to 3 and the fds of one request frame.
     open_files: 256,
     read_dirs: &[],
+    // `THREADS_ARG` gives another count.
+    threads: 1,
+};
+
+/// No complete sandbox. The main process sends no work after a `Hello` with it.
+const NONE: Applied = Applied {
+    layers: vec![],
+    landlock_abi: 0,
+    threads: 1,
 };
 
 type HelperResult = Result<Payload, HelperError>;
@@ -72,6 +90,14 @@ fn main() -> ExitCode {
         }
     };
     let test = test_mode::TestMode::from_args();
+    let Some(threads) = threads(std::env::args()) else {
+        eprintln!("{THREADS_ARG} needs a count from 1 to {MAX_THREADS}");
+        return ExitCode::FAILURE;
+    };
+    let start = || match test.no_pool() {
+        true => Ok(()),
+        false => pool(threads),
+    };
     // Before the sandbox: the seccomp list does not allow `prctl`.
     if let Err(e) = vernicia_platform::helper::set_helper_name() {
         eprintln!("process name: {e}");
@@ -83,12 +109,10 @@ fn main() -> ExitCode {
     let applied = if test.no_sandbox() {
         // A crash of a control helper must not write a core file.
         let _ = sandbox::not_dumpable();
-        Ok(Applied {
-            layers: vec![],
-            landlock_abi: 0,
-        })
+        start().expect("the pool of a control helper");
+        Ok(NONE)
     } else {
-        sandbox::apply(&POLICY)
+        sandbox::apply(&Policy { threads, ..POLICY }, start)
     };
     let (applied, complete) = match applied {
         Ok(a) => (a, true),
@@ -98,11 +122,7 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("sandbox refused: {e:?}");
-            let none = Applied {
-                layers: vec![],
-                landlock_abi: 0,
-            };
-            (none, false)
+            (NONE, false)
         }
     };
     let hello = Hello {
@@ -110,6 +130,7 @@ fn main() -> ExitCode {
         role: Role::Image,
         layers: Bounded::new(applied.layers).expect("fewer layers than MAX_LAYERS"),
         landlock_abi: applied.landlock_abi,
+        threads: applied.threads,
     };
     if send(
         &chan,
@@ -136,12 +157,16 @@ fn main() -> ExitCode {
             eprintln!("malformed request frame");
             return ExitCode::FAILURE;
         };
+        if matches!(req.op, Op::Full { preview: false, .. }) {
+            test.on_raw();
+        }
         let result = match &req.op {
             Op::Ping if test.on_ping() => test.run(&fds),
             Op::Full { .. } if test.full().is_some() => Ok(Payload::Pixels(test.full().unwrap())),
             Op::Motion { .. } if let Some(r) = test.motion(&fds) => r,
             op => serve(op, fds),
         };
+        let result = test.probe(result);
         if send(
             &chan,
             &Reply {
@@ -158,6 +183,36 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The count after `THREADS_ARG`, or 1 without this argument. `None`: the count is not valid.
+fn threads(mut args: impl Iterator<Item = String>) -> Option<u8> {
+    if !args.any(|a| a == THREADS_ARG) {
+        return Some(1);
+    }
+    let n = args.next()?.parse().ok()?;
+    (1..=MAX_THREADS).contains(&n).then_some(n)
+}
+
+/// The global rayon pool has `threads` threads: this one, and new ones. rawler and jxl-oxide use the global pool, and
+/// without this call their first use of it starts threads, which the seccomp list does not allow. The new threads get a
+/// stack of 8 MiB, the usual stack of a main thread. The main process stops a decode that waits for ever at the deadline.
+///
+/// Returns when each thread runs jobs: the system calls of its start are then over.
+fn pool(threads: u8) -> io::Result<()> {
+    let main = std::thread::current().id();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.into())
+        .use_current_thread()
+        .stack_size(8 << 20)
+        .build_global()
+        .map_err(io::Error::other)?;
+    rayon::broadcast(|_| {
+        if std::thread::current().id() != main {
+            raw::quiet_thread();
+        }
+    });
+    Ok(())
 }
 
 fn send(chan: &Channel, reply: &Reply) -> Result<(), ()> {
@@ -199,6 +254,10 @@ fn serve(op: &Op, fds: Vec<OwnedFd>) -> HelperResult {
             let (file, out) = (take(*file)?, take(*out)?);
             thumb(&File::from(file), *edge, out)
         }
+        Op::Preview { file, edge, out } => {
+            let (file, out) = (take(*file)?, take(*out)?);
+            stored_preview(&File::from(file), *edge, out)
+        }
         Op::Probe { file } => probe(&File::from(take(*file)?)),
         Op::DecodeCached {
             items,
@@ -212,9 +271,14 @@ fn serve(op: &Op, fds: Vec<OwnedFd>) -> HelperResult {
                 .collect::<Result<Vec<_>, HelperError>>()?;
             decode_cached(fds, *edge, *cover, *format)
         }
-        Op::Full { file, format, out } => {
+        Op::Full {
+            file,
+            format,
+            preview,
+            out,
+        } => {
             let (file, out) = (take(*file)?, take(*out)?);
-            full(&File::from(file), *format, out)
+            full(&File::from(file), *format, *preview, out)
         }
         Op::Motion { file } => motion_part(&File::from(take(*file)?)),
         _ => Err(err(ErrKind::Unsupported, "not implemented")),
@@ -355,8 +419,131 @@ impl Seek for PreadFile<'_> {
     }
 }
 
-/// A reader for a format of `FORMATS`. An empty file is `Corrupt`. Each other format, a RAW file in a TIFF
-/// container, and bytes of no known format are `Unsupported`.
+/// The structure of a RAW file. `None` when the file is not a RAW file in a TIFF container. A RAW file whose structure is
+/// not valid is `Corrupt`: the TIFF decoder must not show its small preview as the photo.
+fn raw_of(file: &File) -> Result<Option<Raw>, HelperError> {
+    let mut r = PreadFile::new(file, u64::MAX);
+    if !meta::is_tiff_raw(&mut r) {
+        return Ok(None);
+    }
+    let len = file
+        .metadata()
+        .map_err(|e| err(ErrKind::Corrupt, e.to_string()))?
+        .len();
+    match Raw::read(&mut BufReader::new(r), len) {
+        Some(raw) => Ok(Some(raw)),
+        None => Err(err(ErrKind::Corrupt, "the first IFD is not valid")),
+    }
+}
+
+/// The bytes of a RAW file. rawler reads the file from memory.
+fn raw_bytes(file: &File) -> Result<Vec<u8>, String> {
+    read_all(file, raw::MAX_RAW_FILE)
+}
+
+/// The bytes of a file of at most `max` bytes.
+fn read_all(file: &File, max: u64) -> Result<Vec<u8>, String> {
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > max {
+        return Err(format!("{len} bytes"));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    PreadFile::new(file, len)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// The HEIC, HEIF or AVIF file. `None` for a file with no such brand.
+fn heif_of(file: &File) -> Result<Option<Heif>, HelperError> {
+    let mut head = [0; 12];
+    if file.read_exact_at(&mut head, 0).is_err() || !vernicia_proto::is_heif(&head) {
+        return Ok(None);
+    }
+    let bytes = read_all(file, heif::MAX_HEIF_FILE).map_err(|e| err(ErrKind::TooLarge, e))?;
+    let heif = Heif::read(bytes, MAX_PIXELS, MAX_DECODED_BYTES).map_err(heif_err)?;
+    Ok(Some(heif))
+}
+
+fn heif_err(e: heif::Error) -> HelperError {
+    match e {
+        heif::Error::NoHeic => err(ErrKind::NoHeic, "no HEVC decoder in this build"),
+        heif::Error::Unsupported(e) => err(ErrKind::Unsupported, e),
+        heif::Error::TooLarge(e) => err(ErrKind::TooLarge, e),
+        heif::Error::Corrupt(e) => err(ErrKind::Corrupt, e),
+    }
+}
+
+/// The error of raw data that gives no picture. A DNG is damaged. For another format, rawler can have no decoder.
+fn no_raw(raw: &Raw, e: String) -> HelperError {
+    match raw.dng {
+        true => err(ErrKind::Corrupt, e),
+        false => err(ErrKind::Unsupported, e),
+    }
+}
+
+/// The photo from the raw data, not turned, with the brightness of `preview`. A preview that does not decode or that is
+/// too large changes nothing.
+fn develop(file: &File, raw: &Raw, preview: Option<Jpeg>) -> Result<DynamicImage, HelperError> {
+    let look = preview
+        .and_then(|jpeg| open_preview(file, jpeg).ok())
+        .filter(|(_, s)| u64::from(s.width) * u64::from(s.height) <= tone::MAX_PREVIEW)
+        .and_then(|(decoder, _)| DynamicImage::from_decoder(decoder).ok())
+        .and_then(|img| Look::of_preview(&img.into_rgb8()));
+    raw_bytes(file)
+        .and_then(|b| raw.develop(b, look.as_ref()))
+        .map_err(|e| no_raw(raw, e))
+}
+
+/// The decoder for the embedded preview of a RAW file and its size, after the caps.
+fn open_preview(file: &File, jpeg: Jpeg) -> Result<(impl ImageDecoder, Size), HelperError> {
+    let bytes = PreadFile::with_segs(file, vec![(jpeg.offset, jpeg.len)]);
+    let mut reader = ImageReader::with_format(BufReader::new(bytes), ImageFormat::Jpeg);
+    let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(decode_err)?;
+    let size = caps(&mut decoder, false)?;
+    Ok((decoder, size))
+}
+
+/// The picture for the thumbnail of a RAW file: the embedded preview when it is large enough, else the raw data, else a
+/// preview of any size.
+fn raw_thumb(file: &File, raw: &Raw, edge: u32) -> Result<DynamicImage, HelperError> {
+    let preview = |jpeg| {
+        let (decoder, _) = open_preview(file, jpeg)?;
+        let img = DynamicImage::from_decoder(decoder).map_err(decode_err)?;
+        // The last step to `edge` is the one of the other formats.
+        Ok(raw::shrink(img, edge.saturating_mul(2)))
+    };
+    let small = match raw.preview {
+        Some(jpeg) if jpeg.width.max(jpeg.height) >= edge => match preview(jpeg) {
+            Ok(img) => return Ok(img),
+            // Not a second decode of the same bytes.
+            Err(_) => None,
+        },
+        other => other,
+    };
+    develop(file, raw, small).or_else(|e| small.map_or(Err(e), preview))
+}
+
+/// The stored size of the photo of a RAW file, and the size of its preview. A file with raw data that does not decode has
+/// the size of its preview.
+fn raw_sizes(file: &File, raw: &Raw) -> Result<(Size, Option<Size>), HelperError> {
+    let preview = (raw.preview)
+        .and_then(|p| open_preview(file, p).ok())
+        .map(|(_, size)| size);
+    match raw.size(|| raw_bytes(file)) {
+        Ok((width, height)) => Ok((Size { width, height }, preview)),
+        Err(e) => match preview {
+            Some(size) => Ok((size, preview)),
+            None => Err(no_raw(raw, e)),
+        },
+    }
+}
+
+/// A reader for a format of `FORMATS`. An empty file is `Corrupt`. Each other format and bytes of no known format are
+/// `Unsupported`. The caller asks [`raw_of`] first: the TIFF decoder shows the small preview of a RAW file as the photo.
 fn image_reader(file: &File) -> Result<ImageReader<BufReader<PreadFile<'_>>>, HelperError> {
     let corrupt = |e: io::Error| err(ErrKind::Corrupt, e.to_string());
     if file.metadata().map_err(corrupt)?.len() == 0 {
@@ -366,9 +553,6 @@ fn image_reader(file: &File) -> Result<ImageReader<BufReader<PreadFile<'_>>>, He
         .with_guessed_format()
         .map_err(corrupt)?;
     let mut reader = match reader.format() {
-        Some(ImageFormat::Tiff) if meta::is_tiff_raw(&mut PreadFile::new(file, u64::MAX)) => {
-            return Err(err(ErrKind::Unsupported, "RAW is not supported"));
-        }
         Some(ImageFormat::Png) => ImageReader::with_format(
             BufReader::new(PreadFile::png_without_iccp(file)?),
             ImageFormat::Png,
@@ -457,56 +641,132 @@ fn orientation<B: AsRef<[u8]>>(file: &File, block: impl FnOnce() -> Option<B>) -
     .unwrap_or(Orientation::NoTransforms)
 }
 
-/// Decodes `file` (the first frame of an animation), scales it to fit in `edge` x `edge`, turns it upright by its
+/// Decodes `file` (the first frame of an animation, the preview of a RAW file), scales it to fit in `edge` x `edge`, turns it upright by its
 /// EXIF orientation, and writes it as JPEG into `out`. The reply has the perceptual hash of the upright thumbnail.
 fn thumb(file: &File, edge: u32, out: OwnedFd) -> HelperResult {
     if edge == 0 {
         return Err(err(ErrKind::Unsupported, "edge 0"));
     }
-    let (
-        decoder,
-        Size {
-            width: w,
-            height: h,
-        },
-    ) = open_decoder(file)?;
-    let orientation = orientation(file, || exif_block(file));
-    let img = DynamicImage::from_decoder(decoder).map_err(decode_err)?;
-    let mut img = if w > edge || h > edge {
+    let (img, orientation) = if let Some(heif) = heif_of(file)? {
+        // heifer turned it.
+        let img = heif.thumb(edge).map_err(heif_err)?;
+        (img.into(), Orientation::NoTransforms)
+    } else {
+        let img = match raw_of(file)? {
+            Some(raw) => raw_thumb(file, &raw, edge)?,
+            None => DynamicImage::from_decoder(open_decoder(file)?.0).map_err(decode_err)?,
+        };
+        (img, orientation(file, || exif_block(file)))
+    };
+    let mut img = if img.width() > edge || img.height() > edge {
         img.thumbnail(edge, edge)
     } else {
         img
     };
     img.apply_orientation(orientation);
     let phash = phash::phash(&img).to_be_bytes();
-    let rgb = img.into_rgb8();
+    let (size, len) = write_jpeg(&img.into_rgb8(), JPEG_QUALITY, &out)?;
+    Ok(Payload::Thumb { size, len, phash })
+}
+
+/// Writes `rgb` as a JPEG into `out`. Gives its size and the length of the JPEG.
+fn write_jpeg(
+    rgb: &image::RgbImage,
+    quality: u8,
+    out: &OwnedFd,
+) -> Result<(Size, u64), HelperError> {
     let mut map = OutMap::new(out.as_fd()).map_err(|e| err(ErrKind::Internal, e.to_string()))?;
     let cap = map.len();
     let mut w_out: &mut [u8] = &mut map;
-    JpegEncoder::new_with_quality(&mut w_out, JPEG_QUALITY)
-        .encode_image(&rgb)
+    JpegEncoder::new_with_quality(&mut w_out, quality)
+        .encode_image(rgb)
         .map_err(|e| err(ErrKind::TooLarge, e.to_string()))?;
     w_out.flush().ok();
     let len = cap - w_out.len();
-    Ok(Payload::Thumb {
-        size: Size {
-            width: rgb.width(),
-            height: rgb.height(),
-        },
-        len: len as u64,
-        phash,
-    })
+    let (width, height) = rgb.dimensions();
+    Ok((Size { width, height }, len as u64))
+}
+
+/// The stored preview (VIEW-014): the picture of [`full`], not larger than `edge` x `edge`, as a JPEG. It has the pixels
+/// that the full view shows, so it carries no ICC profile. The raw data of a RAW file must decode: its embedded preview
+/// is not a stand-in. A JPEG has no alpha channel, so a picture with a transparent pixel is `Unsupported`.
+fn stored_preview(file: &File, edge: u32, out: OwnedFd) -> HelperResult {
+    if edge == 0 {
+        return Err(err(ErrKind::Unsupported, "edge 0"));
+    }
+    let (img, orientation) = if let Some(heif) = heif_of(file)? {
+        // heifer turned it.
+        let (width, height) = heif.size();
+        let img = if u64::from(width) * u64::from(height) > MAX_WHOLE_HEIF {
+            heif.thumb(edge).map_err(heif_err)?
+        } else {
+            let mut px = vec![0; width as usize * height as usize * 4];
+            heif.decode(&mut px).map_err(heif_err)?;
+            image::RgbaImage::from_raw(width, height, px)
+                .ok_or_else(|| err(ErrKind::Internal, "wrong pixel count"))?
+        };
+        (img.into(), Orientation::NoTransforms)
+    } else {
+        let img = match raw_of(file)? {
+            Some(raw) => develop(file, &raw, raw.preview)?,
+            None => DynamicImage::from_decoder(open_decoder(file)?.0).map_err(decode_err)?,
+        };
+        (img, orientation(file, || exif_block(file)))
+    };
+    let img = match img.color().has_alpha() {
+        true => {
+            let rgba = img.into_rgba8();
+            if rgba.pixels().any(|p| p.0[3] != 255) {
+                return Err(err(ErrKind::Unsupported, "a transparent picture"));
+            }
+            DynamicImage::from(rgba)
+        }
+        false => img,
+    };
+    let mut img = raw::shrink(img.into_rgb8().into(), edge);
+    img.apply_orientation(orientation);
+    let (size, len) = write_jpeg(&img.into_rgb8(), PREVIEW_QUALITY, &out)?;
+    Ok(Payload::Jpeg { size, len })
 }
 
 /// Decodes `file` (the first frame of an animation) at its full size for the viewer, turns it upright by its EXIF
 /// orientation, and writes it as tightly packed RGBA8 into `out`. The main process sizes `out` from the probe. The
 /// declared size of the decoder, turned upright, must fill `out` exactly, else the result is `TooLarge` before the
 /// decoder allocates the image: `check_reply` needs the exact buffer length.
-fn full(file: &File, format: vernicia_proto::PixelFormat, out: OwnedFd) -> HelperResult {
+///
+/// A RAW file gives its raw data, or its embedded preview when `preview` is set. An error of the raw data never gives the
+/// preview by itself: the main process asks for it, so that it knows what it shows.
+fn full(
+    file: &File,
+    format: vernicia_proto::PixelFormat,
+    preview: bool,
+    out: OwnedFd,
+) -> HelperResult {
     if format != vernicia_proto::PixelFormat::Rgba8 {
         return Err(err(ErrKind::Unsupported, format!("{format:?} output")));
     }
-    let (decoder, stored) = open_decoder(file)?;
+    type Decode<'a> = Box<dyn FnOnce() -> Result<DynamicImage, HelperError> + 'a>;
+    fn decode<'a>((decoder, size): (impl ImageDecoder + 'a, Size)) -> (Decode<'a>, Size) {
+        let run = || DynamicImage::from_decoder(decoder).map_err(decode_err);
+        (Box::new(run), size)
+    }
+    if let Some(heif) = heif_of(file)? {
+        return full_heif(&heif, preview, out);
+    }
+    let raw = raw_of(file)?;
+    let (run, stored) = match (&raw, preview) {
+        (None, false) => decode(open_decoder(file)?),
+        (Some(raw), false) => {
+            let size = raw.size(|| raw_bytes(file));
+            let (width, height) = size.map_err(|e| no_raw(raw, e))?;
+            let run: Decode = Box::new(|| develop(file, raw, raw.preview));
+            (run, Size { width, height })
+        }
+        (raw, true) => match raw.as_ref().and_then(|r| r.preview) {
+            Some(jpeg) => decode(open_preview(file, jpeg)?),
+            None => return Err(err(ErrKind::Unsupported, "no embedded preview")),
+        },
+    };
     let orientation = orientation(file, || exif_block(file));
     let turned = matches!(
         orientation,
@@ -520,20 +780,13 @@ fn full(file: &File, format: vernicia_proto::PixelFormat, out: OwnedFd) -> Helpe
     } else {
         (stored.width, stored.height)
     };
-    let mut map = OutMap::new(out.as_fd()).map_err(|e| err(ErrKind::Internal, e.to_string()))?;
-    let need = u64::from(width) * u64::from(height) * 4;
-    if need != map.len() as u64 {
-        return Err(err(
-            ErrKind::TooLarge,
-            format!("{width} x {height} pixels, buffer {}", map.len()),
-        ));
-    }
-    let mut img = DynamicImage::from_decoder(decoder).map_err(decode_err)?;
+    let mut map = full_map(&out, width, height)?;
+    let mut img = run()?;
     img.apply_orientation(orientation);
     let rgba = img.into_rgba8();
     let px = rgba.as_raw();
     // The decoder can give another size than it declared.
-    if px.len() != map.len() {
+    if rgba.dimensions() != (width, height) || px.len() != map.len() {
         return Err(err(
             ErrKind::Corrupt,
             format!("{} x {} decoded pixels", rgba.width(), rgba.height()),
@@ -544,6 +797,30 @@ fn full(file: &File, format: vernicia_proto::PixelFormat, out: OwnedFd) -> Helpe
         width: rgba.width(),
         height: rgba.height(),
     }))
+}
+
+/// The buffer of a full image. It must have exactly the bytes of `width` x `height`: the check comes before the decode.
+fn full_map(out: &OwnedFd, width: u32, height: u32) -> Result<OutMap, HelperError> {
+    let map = OutMap::new(out.as_fd()).map_err(|e| err(ErrKind::Internal, e.to_string()))?;
+    let need = u64::from(width) * u64::from(height) * 4;
+    if need != map.len() as u64 {
+        return Err(err(
+            ErrKind::TooLarge,
+            format!("{width} x {height} pixels, buffer {}", map.len()),
+        ));
+    }
+    Ok(map)
+}
+
+/// As [`full`], for a HEIC, HEIF or AVIF file. Such a file has no embedded preview.
+fn full_heif(heif: &Heif, preview: bool, out: OwnedFd) -> HelperResult {
+    if preview {
+        return Err(err(ErrKind::Unsupported, "no embedded preview"));
+    }
+    let (width, height) = heif.size();
+    let mut map = full_map(&out, width, height)?;
+    heif.decode(&mut map).map_err(heif_err)?;
+    Ok(Payload::Pixels(Size { width, height }))
 }
 
 /// Decodes the JPEG of each item (a thumbnail from the cache) into its `out` as tightly packed RGBA8 at the start of
@@ -671,19 +948,99 @@ where
     }
 }
 
+/// True for the start of an MP4, MOV or 3GP file.
+fn is_video(file: &File) -> bool {
+    let mut head = [0; 12];
+    PreadFile::new(file, 12).read_exact(&mut head).is_ok() && vernicia_proto::is_video(&head)
+}
+
+/// The values of a video (MED-031) from its boxes. Nothing here decodes a frame, so `Thumb` and `Full` of a video stay
+/// `Unsupported`.
+fn video_probe(file: &File) -> HelperResult {
+    let corrupt = |e: io::Error| err(ErrKind::Corrupt, e.to_string());
+    let len = file.metadata().map_err(corrupt)?.len();
+    let v = video::video(&mut PreadFile::new(file, u64::MAX), len).map_err(|e| match e {
+        video::Error::NoVideo => err(ErrKind::Unsupported, "the file has no pictures"),
+        video::Error::Corrupt(why) => err(ErrKind::Corrupt, why),
+    })?;
+    let (width, height) = v.size;
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(err(
+            ErrKind::TooLarge,
+            "the pictures of the video are too large",
+        ));
+    }
+    let mut info = ProbeInfo {
+        size: Size { width, height },
+        orientation: v.orientation,
+        capture_time: v.capture.map(|c| CaptureTime {
+            local: c.local,
+            offset: c.offset,
+        }),
+        gps: v.gps.map(|(lat, lon)| Gps { lat, lon }),
+        make: None,
+        model: None,
+        lens: None,
+        exposure_time: None,
+        f_number: None,
+        focal_length: None,
+        iso: None,
+        embedded_preview: None,
+        raw: false,
+        subsec_ms: None,
+        burst_id: None,
+        seq_no: None,
+        single_shot: false,
+        body_serial: None,
+        video: Some(Video {
+            duration_ms: v.duration_ms,
+            utc: v.utc,
+            codec: v.codec,
+        }),
+    };
+    info.sanitize();
+    Ok(Payload::Probe(Box::new(info)))
+}
+
 /// The stored pixel size from the image decoder, and the orientation and the EXIF metadata of MED-003 from the EXIF
-/// block. A burst identifier comes from the MakerNote, or else from the Samsung trailer at the end of a JPEG. Only a
-/// JPEG gets the trailer read: in another format, a forged identifier would cost only a few appended bytes.
+/// block. A burst identifier comes from the MakerNote, or else from the Samsung trailer at the end of a JPEG or a HEIF file.
+/// Only these get the trailer read: in another format, a forged identifier would cost only a few appended bytes.
 /// `ProbeInfo::sanitize` drops each value that `check_reply` would reject, so that one bad tag does not lose the
 /// rest. Probe reads only the headers: a file with a good header and damaged pixels gives a probe and no thumbnail.
 fn probe(file: &File) -> HelperResult {
-    let reader = image_reader(file)?;
-    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
-    // The limit of the decoder has no effect: a probe decodes nothing.
-    let size = caps(&mut reader.into_decoder().map_err(decode_err)?, false)?;
-    let block = exif_block(file);
-    // The same source as the thumbnail, so the two never disagree.
-    let orientation = orientation(file, || block.as_deref());
+    if is_video(file) {
+        return video_probe(file);
+    }
+    let heif = heif_of(file)?;
+    let raw = match heif {
+        Some(_) => None,
+        None => raw_of(file)?,
+    };
+    let is_raw = raw.is_some();
+    let (samsung, (size, embedded_preview)) = match raw {
+        _ if let Some(heif) = &heif => {
+            let (width, height) = heif.size();
+            (true, (Size { width, height }, None))
+        }
+        Some(raw) => (false, raw_sizes(file, &raw)?),
+        None => {
+            let reader = image_reader(file)?;
+            let jpeg = reader.format() == Some(ImageFormat::Jpeg);
+            // The limit of the decoder has no effect: a probe decodes nothing.
+            let size = caps(&mut reader.into_decoder().map_err(decode_err)?, false)?;
+            (jpeg, (size, None))
+        }
+    };
+    let (block, orientation) = match &heif {
+        // The decode turns the picture. The orientation in the EXIF block is only a note.
+        Some(heif) => (heif.exif(MAX_EXIF_SCAN), Orientation::NoTransforms),
+        None => {
+            let block = exif_block(file);
+            // The same source as the thumbnail, so the two never disagree.
+            let orientation = orientation(file, || block.as_deref());
+            (block, orientation)
+        }
+    };
     let m = block.map(meta::parse).unwrap_or_default();
     let ratio = |r: Option<meta::Ratio>| {
         r.map(|r| Ratio {
@@ -706,14 +1063,18 @@ fn probe(file: &File) -> HelperResult {
         f_number: ratio(m.f_number),
         focal_length: ratio(m.focal_length),
         iso: m.iso,
-        embedded_preview: None,
+        embedded_preview,
+        raw: is_raw,
         subsec_ms: m.subsec_ms,
         burst_id: m.burst_id.or_else(|| {
-            jpeg.then(|| meta::samsung_burst(&mut PreadFile::new(file, u64::MAX)))
+            samsung
+                .then(|| meta::samsung_burst(&mut PreadFile::new(file, u64::MAX)))
                 .flatten()
         }),
         seq_no: m.seq_no,
+        single_shot: m.single_shot,
         body_serial: m.body_serial,
+        video: None,
     };
     info.sanitize();
     Ok(Payload::Probe(Box::new(info)))
@@ -838,7 +1199,7 @@ mod tests {
 }
 
 /// Test behaviour for IT-ARC-010 and IT-ARC-011. It exists only with the feature `it`. A release build ignores
-/// its arguments.
+/// these arguments.
 #[cfg(feature = "it")]
 mod test_mode {
     use super::*;
@@ -848,12 +1209,20 @@ mod test_mode {
     /// protocol version, then the extra frame of `extra`. `--it-full <w>x<h>`: each `Full` request gets the reply
     /// `Pixels` with this size and no decode, as a compromised helper can send. `--it-motion <reply>`: a `Motion`
     /// request for a file that starts or ends with `!` gets the hostile reply of `motion`. A JPEG can end with it.
+    /// `--it-no-pool`: no call of `pool` (the control of its test). `--it-raw <action>`: a `Full` request for
+    /// the full picture does `abort`, as a decoder that a hostile RAW file stops. `--it-thread <k>`: the action of
+    /// `--it-ping` runs in the thread `k` of the pool, not in the main thread. `--it-probe-lie`: the reply of a `Probe`
+    /// says that a photo is a video, and that a video is a photo.
     pub struct TestMode {
         no_sandbox: bool,
         action: Option<String>,
         hello: Option<String>,
         full: Option<Size>,
         motion: Option<String>,
+        no_pool: bool,
+        raw: Option<String>,
+        thread: Option<usize>,
+        probe_lie: bool,
     }
 
     #[expect(unsafe_code)]
@@ -900,11 +1269,36 @@ mod test_mode {
                     })
                 }),
                 motion: value("--it-motion"),
+                no_pool: args.iter().any(|a| a == "--it-no-pool"),
+                raw: value("--it-raw"),
+                thread: value("--it-thread").map(|k| k.parse().unwrap()),
+                probe_lie: args.iter().any(|a| a == "--it-probe-lie"),
             }
+        }
+
+        pub fn probe(&self, mut r: HelperResult) -> HelperResult {
+            if let (true, Ok(Payload::Probe(p))) = (self.probe_lie, &mut r) {
+                p.video = match p.video {
+                    Some(_) => None,
+                    None => Some(Video::default()),
+                };
+            }
+            r
         }
 
         pub fn full(&self) -> Option<Size> {
             self.full
+        }
+
+        pub fn no_pool(&self) -> bool {
+            self.no_pool
+        }
+
+        /// Runs the action of `--it-raw`.
+        pub fn on_raw(&self) {
+            if self.raw.as_deref() == Some("abort") {
+                std::process::abort();
+            }
         }
 
         /// `abort`, `hang`, `err` (an `Err` reply), `internal` and `sandbox` (the same of that kind),
@@ -978,8 +1372,18 @@ mod test_mode {
             self.action.is_some()
         }
 
+        /// Runs the action of `--it-ping` in the thread of `--it-thread`.
+        pub fn run(&self, fds: &[OwnedFd]) -> HelperResult {
+            let Some(k) = self.thread else {
+                return self.act(fds);
+            };
+            let all = rayon::broadcast(|c| (c.index() == k).then(|| self.act(fds)));
+            all.into_iter().flatten().next().expect("a thread `k`")
+        }
+
         /// `connect:<port>` to 127.0.0.1, `write:<path>` (open and write a file), `write-fd` (write into the first
-        /// fd of the request), `log` (stderr lines), `hang`, `busy`, `abort` or `raise:<signal>` to itself. The
+        /// fd of the request), `log` (stderr lines), `hang`, `busy`, `abort`, `pool-panic` (a panic in
+        /// each other thread of the pool) or `raise:<signal>` to itself. The
         /// reply is `Ok` when the try succeeded.
         /// `inflight` and `inflight:nofd` reply `Err`, and `after_reply` sends the extra frame. `flood` writes
         /// 5000 lines of 2000 bytes to stderr and replies `Err`. `spin` writes newlines to stderr until the kill.
@@ -987,7 +1391,7 @@ mod test_mode {
         /// that is until the reader spent the budget and closed the pipe, then replies `Err` and blocks. A flood
         /// after an `Err` reply would race with the stop that follows the reply. These actions ignore write errors,
         /// as a hostile helper that ignores EPIPE.
-        pub fn run(&self, fds: &[OwnedFd]) -> HelperResult {
+        fn act(&self, fds: &[OwnedFd]) -> HelperResult {
             let action = self.action.as_deref().unwrap_or_default();
             let fail = |e: std::io::Error| err(ErrKind::Sandbox, e.to_string());
             match action.split_once(':').unwrap_or((action, "")) {
@@ -1037,6 +1441,19 @@ mod test_mode {
                     }
                 }
                 ("abort", _) => std::process::abort(),
+                // Each thread of the pool panics, but not this one.
+                ("pool-panic", _) => {
+                    let all = || rayon::broadcast(|c| assert_eq!(c.index(), 0, "a pool thread"));
+                    if std::panic::catch_unwind(all).is_ok() {
+                        return Err(err(ErrKind::Internal, "no panic"));
+                    }
+                }
+                ("read-refused", path) => match File::open(path) {
+                    Ok(_) => return Err(err(ErrKind::Internal, "the file opened")),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    Err(e) => return Err(err(ErrKind::Internal, e.to_string())),
+                },
+                ("cpus", _) => drop(std::thread::available_parallelism().unwrap()),
                 ("raise", n) => drop(raise(n.parse().unwrap())),
                 ("inflight", _) => return Err(err(ErrKind::Internal, "inflight")),
                 _ => return Err(err(ErrKind::Unsupported, "unknown test action")),
@@ -1068,8 +1485,15 @@ mod test_mode {
         pub fn full(&self) -> Option<Size> {
             None
         }
+        pub fn no_pool(&self) -> bool {
+            false
+        }
+        pub fn on_raw(&self) {}
         pub fn motion(&self, _: &[OwnedFd]) -> Option<HelperResult> {
             None
+        }
+        pub fn probe(&self, r: HelperResult) -> HelperResult {
+            r
         }
         pub fn after_hello(&self, _: &Channel) {}
         pub fn after_reply(&self, _: &Channel) {}

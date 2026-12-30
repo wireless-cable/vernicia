@@ -1,21 +1,56 @@
 using Gtk 4.0;
 
-// One line of the import report (IMP-040). The glue sets the text and shows the button only for a line with the
-// action *Import anyway* (LIB-017).
+// One row of the import report (IMP-041): the heading of a group, or a line with its previews (import-preview.blp). The glue shows
+// one of the two. The button shows only for a line with the action *Import anyway* (LIB-017).
 Box row {
-  spacing: 12;
+  orientation: vertical;
 
-  Label text {
-    wrap: true;
-    wrap-mode: word_char;
-    xalign: 0;
-    hexpand: true;
-    selectable: true;
+  Box head {
+    spacing: 6;
+
+    styles [
+      "import-group",
+    ]
+
+    Label title {
+      accessible-role: heading;
+
+      styles [
+        "heading",
+      ]
+    }
+
+    Label count {
+      styles [
+        "dimmed",
+      ]
+    }
   }
 
-  Button anyway {
-    label: _("Import Anyway");
-    valign: center;
-    action-name: "import.anyway";
+  Box line {
+    spacing: 12;
+
+    styles [
+      "import-line",
+    ]
+
+    Box previews {
+      spacing: 6;
+    }
+
+    Label text {
+      wrap: true;
+      wrap-mode: word_char;
+      xalign: 0;
+      hexpand: true;
+      selectable: true;
+    }
+
+    Button anyway {
+      label: _("Import Anyway");
+      valign: center;
+      action-name: "import.anyway";
+      action-target: "uint32 0";
+    }
   }
 }

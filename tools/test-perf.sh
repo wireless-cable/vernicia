@@ -10,14 +10,21 @@
 #   Then the same with an empty thumbnail cache in the folder of the run: the helpers make each thumbnail. The shader
 #   caches stay.
 #   VERNICIA_PERF_HAND=0 leaves it out.
+# - Row, only with VERNICIA_PERF_ROW=1: forty times 0.3 s down and 0.3 s up at 2,000 px/s, so the row of the library slides
+#   (VIEW-017). The limit and the raw file are as for the hand.
 # - Start: five starts with a warm cache. Then five starts after the script asked the kernel to drop the cached pages of
 #   the databases, the programs and their libraries. A page that another program maps stays, so this is not a full cold
 #   start: a time above the limit fails, and a time below it proves nothing.
 #
-# tools/test-perf.sh --table <raw file> judges a raw file again (scroll-*.txt or hand-*.txt of VERNICIA_PERF_OUT) and
-# measures nothing.
+# tools/test-perf.sh --viewer <library> measures only the viewer, on a library of `mkreflib --large`: ten steps in the
+# window and on the full screen, five times to the full screen and back, a slideshow, and the controls. A point changes in
+# each frame, so that each refresh of the monitor needs a frame.
+#
+# tools/test-perf.sh --table <raw file> judges a raw file again (scroll-*.txt, hand-*.txt or viewer-*.txt of
+# VERNICIA_PERF_OUT) and measures nothing.
 #
 # VERNICIA_PERF_MODE=WIDTHxHEIGHT@RATE sets the size and the rate of the monitor (default 2560x1440@60).
+# VERNICIA_PERF_SIZE=PERCENT sets the size of the pictures of the grid, from 50 to 400 (default 100).
 # VERNICIA_PERF_RENDERERS sets the renderers (default "gl vulkan"). VERNICIA_PERF_START=0 leaves out the starts.
 #
 # A refresh of the monitor with no new frame during a scroll is a missed refresh. The table counts the late frames by
@@ -68,7 +75,9 @@ scroll_rows() {
             p = $2 + 0
             if ($3 == 0) untimed[p]++
             else {
-                # A frame time is the time between two frames on the screen, also over the change of the phase.
+                # The rest draws no frame, so the time from the rest to the first step is no frame time.
+                if (p == 1 && !(p in first)) last = 0
+                # A frame time is the time between two frames on the screen, also over the change from phase 1 to 2.
                 if (last && $3 - last > longest[p]) longest[p] = $3 - last
                 slots = last ? int(($3 - last) * rate / 1e6 + 0.5) : 0
                 if (slots > 1) { missed[p] += slots - 1; late[p, slots > 3 ? 3 : slots - 1]++ }
@@ -160,6 +169,39 @@ hand_row() {
     IFS='	' read -r value ok <"$run/rows"
     row "PERF-001, VIEW-011" "longest frame, starts, stops and turns with the $3 cache, $1" "50 ms or less" "$value" "$ok" "$4"
 }
+# viewer_rows <gl|vulkan> <raw file> <load>: judges the raw file of the viewer. The phases are in `fullscreen::measure`.
+viewer_rows() {
+    # Only the frames inside one phase count.
+    awk -v r="$1" -v rate="$rate" '
+        BEGIN {
+            split("next in the window|enter the full screen|leave the full screen|next on the full screen|slideshow|" \
+                "controls show|controls hide|zoom with the wheel|zoom with a pinch", name, "|")
+        }
+        $1 == "note" && / loaded / { steps++; ready += / loaded true/ }
+        $1 != "frame" { next }
+        $2 != p { last = 0 }
+        { p = $2; if ($4 > work[p]) work[p] = $4 }
+        !$3 { untimed[p]++; next }
+        last {
+            n[p]++
+            if ($3 - last > longest[p]) longest[p] = $3 - last
+            slots = int(($3 - last) * rate / 1e6 + 0.5)
+            if (slots > 1) { missed[p] += slots - 1; late[p, slots > 3 ? 3 : slots - 1]++ }
+        }
+        { last = $3 }
+        END {
+            limited = r == "gl" && (rate == 60 || rate == 144)
+            for (p = 1; p <= 9; p++)
+                printf "PERF-001\tviewer, %s, %s\t%s\t%d missed refreshes in %d frames: %d, %d and %d frames came 1, 2 and 3 or more refreshes late, longest %.1f ms (UI thread %.1f ms)\t%s\n", \
+                    name[p], r, limited ? "no frame 2 or more refreshes late" : "no limit", missed[p], n[p], \
+                    late[p, 1], late[p, 2], late[p, 3], longest[p] / 1000, work[p] / 1000, \
+                    (limited ? (n[p] > 0 && !late[p, 2] && !late[p, 3]) : "-")
+            printf "VIEW-026\tviewer, steps with a loaded picture, %s\tall\t%d of %d\t%d\n", r, ready, steps, (steps > 0 && ready == steps)
+        }' "$2" >"$run/rows"
+    while IFS='	' read -r req what limit value ok; do
+        row "$req" "$what" "$limit" "$value" "$ok" "$3"
+    done <"$run/rows"
+}
 print_table() {
     echo
     echo '| Requirement | What | Limit | Measured | Result | Load average |'
@@ -174,17 +216,19 @@ if [ "${1-}" = --table ]; then
     [ -f "$raw" ] && [ -r "$raw" ] || { echo "test-perf: cannot read the file $raw" >&2; exit 2; }
     renderer=$(sed -n 's/^renderer Gsk\(.*\)Renderer$/\1/p' "$raw" | tr '[:upper:]' '[:lower:]')
     rate=$(awk '$1 == "refresh" && $2 > 0 { r = 1e6 / $2 } END { if (r) printf "%.0f", r }' "$raw")
-    # scroll-*.txt has the phases 0 to 2, hand-*.txt has more.
+    # scroll-*.txt has the phases 0 to 2, hand-*.txt has more, and only viewer-*.txt has notes.
     phases=$(awk '$1 == "frame" && $2 > p { p = $2 } END { print p + 0 }' "$raw")
     case $renderer in gl | vulkan) ;; *) phases=0 ;; esac
     [ -n "$rate" ] && [ "$phases" -ge 2 ] || {
-        echo "test-perf: $raw is not a raw file scroll-*.txt or hand-*.txt of VERNICIA_PERF_OUT" >&2
+        echo "test-perf: $raw is not a raw file scroll-*.txt, hand-*.txt or viewer-*.txt of VERNICIA_PERF_OUT" >&2
         exit 2
     }
     run=$(mktemp -d)
     trap 'rm -rf "$run"' EXIT
     echo "$raw, $renderer at $rate Hz"
-    if [ "$phases" = 2 ]; then
+    if grep -q '^note ' "$raw"; then
+        viewer_rows "$renderer" "$raw" recorded
+    elif [ "$phases" = 2 ]; then
         scroll_rows "$renderer" "$raw" recorded
     else
         hand_row "$renderer" "$raw" recorded recorded
@@ -192,7 +236,12 @@ if [ "${1-}" = --table ]; then
     print_table
     exit
 fi
-lib=$(realpath -e "${1:?usage: tools/test-perf.sh <reference library> [seconds]}")
+viewer=0
+if [ "${1-}" = --viewer ]; then
+    viewer=1
+    shift
+fi
+lib=$(realpath -e "${1:?usage: tools/test-perf.sh [--viewer] <reference library> [seconds]}")
 seconds=${2:-60}
 fast=${VERNICIA_PERF_FAST:-0}
 mode=${VERNICIA_PERF_MODE:-2560x1440@60}
@@ -215,7 +264,8 @@ trap 'rm -rf "$run"' EXIT
 trap 'exit 130' INT TERM
 home=$run/home
 mkdir -p "$home" "$run/config/vernicia"
-printf 'library_folder = "%s"\n' "$lib/library" >"$run/config/vernicia/settings.toml"
+printf 'library_folder = "%s"\npicture_size = %s\n' "$lib/library" "${VERNICIA_PERF_SIZE:-100}" \
+    >"$run/config/vernicia/settings.toml"
 
 # Runs vernicia one time: app <gl|vulkan> <output file> <scroll script> [cache folder]. gl sets no GSK_RENDERER: the
 # renderer that vernicia then uses must be GL.
@@ -259,6 +309,19 @@ app() {
     [ -z "${VERNICIA_PERF_OUT-}" ] || { mkdir -p "$VERNICIA_PERF_OUT" && cp "$run"/*.txt "$run"/*.log "$VERNICIA_PERF_OUT"; }
 }
 
+if [ "$viewer" = 1 ]; then
+    for each in $renderers; do
+        # The first run fills the shader cache, and it makes stored previews.
+        app "$each" "$run/warm-$each.txt" '5000:3'
+        before=$(load)
+        app "$each" "$run/viewer-$each.txt" viewer
+        viewer_rows "$each" "$run/viewer-$each.txt" "$before to $(load)"
+    done
+    echo "Window $mode, $(nproc) logical CPUs, $(sed -n 's/^note window: //p' "$run/viewer-${renderers%% *}.txt")"
+    print_table
+    exit
+fi
+
 for r in $renderers; do
     # The limits apply with a warm shader cache: one scroll that does not count.
     app "$r" "$run/warm-$r.txt" '5000:3 20000:3'
@@ -290,6 +353,18 @@ if [ "${VERNICIA_PERF_HAND:-1}" = 1 ]; then
             app "$each" "$run/hand-$cache-$each.txt" "$turns" "$dir"
             hand_row "$each" "$run/hand-$cache-$each.txt" "$cache" "$before to $(load)"
         done
+    done
+fi
+
+if [ "${VERNICIA_PERF_ROW:-0}" = 1 ]; then
+    # The odd phases count. The start is far from the top, where the row always shows.
+    turns='0:2 5000:1 0:0.5'
+    i=0
+    while [ "$i" -lt 40 ]; do turns="$turns 2000:0.3 0:0.05 -2000:0.3 0:0.05"; i=$((i + 1)); done
+    for each in $renderers; do
+        before=$(load)
+        app "$each" "$run/hand-row-$each.txt" "$turns"
+        hand_row "$each" "$run/hand-row-$each.txt" "row and the full" "$before to $(load)"
     done
 fi
 

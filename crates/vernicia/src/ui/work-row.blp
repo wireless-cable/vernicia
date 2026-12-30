@@ -1,0 +1,58 @@
+using Gtk 4.0;
+
+// One work of the list (UI-008). The glue shows the parts that the work has.
+Box row {
+  orientation: vertical;
+  spacing: 6;
+
+  styles [
+    "work-row",
+  ]
+
+  Box {
+    spacing: 12;
+
+    Label name {
+      xalign: 0;
+      hexpand: true;
+      ellipsize: end;
+    }
+
+    Label count {
+      styles [
+        "dimmed",
+        "numeric",
+      ]
+    }
+
+    // A child label, so that the accessible name can have the name of the work.
+    Button cancel {
+      valign: center;
+
+      styles [
+        "text-button",
+      ]
+
+      child: Label {
+        label: _("Cancel");
+      };
+    }
+  }
+
+  // The path can be long.
+  Label detail {
+    xalign: 0;
+    ellipsize: middle;
+
+    styles [
+      "caption",
+      "dimmed",
+    ]
+  }
+
+  ProgressBar bar {
+    accessibility {
+      labelled-by: name;
+    }
+  }
+}

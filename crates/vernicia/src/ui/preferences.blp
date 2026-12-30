@@ -1,68 +1,68 @@
 using Gtk 4.0;
 using Adw 1;
 
-// The settings dialog (SET-007). The order of the choices is the one of the lists in `vernicia_core::settings`.
-Adw.PreferencesWindow dialog {
+// The settings dialog (SET-001).
+Adw.PreferencesDialog dialog {
   title: _("Preferences");
-  modal: true;
-  destroy-with-parent: true;
   search-enabled: false;
-  default-width: 520;
-  default-height: 460;
+  content-width: 520;
 
   Adw.PreferencesPage {
     Adw.PreferencesGroup {
       title: _("Library");
 
-      Adw.ComboRow ruler_style {
-        title: _("Date Ruler");
+      // The glue sets the subtitle to the path. A path is no markup.
+      Adw.ActionRow library_folder {
+        title: _("Library Folder");
+        use-markup: false;
+        subtitle-selectable: true;
 
-        model: StringList {
-          strings [
-            _("Ruler"),
-            _("Calendar"),
-            _("Timeline"),
-            _("Month Bands"),
+        // A child label keeps the accessible name below.
+        [suffix]
+        Button {
+          valign: center;
+          action-name: "win.choose-library";
+
+          styles [
+            "text-button",
           ]
-        };
-      }
 
-      Adw.ComboRow grid_view {
-        title: _("Rows");
+          child: Label {
+            label: _("Change…");
+          };
 
-        model: StringList {
-          strings [
-            _("Continuous"),
-            _("Separated by Month"),
-            _("Separated by Date"),
-          ]
-        };
+          accessibility {
+            label: _("Change the Library Folder…");
+          }
+        }
       }
     }
 
     Adw.PreferencesGroup {
-      title: _("Pictures");
+      title: _("Slideshow");
 
-      Adw.ComboRow transition {
-        title: _("Change of the Picture");
-
-        model: StringList {
-          strings [
-            _("Slide"),
-            _("Fade"),
-          ]
-        };
+      // The time (SET-008). The glue sets the limits.
+      Adw.SpinRow slideshow_seconds {
+        title: _("Time for Each Picture");
+        subtitle: _("In seconds");
       }
+    }
 
-      Adw.ComboRow transition_ms {
-        title: _("Speed of the Transitions");
+    Adw.PreferencesGroup {
+      title: _("Events");
+
+      // The design of the objects with many pictures (SET-008), in the order of `settings::OBJECT_DESIGNS`.
+      Adw.ComboRow object_design {
+        title: _("Look of Imports and Events");
 
         model: StringList {
           strings [
-            _("Fast (120 ms)"),
-            _("Normal (180 ms)"),
-            _("Slow (250 ms)"),
-            _("Off"),
+            _("Tiles"),
+            _("One Large and Three Small"),
+            _("Stack"),
+            _("Fan"),
+            _("Strip"),
+            _("Folder"),
           ]
         };
       }

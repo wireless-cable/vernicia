@@ -35,6 +35,17 @@ pub const MOTION_STOPPED: &str = "vernicia could not read the video part to its 
 /// A helper serves this count of requests, then the slot starts a new one. The helper also ends by itself after
 /// this count.
 pub const MAX_REQUESTS: u32 = 256;
+/// The most threads that a helper can have. The viewer helper has them when there are as many CPUs: with 8 threads, a
+/// JPEG XL photo opens in 8 to 17 percent less time than with 4.
+pub const MAX_THREADS: u8 = 8;
+/// The argument of a helper with more than one thread. The next argument is the count.
+pub const THREADS_ARG: &str = "--threads";
+
+/// The threads of the viewer helper, for the raw data of a RAW photo: not more than the CPUs of this process.
+pub fn viewer_threads() -> u8 {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS.into())) as u8
+}
+
 /// After the kill, the stderr reader of a helper gets this long to end. Then it is detached.
 const LOG_JOIN: Duration = Duration::from_secs(1);
 /// The reader keeps at most this many bytes of one stderr line. It drops the rest of the line. One byte more than
@@ -110,7 +121,7 @@ pub enum ProcError {
     /// The helper did not start, a request did not go out, or a signal of `END_SIGNALS` ended the helper. This says
     /// nothing about the file.
     Spawn(io::Error),
-    /// The `Hello` of the helper failed `check_reply`. The helper gets no work.
+    /// The `Hello` of the helper failed `check_reply`, or it names another count of threads. The helper gets no work.
     Hello(vernicia_proto::Error),
     /// Crash, hang (`ChannelError::Timeout`) or a closed socket. The helper is killed.
     Channel(ChannelError),
@@ -246,6 +257,8 @@ pub struct HelperProc {
     _exe: OwnedFd,
     args: Vec<String>,
     role: Role,
+    /// The threads that each helper of the slot must have.
+    threads: u8,
     log: LogFactory,
     budget: Arc<Mutex<LogBudget>>,
     running: Option<Running>,
@@ -288,6 +301,7 @@ impl HelperProc {
             _exe: exe,
             args: args.iter().map(|&a| a.to_owned()).collect(),
             role,
+            threads: 1,
             log,
             budget: Arc::new(Mutex::new(LogBudget::new())),
             running: None,
@@ -300,6 +314,14 @@ impl HelperProc {
             stop: Arc::default(),
             job_stop: None,
         })
+    }
+
+    /// Each helper of this slot gets `n` threads (1 to `MAX_THREADS`) for the raw data of a RAW photo. The slot refuses a
+    /// helper whose `Hello` names another count. Without this call, a helper has one thread.
+    pub fn with_threads(mut self, n: u8) -> HelperProc {
+        self.threads = n;
+        self.args.extend([THREADS_ARG.into(), n.to_string()]);
+        self
     }
 
     /// The process id of the running helper.
@@ -338,7 +360,14 @@ impl HelperProc {
 
     fn start(&mut self, timeout: Duration) -> Result<Running, ProcError> {
         let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        let mut helper = Helper::spawn(&self.program, &args, &[]).map_err(ProcError::Spawn)?;
+        // glibc gives each thread 64 MiB of the address space for its own `malloc` arena, which a large photo needs. When an
+        // allocation fails, it can also ask for the CPU count, and seccomp kills the process at this system call. With one
+        // arena, it does neither, and the decode takes the same time.
+        let env: &[_] = match self.threads {
+            1 => &[],
+            _ => &[("MALLOC_ARENA_MAX", "1")],
+        };
+        let mut helper = Helper::spawn(&self.program, &args, env).map_err(ProcError::Spawn)?;
         let sink = Arc::new(Mutex::new((self.log)()));
         let log_spent = Arc::new(AtomicBool::new(false));
         // An early return drops `helper`, which kills and reaps it.
@@ -378,14 +407,23 @@ impl HelperProc {
             .helper
             .reply(timeout, &self.stopped())
             .map_err(|e| channel_error(&mut running.helper, e))
-            .and_then(|f| check_reply(&hello, &f, self.role, &[]).map_err(ProcError::Hello));
+            .and_then(|f| {
+                let checked = check_reply(&hello, &f, self.role, &[]).map_err(ProcError::Hello)?;
+                match checked.result() {
+                    Ok(Payload::Hello(h)) if h.threads != self.threads => {
+                        Err(ProcError::Hello(vernicia_proto::Error::Threads(h.threads)))
+                    }
+                    _ => Ok(checked),
+                }
+            });
         match checked {
             Ok(c) => {
                 if let Ok(Payload::Hello(h)) = c.result() {
                     let line = format!(
-                        "hello: protocol {}, role {:?}, Landlock ABI {}, layers {:?}",
+                        "hello: protocol {}, role {:?}, threads {}, Landlock ABI {}, layers {:?}",
                         h.proto,
                         h.role,
+                        h.threads,
                         h.landlock_abi,
                         &h.layers[..]
                     );
@@ -539,6 +577,31 @@ impl HelperProc {
     /// [`decode_deadline`]. A file above 12.5 MB gets an `Op::Probe` first, for the pixel count. Returns the JPEG bytes
     /// of the checked reply and the perceptual hash, or the `Err` reply of the helper.
     pub fn thumb(&mut self, file: BorrowedFd, edge: u32) -> Result<ThumbReply, ProcError> {
+        let op = Op::Thumb {
+            file: FdSlot(0),
+            edge,
+            out: FdSlot(1),
+        };
+        self.jpeg(file, edge, op)
+    }
+
+    /// Sends `Op::Preview` for `file`, as [`HelperProc::thumb`]. Returns the JPEG of the stored preview (VIEW-014), or the
+    /// `Err` reply of the helper.
+    pub fn stored_preview(
+        &mut self,
+        file: BorrowedFd,
+        edge: u32,
+    ) -> Result<Result<Vec<u8>, HelperError>, ProcError> {
+        let op = Op::Preview {
+            file: FdSlot(0),
+            edge,
+            out: FdSlot(1),
+        };
+        Ok(self.jpeg(file, edge, op)?.map(|(jpeg, _)| jpeg))
+    }
+
+    /// Sends `op`, which reads `file` in slot 0 and writes a JPEG of `edge` into slot 1.
+    fn jpeg(&mut self, file: BorrowedFd, edge: u32, op: Op) -> Result<ThumbReply, ProcError> {
         let len = len_of(file);
         let mut deadline = decode_deadline(MAX_PIXELS, len);
         if deadline > DEADLINE {
@@ -550,15 +613,11 @@ impl HelperProc {
         }
         // A failed memfd means that the request did not go out.
         let out = OutBuf::new(jpeg_buf_len(edge)).map_err(ProcError::Spawn)?;
-        let op = Op::Thumb {
-            file: FdSlot(0),
-            edge,
-            out: FdSlot(1),
-        };
         let (checked, sealed) = self.request(op, &[file], vec![out], deadline)?;
         let (len, phash) = match checked.into_result() {
             Ok(Payload::Thumb { len, phash, .. }) => (len, phash),
-            Ok(_) => unreachable!("check_reply gives a Thumb payload for Op::Thumb"),
+            Ok(Payload::Jpeg { len, .. }) => (len, [0; 8]),
+            Ok(_) => unreachable!("check_reply gives the payload of the operation"),
             Err(e) => return Ok(Err(e)),
         };
         // check_reply proved len <= the buffer length, so it fits in usize.
@@ -599,7 +658,8 @@ impl HelperProc {
     }
 
     /// Sends `Op::Probe` for `file` with the deadline `DEADLINE`. Returns the checked probe, or the `Err` reply of the
-    /// helper.
+    /// helper. The first bytes of the file decide whether it is a video: a probe that says something else is a bad
+    /// reply.
     pub fn probe(
         &mut self,
         file: BorrowedFd,
@@ -607,7 +667,14 @@ impl HelperProc {
         let (checked, _) =
             self.request(Op::Probe { file: FdSlot(0) }, &[file], vec![], DEADLINE)?;
         match checked.into_result() {
-            Ok(Payload::Probe(p)) => Ok(Ok(*p)),
+            Ok(Payload::Probe(p)) => {
+                let mut head = [0; 12];
+                let full = rustix::io::pread(file, &mut head, 0) == Ok(head.len());
+                if p.video.is_some() != (full && vernicia_proto::is_video(&head)) {
+                    return Err(self.bad_reply(vernicia_proto::Error::WrongPayload));
+                }
+                Ok(Ok(*p))
+            }
             Ok(_) => unreachable!("check_reply gives a Probe payload for Op::Probe"),
             Err(e) => Ok(Err(e)),
         }
@@ -676,6 +743,20 @@ impl HelperProc {
     /// area is the same: a forged shape such as 50,000,000 x 2 would pass the area cap of `check_reply`. A size whose
     /// buffer length does not fit in `u64` and `usize` is `Usage`.
     pub fn full(&mut self, file: BorrowedFd, size: Size) -> Result<DecodedReply, ProcError> {
+        self.pixels(file, size, false)
+    }
+
+    /// As [`HelperProc::full`], for the embedded preview of a RAW file: `size` is its upright size.
+    pub fn preview(&mut self, file: BorrowedFd, size: Size) -> Result<DecodedReply, ProcError> {
+        self.pixels(file, size, true)
+    }
+
+    fn pixels(
+        &mut self,
+        file: BorrowedFd,
+        size: Size,
+        preview: bool,
+    ) -> Result<DecodedReply, ProcError> {
         let len = u64::from(size.width)
             .checked_mul(u64::from(size.height))
             .and_then(|a| a.checked_mul(4))
@@ -685,6 +766,7 @@ impl HelperProc {
         let op = Op::Full {
             file: FdSlot(0),
             format: PixelFormat::Rgba8,
+            preview,
             out: FdSlot(1),
         };
         let (checked, sealed) = self.request(op, &[file], vec![out], DEADLINE)?;
@@ -786,7 +868,8 @@ impl Batch {
 /// and ends at its drop. It takes only a [`SealedInput`], and no other helper takes one: a helper that a locked picture
 /// took over cannot put its pixels into the output of a normal request, which goes to the thumbnail cache.
 ///
-/// Store none of its output.
+/// Store none of its output. The only exception is the JPEG of [`PrivateHelper::stored_preview`], which goes to a copy of
+/// [`crate::copies`].
 pub struct PrivateHelper(HelperProc);
 
 impl PrivateHelper {
@@ -854,6 +937,20 @@ impl PrivateHelper {
     /// As [`HelperProc::full`].
     pub fn full(&mut self, file: &SealedInput, size: Size) -> Result<DecodedReply, ProcError> {
         self.0.full(file.as_fd(), size)
+    }
+
+    /// As [`HelperProc::preview`].
+    pub fn preview(&mut self, file: &SealedInput, size: Size) -> Result<DecodedReply, ProcError> {
+        self.0.preview(file.as_fd(), size)
+    }
+
+    /// As [`HelperProc::stored_preview`].
+    pub fn stored_preview(
+        &mut self,
+        file: &SealedInput,
+        edge: u32,
+    ) -> Result<Result<Vec<u8>, HelperError>, ProcError> {
+        self.0.stored_preview(file.as_fd(), edge)
     }
 }
 

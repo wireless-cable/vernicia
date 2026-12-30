@@ -1,9 +1,10 @@
 //! The date ruler of the grid (VIEW-004): the date at the top of the view and the rows where a new day, month or year
 //! starts. [`Grid::ruler`](crate::grid::Grid::ruler) makes it from the rows near the view only. The glue draws it.
 //!
-//! While the ruler is pressed, it is a scrollbar (VIEW-007): an [`Axis`] over the library, from the newest to the oldest
+//! While the ruler is pressed, it is a scrollbar (VIEW-007): an [`Axis`] over the library, from the first to the last
 //! item. The axis goes by rows and only its labels go by time. So a time with no item takes no place, and each row of a
-//! day with thousands of items has its own place.
+//! day with thousands of items has its own place. A row where a new date starts has more room than the other rows. So the
+//! part of the axis that the grid shows is high with many dates and thin with one.
 
 use vernicia_core::grid::Entry;
 use vernicia_core::import::civil;
@@ -162,21 +163,50 @@ const FAR_VIEWS: f64 = 100.0;
 /// A step of [`HAND`] changes the distance to the start of the drag by at most about this part.
 const FAR_PART: f64 = 0.1;
 
-/// One side of an axis: `pixels` from the start of the drag to the end of the axis. One pixel is one row at the start,
-/// and the rows of a pixel grow with the distance by the factor `e` in each `pixels / growth` pixels.
+/// The weight of a row where a new date starts. Each other row has the weight 1.
+const DATE: f64 = 6.0;
+
+/// The most growth of a side with `pixels`, for `view` rows in a view of the grid.
+fn growth(pixels: f64, view: f64) -> f64 {
+    let most = (FAR_VIEWS * view.max(1.0) / HAND).ln();
+    most.min(pixels * FAR_PART / HAND).max(0.0)
+}
+
+/// The rows for each pixel in the mean, (e^x - 1) / x. They grow with x.
+fn mean(x: f64) -> f64 {
+    if x < 1e-9 { 1.0 } else { x.exp_m1() / x }
+}
+
+/// The count of the dates that get their weight on a side with `pixels` and `rows`: the ones near the press, because far
+/// away a pixel has many rows. They take a small part of the side, so the far end stays as exact as with no weight. Near an
+/// end of the ruler, that part is too small for one view of the grid. There, the dates can take up to half of the side. A
+/// library that fits with no weight must still fit.
+fn weighed(pixels: f64, rows: f64, view: f64) -> usize {
+    let pixels = pixels.max(0.0);
+    let room = pixels * mean(growth(pixels, view));
+    let mut free = (room / 20.0).max((DATE - 1.0) * view).min(room / 2.0);
+    if rows <= room {
+        free = free.min(room - rows);
+    }
+    // The small part is for the errors of the sums: the library must not go over the end.
+    (free / (DATE - 1.0) - 1e-6).max(0.0) as usize
+}
+
+/// One side of an axis: `pixels` from the start of the drag to the end of the axis. One pixel is the weight of one row at
+/// the start, and the weight of a pixel grows with the distance by the factor `e` in each `pixels / growth` pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Side {
     pixels: f64,
-    /// The rows from the start to the end of the axis.
+    /// The weight of the rows from the start to the end of the axis.
     rows: f64,
-    /// 0 when one pixel or more is there for each row: then each pixel has the same part of a row.
+    /// 0 when one pixel or more is there for each row: then each pixel has the same weight.
     growth: f64,
     /// The library has more rows than the axis.
     more: bool,
 }
 
 impl Side {
-    /// `rows` up to the end of the library, and `view` rows in a view of the grid.
+    /// The weight `rows` up to the end of the library, and `view` rows in a view of the grid.
     fn new(pixels: f64, rows: f64, view: f64) -> Self {
         let pixels = pixels.max(0.0);
         let rows = rows.max(0.0);
@@ -189,10 +219,7 @@ impl Side {
         if rows <= pixels {
             return linear;
         }
-        // The rows for each pixel in the mean, (e^x - 1) / x, grow with x.
-        let mean = |x: f64| if x < 1e-9 { 1.0 } else { x.exp_m1() / x };
-        let most = (FAR_VIEWS * view.max(1.0) / HAND).ln();
-        let most = most.min(pixels * FAR_PART / HAND).max(0.0);
+        let most = growth(pixels, view);
         if pixels * mean(most) < rows {
             return Self {
                 rows: pixels * mean(most),
@@ -216,7 +243,7 @@ impl Side {
         }
     }
 
-    /// The rows at `d` pixels from the start.
+    /// The weight at `d` pixels from the start.
     fn rows_at(&self, d: f64) -> f64 {
         if d >= self.pixels {
             return self.rows;
@@ -228,9 +255,10 @@ impl Side {
         (k * (d / k).exp_m1()).min(self.rows)
     }
 
-    /// The pixels at `rows` from the start.
+    /// The pixels at the weight `rows` from the start.
     fn pixels_at(&self, rows: f64) -> f64 {
-        if rows <= 0.0 {
+        // At an end of the library, there is no row on this side, and its pixels show nothing.
+        if rows <= 0.0 || self.rows <= 0.0 {
             return 0.0;
         }
         if rows >= self.rows {
@@ -245,7 +273,7 @@ impl Side {
 }
 
 /// The scale of the pressed ruler. It stays the same during one drag, so a place of the pointer always has the same date.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Axis {
     /// The place of the press and the scroll position at the press.
     start: f64,
@@ -254,11 +282,15 @@ pub struct Axis {
     row: f64,
     up: Side,
     down: Side,
+    /// The rows near the press and below the axis where a new date starts, each with the weight of all rows before it. All
+    /// are in rows from the top of the library.
+    dates: Vec<(f64, f64)>,
 }
 
 impl Axis {
     /// An axis from `top` to `bottom` for a press at `y`. The grid is at `value`. It ends at `end`, and its rows and its
-    /// view have the heights `row` and `page`.
+    /// view have the heights `row` and `page`. `dates` are the places of the rows where a new date starts
+    /// ([`Layout::date_rows`]).
     pub fn new(
         y: f64,
         (top, bottom): (f64, f64),
@@ -266,35 +298,88 @@ impl Axis {
         end: f64,
         row: f64,
         page: f64,
+        dates: &[f64],
     ) -> Self {
-        let view = page / row;
-        Self {
+        let (view, at) = (page / row, value / row);
+        // The dates nearest to the press get their weight: there, one pixel has less than one row.
+        let above = weighed(y - top, at, view);
+        let below = weighed(bottom - y, end / row - at, view);
+        let from = dates.partition_point(|d| *d < value).saturating_sub(above);
+        let to = dates.partition_point(|d| d + row <= value) + below;
+        let to = to.min(dates.len());
+        let near = dates.get(from..to).unwrap_or_default();
+        let weight = |(i, d): (usize, &f64)| (d / row, d / row + i as f64 * (DATE - 1.0));
+        let none = Side::new(0.0, 0.0, view);
+        let mut axis = Self {
             start: y,
             value,
             row,
-            up: Side::new(y - top, value / row, view),
-            down: Side::new(bottom - y, (end - value) / row, view),
+            up: none,
+            down: none,
+            dates: near.iter().enumerate().map(weight).collect(),
+        };
+        let now = axis.weight(at);
+        axis.up = Side::new(y - top, now, view);
+        axis.down = Side::new(bottom - y, axis.weight(end / row) - now, view);
+        // The view can go over the end of the axis. The dates there take no room on it, so each one has its weight.
+        let last = axis.rows(now + axis.down.rows) * row;
+        let over = dates[to..].iter().skip_while(|d| **d < last);
+        let over = over.take_while(|d| **d < last + page);
+        axis.dates = near.iter().chain(over).enumerate().map(weight).collect();
+        axis
+    }
+
+    /// The weight of the first `rows` rows.
+    fn weight(&self, rows: f64) -> f64 {
+        match self.dates[..self.dates.partition_point(|d| d.0 <= rows)].last() {
+            Some((top, weight)) => weight + (rows - top) + (rows - top).min(1.0) * (DATE - 1.0),
+            None => rows,
+        }
+    }
+
+    /// The count of rows with the weight `weight`: the reverse of [`Axis::weight`].
+    fn rows(&self, weight: f64) -> f64 {
+        match self.dates[..self.dates.partition_point(|d| d.1 <= weight)].last() {
+            Some((top, before)) => {
+                let more = weight - before;
+                top + (more / DATE).max(more - (DATE - 1.0))
+            }
+            None => weight,
         }
     }
 
     /// The scroll position for the pointer at `y`.
     pub fn value_at(&self, y: f64) -> f64 {
-        let d = y - self.start;
-        if d < 0.0 {
-            self.value - self.up.rows_at(-d) * self.row
+        let (d, now) = (y - self.start, self.weight(self.value / self.row));
+        if d == 0.0 {
+            // With no calculation: a press moves nothing.
+            self.value
+        } else if d < 0.0 {
+            self.rows(now - self.up.rows_at(-d)) * self.row
         } else {
-            self.value + self.down.rows_at(d) * self.row
+            self.rows(now + self.down.rows_at(d)) * self.row
         }
     }
 
     /// The place of the scroll position `value`, at most the end of the axis.
     pub fn y_at(&self, value: f64) -> f64 {
-        let rows = (value - self.value) / self.row;
+        let rows = self.weight(value / self.row) - self.weight(self.value / self.row);
         if rows < 0.0 {
             self.start - self.up.pixels_at(-rows)
         } else {
             self.start + self.down.pixels_at(rows)
         }
+    }
+
+    /// The two ends of the part that a view of `page` pixels shows at the scroll position `value`. They are full pixels,
+    /// so an end at a date is at the mark of the date. The axis ends at the last scroll position, or before it, and the view
+    /// can go over that end. Then the part starts higher by the weight of the rows that have no place below. So it keeps
+    /// the size of its dates.
+    pub fn shown(&self, value: f64, page: f64) -> (f64, f64) {
+        let last = self.weight(self.value / self.row) + self.down.rows;
+        let over = (self.weight((value + page) / self.row) - last).max(0.0);
+        let top = self.rows(self.weight(value / self.row) - over) * self.row;
+        (pixel(self.y_at(top)), pixel(self.y_at(value + page)))
     }
 
     /// The place of the press.
@@ -317,24 +402,31 @@ impl Axis {
     /// library.
     pub fn marks(&self, entries: &[Entry], layout: &Layout) -> Vec<Mark> {
         let (top, bottom) = self.ends();
-        let ts_at = |y: f64| {
+        let at = |y: f64| {
             let first = layout.first_full(self.value_at(y));
-            entries.get(first).map(|e| e.capture_ts)
+            Some((first, Date::new(entries.get(first)?.capture_ts)))
         };
         let mut marks = Vec::new();
         let mut before: Option<Date> = None;
         for i in 0..=(bottom - top).max(0.0) as usize {
             let y = top + i as f64;
-            let Some(date) = ts_at(y).map(Date::new) else {
+            let Some((first, date)) = at(y) else {
                 break;
             };
             if let Some(kind) = Kind::of_change(before.as_ref(), &date) {
+                // The row above can have many pixels, and they all go to this row. The mark is at the row itself.
+                let y = pixel(self.y_at(layout.place(first).0)).max(y);
                 marks.push(Mark { y, kind, date });
             }
             before = Some(date);
         }
         marks
     }
+}
+
+/// The full pixel of `y`. A very small error of a calculation does not give the pixel before it.
+fn pixel(y: f64) -> f64 {
+    (y + 1e-6).floor()
 }
 
 /// The marks of `marks` that have `space` pixels to each other. A year goes before a month and a month before a day.
@@ -485,6 +577,7 @@ mod tests {
                         end,
                         row,
                         height,
+                        &[],
                     );
                     assert_eq!(a.value_at(y), value, "a press alone");
                     let (top, bottom) = a.ends();
@@ -526,8 +619,9 @@ mod tests {
         days.push(YEAR - 36_525);
         let (e, row, page) = (entries(&days), 100.0, 600.0);
         let end = 1001.0 * row - page;
-        let a = Axis::new(10.0, (10.0, 590.0), 0.0, end, row, page);
-        let marks = a.marks(&e, &layout(&e, 10, row, None));
+        let l = layout(&e, 10, row, None);
+        let a = Axis::new(10.0, (10.0, 590.0), 0.0, end, row, page, &l.date_rows(0.0));
+        let marks = a.marks(&e, &l);
         assert_eq!(
             marks.len(),
             1,
@@ -561,8 +655,10 @@ mod tests {
         ];
         for e in lists {
             let end = (e.len() as f64 / 5.0 * 100.0 - 600.0).max(0.0);
-            let a = Axis::new(300.0, (0.0, 600.0), end / 2.0, end, 100.0, 600.0);
-            let marks = a.marks(&e, &layout(&e, 5, 100.0, None));
+            let l = layout(&e, 5, 100.0, None);
+            let dates = l.date_rows(end / 2.0);
+            let a = Axis::new(300.0, (0.0, 600.0), end / 2.0, end, 100.0, 600.0, &dates);
+            let marks = a.marks(&e, &l);
             assert!(marks.is_sorted_by(|a, b| a.y < b.y) && marks.len() <= 601);
             assert_eq!(marks.is_empty(), e.is_empty());
             let kept = spaced(&marks, 300.0, 20.0);
@@ -576,8 +672,10 @@ mod tests {
         // 11 years with 25 items each day.
         let e = entries(&(0..100_000).map(|i| YEAR - i / 25).collect::<Vec<_>>());
         let end = 100_000.0 / 5.0 * 100.0 - 600.0;
-        let a = Axis::new(10.0, (10.0, 590.0), 0.0, end, 100.0, 600.0);
-        let kept = spaced(&a.marks(&e, &layout(&e, 5, 100.0, None)), 10.0, 20.0);
+        let l = layout(&e, 5, 100.0, None);
+        let dates = l.date_rows(0.0);
+        let a = Axis::new(10.0, (10.0, 590.0), 0.0, end, 100.0, 600.0, &dates);
+        let kept = spaced(&a.marks(&e, &l), 10.0, 20.0);
         let near = |k: Kind| {
             let far = kept.iter().skip(1).filter(|m| m.kind == k).map(|m| m.y);
             far.fold(f64::INFINITY, f64::min)
@@ -587,6 +685,259 @@ mod tests {
             day < month && month < year && year < 590.0,
             "{day} {month} {year}"
         );
-        assert_eq!(kept[kept.len() - 1].kind, Kind::Year);
+        // The last label can be a month, when the end of the axis has room for it.
+        assert!(kept[kept.len() - 1].kind >= Kind::Month, "{kept:?}");
+        let far: Vec<_> = kept[..kept.len() - 1]
+            .iter()
+            .filter(|m| m.y > 450.0)
+            .collect();
+        assert!(
+            far.len() > 3 && far.iter().all(|m| m.kind == Kind::Year),
+            "{far:?}"
+        );
+    }
+
+    /// 2,000 dates with one row each, then 10,000 rows of one day, then 2,000 dates with one row each, in rows of 5 items.
+    fn mixed() -> Vec<Entry> {
+        let one = |from: i64| (0..10_000).map(move |i| from - i / 5);
+        let days = one(YEAR).chain(vec![YEAR - 2_000; 50_000]);
+        entries(&days.chain(one(YEAR - 2_001)).collect::<Vec<_>>())
+    }
+
+    const SPLITS: [Option<Kind>; 3] = [None, Some(Kind::Month), Some(Kind::Day)];
+
+    /// VIEW-007: the part that the grid shows is high with many dates and thin with one. A taller window makes it higher,
+    /// and its size changes during a drag.
+    #[test]
+    fn the_shown_part_follows_the_dates() {
+        let e = mixed();
+        for split in SPLITS {
+            let l = layout(&e, 5, 100.0, split);
+            let (page, dates) = (1_000.0, l.date_rows(0.0));
+            let end = l.height() - page;
+            let axis = |item: usize| {
+                let value = l.place(item).0;
+                Axis::new(300.0, (10.0, 590.0), value, end, 100.0, page, &dates)
+            };
+            let size = |a: &Axis, value, page| {
+                let (top, bottom) = a.shown(value, page);
+                bottom - top
+            };
+            let (many, one) = (axis(5_000), axis(35_000));
+            let tall = size(&many, many.value, page);
+            let thin = size(&one, one.value, page);
+            assert!(
+                (28.0..=60.0).contains(&tall),
+                "{split:?}: ten dates have {tall}"
+            );
+            assert!(
+                (5.0..=12.0).contains(&thin),
+                "{split:?}: one day has {thin}"
+            );
+            assert!(size(&many, many.value, 1.5 * page) > 1.25 * tall);
+            assert!(size(&one, one.value, 1.5 * page) > 1.25 * thin);
+            // A drag from the dates into the large day.
+            let near = axis(9_950);
+            let day = l.place(10_000).0;
+            let (before, after) = (
+                size(&near, near.value, page),
+                size(&near, day + 100.0, page),
+            );
+            assert!(before > 2.0 * after, "{split:?}: {before} {after}");
+        }
+    }
+
+    /// VIEW-007: where the view goes over the end of the axis, the shown part keeps the size of its dates and stays in the
+    /// ruler, with the place of the grid in it. That is so for a press and for a drag.
+    #[test]
+    fn the_shown_part_keeps_its_size_at_the_end() {
+        let many = mixed();
+        let day = vec![YEAR - 2_000; 50_000];
+        let one = entries(
+            &(0..10_000)
+                .map(|i| YEAR - i / 5)
+                .chain(day)
+                .collect::<Vec<_>>(),
+        );
+        for (e, sizes, views) in [(many, 28.0..=66.0, 6.0), (one, 5.0..=12.0, 30.0)] {
+            for split in SPLITS {
+                let l = layout(&e, 5, 100.0, split);
+                let page = 1_000.0;
+                let end = l.height() - page;
+                let check = |y: f64, value: f64, to: f64| {
+                    let dates = l.date_rows(value);
+                    let a = Axis::new(y, (10.0, 590.0), value, end, 100.0, page, &dates);
+                    assert_eq!(a.value_at(y), value);
+                    let ((top, bottom), at) = (a.shown(to, page), pixel(a.y_at(to)));
+                    let what = format!("{split:?} {y} {value} {to}: {top} {bottom}");
+                    assert!(sizes.contains(&(bottom - top)), "{what}");
+                    assert!(top >= 10.0 && bottom <= 590.0, "{what}");
+                    assert!((top..=bottom).contains(&at), "{what}: {at}");
+                };
+                for y in [150.0, 300.0, 580.0, 590.0] {
+                    check(y, end, end);
+                }
+                check(590.0, end - 0.5 * page, end - 0.5 * page);
+                check(590.0, end - 3.0 * page, end - 3.0 * page);
+                // A drag to the end, and to a place less than one view before it. From there to the end, the rows have more
+                // weight than the axis has pixels, so the scale is not larger than at the press.
+                for (y, views) in [(300.0, views), (450.0, views / 2.0)] {
+                    for part in [0.0, 0.3, 0.9] {
+                        check(y, end - views * page, end - part * page);
+                    }
+                }
+            }
+        }
+    }
+
+    /// VIEW-007: with dates, each place still comes back, the position goes in one direction, and an end of the shown
+    /// part at a date is at the mark of the date. The mark goes to its date.
+    #[test]
+    fn the_axis_with_dates_goes_both_ways() {
+        let e = mixed();
+        let mut marked = 0;
+        for split in SPLITS {
+            let l = layout(&e, 5, 100.0, split);
+            let (page, dates) = (1_000.0, l.date_rows(0.0));
+            let end = l.height() - page;
+            for item in [0, 1_000, 5_000, 9_990, 35_000, 60_020, 69_900] {
+                for y in [10.0, 40.0, 300.0, 589.0] {
+                    let value = (l.place(item).0 + 30.0).min(end);
+                    let a = Axis::new(y, (10.0, 590.0), value, end, 100.0, page, &dates);
+                    assert_eq!(a.value_at(y), value);
+                    let mut last = -1.0;
+                    for i in 0..=580 {
+                        let y = 10.0 + f64::from(i);
+                        let v = a.value_at(y);
+                        assert!(v >= last && v <= end + 1e-3, "{y}: {v} after {last}");
+                        assert!((a.y_at(v) - y).abs() < 1e-3 || v == last || v >= end - 1.0);
+                        last = v;
+                    }
+                    let marks = a.marks(&e, &l);
+                    assert!(marks.is_sorted_by(|a, b| a.y < b.y));
+                    for m in &marks {
+                        let first = l.first_full(a.value_at(m.y));
+                        assert_eq!(Date::new(e[first].capture_ts).day, m.date.day);
+                        // Near the press, each date has its mark. A view that goes over the end of the axis starts higher.
+                        let top = l.place(first).0;
+                        if (top - value).abs() < page && top + page <= a.value_at(590.0) {
+                            assert_eq!(a.shown(top, page).0, m.y);
+                            marked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(marked > 200, "control: {marked}");
+    }
+
+    /// VIEW-007: the weight of the dates takes no library out of the axis that fits with no weight, and a longer one keeps
+    /// most of its reach.
+    #[test]
+    fn the_dates_leave_the_ends() {
+        let mut seen = [0, 0];
+        for rows in [
+            3, 20, 200, 580, 1_000, 3_000, 9_000, 10_000, 10_700, 14_000, 100_000,
+        ] {
+            let dates: Vec<f64> = (0..rows).map(|i| f64::from(i) * 100.0).collect();
+            let end = f64::from(rows) * 100.0 - 200.0;
+            for part in [0.0, 0.3, 0.5, 0.999, 1.0] {
+                for y in [10.0, 11.0, 60.0, 300.0, 580.0, 590.0] {
+                    let at =
+                        |dates| Axis::new(y, (10.0, 590.0), end * part, end, 100.0, 1_000.0, dates);
+                    let (with, none) = (at(&dates), at(&[]));
+                    assert_eq!(with.more(), none.more(), "{rows} {part} {y}");
+                    let reach =
+                        |a: &Axis| (a.value_at(590.0) - a.value, a.value - a.value_at(10.0));
+                    let ((d, u), (nd, nu)) = (reach(&with), reach(&none));
+                    let (up, down) = none.more();
+                    for (more, have, before) in [(down, d, nd), (up, u, nu)] {
+                        assert!(
+                            have >= 0.49 * before - 1.0,
+                            "{rows} {part} {y}: {have} {before}"
+                        );
+                        assert!(more || (have - before).abs() < 1.0);
+                        if y == 300.0 {
+                            assert!(
+                                have >= 0.94 * before - 1.0,
+                                "{rows} {part}: {have} {before}"
+                            );
+                        }
+                        seen[usize::from(more)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 20), "control: {seen:?}");
+    }
+
+    /// VIEW-017: with the oldest item first, the ruler and its axis go from the oldest to the newest date. Each view of the grid has
+    /// its marks at the first item of a date, and a drag to a mark goes to this item.
+    #[test]
+    fn the_ruler_goes_from_the_oldest_date() {
+        let mut e = entries(&(0..4_000).map(|i| YEAR + 40 - i / 9).collect::<Vec<_>>());
+        e.reverse();
+        let first = |d: &Date| e.iter().position(|x| Date::new(x.capture_ts) == *d);
+        for split in SPLITS {
+            let l = layout(&e, 7, 100.0, split);
+            let end = l.height() - 600.0;
+            let r = Ruler::new(&e, &l, end / 2.0, 600.0).unwrap();
+            assert!(r.marks.len() > 2 && r.marks[0].date.year >= r.now.year);
+            for m in &r.marks {
+                let at = l.place(first(&m.date).unwrap()).0;
+                let near = (at - (m.y + end / 2.0)).abs();
+                assert!(near <= 100.0, "{split:?}: {m:?} is {near} from its row");
+            }
+            let value = end / 3.0;
+            let a = Axis::new(
+                300.0,
+                (10.0, 590.0),
+                value,
+                end,
+                100.0,
+                600.0,
+                &l.date_rows(value),
+            );
+            assert_eq!(a.value_at(300.0), value);
+            let marks = a.marks(&e, &l);
+            let key = |d: &Date| (d.year, d.month, d.day);
+            assert!(marks.len() > 20, "{split:?}: {} marks", marks.len());
+            assert!(
+                marks
+                    .windows(2)
+                    .all(|m| key(&m[0].date) < key(&m[1].date) && m[0].y < m[1].y)
+            );
+        }
+    }
+
+    /// The time of a press: `cargo test --release -p vernicia-viewmodel -- --ignored a_press_is_fast --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_press_is_fast() {
+        for (name, items) in [("25 items a day", 25), ("each item its own day", 1)] {
+            let e = entries(&(0..500_000).map(|i| -i / items).collect::<Vec<_>>());
+            for split in SPLITS {
+                let l = layout(&e, 7, 136.0, split);
+                let end = l.height() - 1_000.0;
+                let mut most = std::time::Duration::ZERO;
+                for i in 0..50 {
+                    let t = std::time::Instant::now();
+                    let value = end * f64::from(i) / 49.0;
+                    let a = Axis::new(
+                        300.0,
+                        (10.0, 590.0),
+                        value,
+                        end,
+                        136.0,
+                        1_000.0,
+                        &l.date_rows(value),
+                    );
+                    let marks = a.marks(&e, &l);
+                    most = most.max(t.elapsed());
+                    assert!(!marks.is_empty());
+                }
+                println!("{name}, {split:?}: at most {most:?}");
+            }
+        }
     }
 }

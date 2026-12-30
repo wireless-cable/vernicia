@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, Timestamps};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat, Timestamps};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use vernicia_failpoint::failpoint;
@@ -104,6 +104,29 @@ pub fn open_dirs(root: BorrowedFd<'_>, rel: &Path, create: bool) -> rustix::io::
         fd = rustix::fs::openat(&fd, name, DIR_FLAGS, Mode::empty())?;
     }
     Ok(fd)
+}
+
+/// The status of the name `rel` below `root`, with no symlink follow at each step.
+pub fn stat_beneath(root: BorrowedFd<'_>, rel: &Path) -> rustix::io::Result<Stat> {
+    let (parent, name) = split(rel);
+    rustix::fs::statat(
+        open_dirs(root, parent, false)?,
+        name,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+}
+
+/// Opens the folder `rel` below `root` with no symlink on the way. With `same_mount`, the kernel stops before it enters
+/// another mount (`EXDEV`): a dead server that is mounted there cannot stop the call.
+pub fn open_beneath(
+    root: BorrowedFd<'_>,
+    rel: &Path,
+    same_mount: bool,
+) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
+    let mut how = ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH;
+    how.set(ResolveFlags::NO_XDEV, same_mount);
+    rustix::fs::openat2(root, rel, DIR_FLAGS, Mode::empty(), how)
 }
 
 /// True when the folder `dir` or a folder above it has the device and inode of one of `ids`. The walk goes up through
@@ -232,6 +255,30 @@ pub fn walk(
             .as_bytes()
             .cmp(b.rel.as_os_str().as_bytes())
     });
+    out
+}
+
+/// The walk of one file of a trash: the entry `name` of the folder `root`.
+pub fn one(root: BorrowedFd<'_>, name: &Path) -> Walk {
+    let mut out = Walk::default();
+    match rustix::fs::statat(root, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
+            out.skipped.push((name.to_owned(), Skip::NotRegular));
+        }
+        Ok(st) if st.st_size == 0 => out.skipped.push((name.to_owned(), Skip::Empty)),
+        Ok(st) => {
+            let (dev, ino) = file_id(&st);
+            out.files.push(Found {
+                rel: name.to_owned(),
+                dev,
+                ino,
+                size: st.st_size as u64,
+            });
+        }
+        Err(e) => out
+            .skipped
+            .push((name.to_owned(), Skip::Unreadable(e.to_string()))),
+    }
     out
 }
 
@@ -449,9 +496,9 @@ impl Place {
     }
 }
 
-/// One mount of `/proc/self/mountinfo`: the id, the device, the root of the mount in its file system and the mount
-/// point.
-type Mount = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
+/// One mount of `/proc/self/mountinfo`: the id, the device, the root of the mount in its file system, the mount point and
+/// the type of the file system (empty when the line has none).
+type Mount = (u64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// The mounts of `/proc/self/mountinfo`.
 pub struct Mounts(Vec<Mount>);
@@ -483,7 +530,14 @@ impl Mounts {
         Ok(Self::parse(&std::fs::read("/proc/self/mountinfo")?))
     }
 
-    fn parse(text: &[u8]) -> Self {
+    /// The id, the mount point and the type of the file system of each mount.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &Path, &[u8])> {
+        self.0
+            .iter()
+            .map(|m| (m.0, Path::new(OsStr::from_bytes(&m.3)), &m.4[..]))
+    }
+
+    pub fn parse(text: &[u8]) -> Self {
         let mounts = text
             .split(|b| *b == b'\n')
             .filter_map(|line| {
@@ -494,6 +548,13 @@ impl Mounts {
                     f.get(2)?.to_vec(),
                     unescape(f.get(3)?),
                     unescape(f.get(4)?),
+                    // Optional fields with no fixed number are before the hyphen.
+                    f.iter()
+                        .skip(6)
+                        .skip_while(|x| **x != b"-")
+                        .nth(1)
+                        .map(|x| x.to_vec())
+                        .unwrap_or_default(),
                 ))
             })
             .collect();
@@ -504,7 +565,7 @@ impl Mounts {
     /// by the root of that mount.
     pub fn place(&self, fd: BorrowedFd<'_>) -> io::Result<Place> {
         let id = mnt_id(fd)?;
-        let (_, dev, root, point) = self
+        let (_, dev, root, point, _) = self
             .0
             .iter()
             .find(|m| m.0 == id)
@@ -727,6 +788,9 @@ pub fn verify(mut file: &File, sha: &[u8; 32], cancel: &AtomicBool) -> Result<()
     })
 }
 
+/// The start of the name of a plain file in `.vernicia/tmp` that an unlock of locked pictures makes.
+pub const VAULT_TEMP: &str = "vault-";
+
 /// True when the entry `name` in `dir` is a regular file with the device and inode `id`. No symlink follow.
 pub fn is_file(dir: BorrowedFd<'_>, name: &OsStr, id: (u64, u64)) -> bool {
     rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|st| {
@@ -848,6 +912,7 @@ mod tests {
         assert_eq!(m.0.len(), 2);
         assert_eq!(m.0[1].2, b"/users/u/lib/my dir");
         assert_eq!(m.0[1].3, b"/mnt/a b");
+        assert_eq!(m.0[1].4, b"ext4");
         let place = |dev: &[u8], path: &[u8]| Place {
             dev: dev.to_vec(),
             path: path.to_vec(),

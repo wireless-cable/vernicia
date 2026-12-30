@@ -1,6 +1,8 @@
 //! The store of locked pictures as other crates get it. The unit tests in `src/vault/tests.rs` have a small scrypt
 //! work factor. The library of this test has the full one, as each build for users.
 
+#![cfg(feature = "vault")]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsFd;
