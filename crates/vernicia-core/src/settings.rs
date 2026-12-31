@@ -183,7 +183,7 @@ impl Default for Settings {
             cache_limit_mib: 50 * 1024,
             language: None,
             ruler_style: RulerStyle::MonthBands,
-            grid_view: GridView::ByDate,
+            grid_view: GridView::Continuous,
             grid_order: GridOrder::Newest,
             transition: Transition::Slide,
             transition_ms: 180,
@@ -924,7 +924,7 @@ language = "zh_TW"
     fn each_choice_of_the_look_reads_back() {
         let d = Settings::default();
         assert_eq!(d.ruler_style, RulerStyle::MonthBands);
-        assert_eq!(d.grid_view, GridView::ByDate);
+        assert_eq!(d.grid_view, GridView::Continuous);
         assert_eq!(d.grid_order, GridOrder::Newest);
         assert_eq!((d.transition, d.transition_ms), (Transition::Slide, 180));
         assert!(d.viewer_details && d.indicators);

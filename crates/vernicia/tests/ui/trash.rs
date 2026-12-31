@@ -751,6 +751,48 @@ fn the_menu_opens_and_restores_an_entry() {
     assert!(lib.join("2024/05/17/00.jpg").is_file());
 }
 
+/// IT-VIEW-015, IT-LIB-051: the commands of the menu take each selected entry. *Delete…* asks with their number, and a cancel keeps the
+/// selection. Escape clears the selection.
+#[test]
+fn the_menu_takes_the_full_selection() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-trash-many");
+    let lib = three_photos(&home);
+    bin(&home, &[0, 1]);
+    toss(&lib, "a.jpg", &foreign(7));
+    let _app = home.start();
+    block_on(async {
+        let a11y = &connect().await;
+        let keys = &Keys::new(a11y).await;
+        wait_cells(a11y, 1).await;
+        page(keys, 6).await;
+        wait_cells(a11y, 3).await;
+        select_first(a11y, keys).await;
+        with_key(keys, key::CONTROL_L, A).await;
+        wait_label(a11y, "3 items selected").await;
+        keys.press(key::MENU).await;
+        photo_menu(a11y).await;
+        press(a11y, "Delete…", Role::MenuItem).await;
+        wait_label(a11y, "Delete 3 Items for Good?").await;
+        wait_for_focus(a11y, "Cancel").await;
+        keys.press(key::ESCAPE).await;
+        gone(a11y, ASK).await;
+        wait_label(a11y, "3 items selected").await;
+        wait_works(a11y, ALL, true).await;
+        keys.press(key::ESCAPE).await;
+        wait_label(a11y, "No items selected").await;
+        with_key(keys, key::CONTROL_L, A).await;
+        wait_label(a11y, "3 items selected").await;
+        keys.press(key::MENU).await;
+        photo_menu(a11y).await;
+        press(a11y, "Restore", Role::MenuItem).await;
+        wait_label(a11y, "2 items restored").await;
+        wait_cells(a11y, 1).await;
+    });
+    assert_eq!(trashed(&lib), ["a.jpg"]);
+}
+
 /// IT-VIEW-027: while a restore runs, the keys of the full screen do nothing in the trash, because the ways out are off too.
 /// Control: they work after it.
 #[test]

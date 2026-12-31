@@ -23,7 +23,7 @@ vernicia-testkit.workspace = true
 sha2.workspace = true
 
 [features]
-default = ["vault"]
+default = ["locked-pictures"]
 # The code of the locked pictures. Without it, the program has no store and no encryption crate, and it refuses a library
 # with a lock or an unlock that did not end.
 vault = ["vernicia-core/vault", "vernicia-viewmodel/vault"]
@@ -31,8 +31,7 @@ vault = ["vernicia-core/vault", "vernicia-viewmodel/vault"]
 it = []
 # The AT-SPI tests of tools/test-ui.sh. They need a private session bus and a virtual X server.
 uitest = ["dep:atspi", "locked-pictures", "vernicia-core/it"]
-# The commands of the locked pictures (section 21 of the requirements). It is off until a run on a real
-# desktop showed that the view closes at each signal.
+# The commands of the locked pictures (section 21 of the requirements).
 locked-pictures = ["vault"]
 # The measuring hook of tools/test-perf.sh (src/perf.rs). It is off in each release build.
 perf = []

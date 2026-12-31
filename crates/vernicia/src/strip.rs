@@ -129,6 +129,12 @@ pub fn bind(app: &Rc<App>) {
             set_cover(&app, None);
         }
     });
+    let a = Rc::downgrade(app);
+    app.ui.viewer_others.connect_clicked(move |_| {
+        if let Some(app) = a.upgrade() {
+            trash_others(&app);
+        }
+    });
     bind_menu(app);
 }
 
@@ -242,26 +248,49 @@ fn bind_menu(app: &Rc<App>) {
     on_menu(strip.root.upcast_ref(), press, key);
 }
 
-/// The picture that *Set as Main Picture* takes, and the main picture now: `pic` of the row, or the one that shows. `None`: the
-/// command is off. It writes to the library, so a work on locked pictures or on the trash stops it.
-pub fn new_cover(app: &App, pic: Option<Pic>) -> Option<(i64, i64)> {
+/// The model of the viewer when a command can change its series. Such a command writes to the library, so a work on locked
+/// pictures or on the trash stops it.
+fn writable(app: &App) -> Option<GridModel> {
     let ready = app.ui.window.lookup_action(OPEN_LOCATION);
     let ready = ready.is_some_and(|a| a.is_enabled());
     let library = !app.vault.in_view() && !trash::is_shown(app) && !app.trash.busy();
     let runs = app.open.borrow().as_ref().is_none_or(|m| m.trash_runs());
     // The page of the events reads its new order after a change.
     let fresh = !events::has_grid(app) || app.events.is_fresh();
-    let model = viewing(app).filter(|_| ready && library && !runs && fresh)?;
-    model.new_cover(pic)
+    viewing(app).filter(|_| ready && library && !runs && fresh)
 }
 
-/// The button in the file details shows only when the command is on.
-pub fn show_button(app: &App) {
-    let (button, on) = (&app.ui.viewer_cover, new_cover(app, None).is_some());
-    if !on && button.has_focus() {
-        app.ui.viewer_picture.grab_focus();
+/// The picture that *Set as Main Picture* takes, and the main picture now: `pic` of the row, or the one that shows. `None`: the
+/// command is off.
+pub fn new_cover(app: &App, pic: Option<Pic>) -> Option<(i64, i64)> {
+    writable(app)?.new_cover(pic)
+}
+
+/// The main picture that stays when the others go to the trash. `None`: the command is off.
+fn main_picture(app: &App) -> Option<i64> {
+    writable(app)?.main_picture()
+}
+
+/// Each button in the file details shows only when its command is on.
+pub fn show_buttons(app: &App) {
+    let ui = &app.ui;
+    for (button, on) in [
+        (&ui.viewer_cover, new_cover(app, None).is_some()),
+        (&ui.viewer_others, main_picture(app).is_some()),
+    ] {
+        if !on && button.has_focus() {
+            ui.viewer_picture.grab_focus();
+        }
+        button.set_visible(on);
     }
-    button.set_visible(on);
+}
+
+/// Moves the pictures of the series to the trash, without the main picture. The model of the library has the Undo.
+fn trash_others(app: &App) {
+    if let (Some(main), Some(library)) = (main_picture(app), app.open.borrow().clone()) {
+        library.trash_others(main);
+        crate::set_actions(app);
+    }
 }
 
 /// Makes `pic` of the row, or the picture that shows, the main picture of its series.

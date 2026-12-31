@@ -89,6 +89,33 @@ pub struct Held {
 /// This near to an edge of the view, a rubber band scrolls it. GTK has the same number.
 const EDGE: f64 = 30.0;
 
+/// This near to an edge of the view, a finger that selects scrolls it. A finger does not go past the edge of a screen.
+const TOUCH_EDGE: f64 = 72.0;
+
+/// The speed of this scroll, in pixels each second for each pixel into the edge.
+const TOUCH_SPEED: f64 = 20.0;
+
+/// A tap this soon after a step of a scroll, in microseconds, only stops the scroll.
+const STOPS: i64 = 100_000;
+
+/// How far `y` is into the edge of `edge` pixels of a view from `top` to `end`. Less than 0 at the top.
+fn into_edge(y: f64, top: f64, end: f64, edge: f64) -> f64 {
+    (y - (end - edge)).max(0.0) - (top + edge - y).max(0.0)
+}
+
+/// VIEW-015: the selection of a finger from a long press to the release.
+struct Sweep {
+    /// The selection at the long press, with its item.
+    base: gtk::Bitset,
+    /// The item of the long press, and the one under the finger.
+    start: u32,
+    end: u32,
+    /// The finger in the grid view, after its first move.
+    finger: Option<(f64, f64)>,
+    /// The time of the last frame.
+    time: Option<i64>,
+}
+
 /// Gives the content of a drag that starts on a selected item, and the count of its items. `None`: a rubber band starts.
 type Content = Box<dyn Fn() -> Option<(gdk::ContentProvider, u64)>>;
 
@@ -180,6 +207,13 @@ mod imp {
         /// The left side of the first column in the last layout.
         pub left: Cell<i32>,
         pub(super) band: Cell<Option<Band>>,
+        pub(super) sweep: RefCell<Option<Sweep>>,
+        /// The selection comes from a long press ([`GridArea::start_sweep`](super::GridArea::start_sweep)) and has an item. A
+        /// tap then adds an item or takes it out.
+        #[property(get, set)]
+        by_touch: Cell<bool>,
+        /// The time of the last step of a scroll.
+        pub scrolled: Cell<i64>,
         /// The scroll position of the scrolled window, with its handler for when this widget places the cells.
         moved_by: RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>,
         /// This widget places the cells now.
@@ -236,6 +270,9 @@ mod imp {
                 had_focus: Cell::default(),
                 left: Cell::default(),
                 band: Cell::default(),
+                sweep: RefCell::default(),
+                by_touch: Cell::default(),
+                scrolled: Cell::default(),
                 moved_by: RefCell::default(),
                 placing: Cell::default(),
                 own: Cell::default(),
@@ -278,10 +315,12 @@ mod imp {
                 let Some(adj) = a.vadjustment() else { return };
                 let area = a.downgrade();
                 let moved = adj.connect_value_changed(move |_| {
-                    let area = area.upgrade().filter(|a| a.imp().owns());
                     // The layout itself sets the position too.
-                    if let Some(a) = area.filter(|a| !a.imp().placing.get()) {
-                        a.queue_allocate();
+                    if let Some(a) = area.upgrade().filter(|a| !a.imp().placing.get()) {
+                        a.imp().scrolled.set(glib::monotonic_time());
+                        if a.imp().owns() {
+                            a.queue_allocate();
+                        }
                     }
                 });
                 if let Some((old, id)) = a.imp().moved_by.replace(Some((adj, moved))) {
@@ -736,9 +775,14 @@ mod imp {
                 let shift = g
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
-                let Some(area) = area.upgrade().filter(|_| shift) else {
+                let Some(area) = area.upgrade() else { return };
+                // Only an event of a finger has a sequence.
+                if g.current_sequence().is_none() {
+                    area.set_by_touch(false);
+                }
+                if !shift {
                     return;
-                };
+                }
                 if let Some(pos) = area.imp().at(x, y) {
                     area.imp().range_from(pos);
                 }
@@ -769,9 +813,7 @@ mod imp {
         fn set_start(&self, pos: u32) {
             // Only this action sets the start. The second call takes back the change of the selection.
             for _ in 0..2 {
-                let _ = self
-                    .grid()
-                    .activate_action("list.select-item", Some(&(pos, true, false).to_variant()));
+                self.toggle(pos);
             }
         }
 
@@ -976,12 +1018,67 @@ mod imp {
             let (Some(b), Some(adj)) = (self.band.get(), self.obj().vadjustment()) else {
                 return glib::ControlFlow::Break;
             };
-            let (y, end) = (b.pointer.1, f64::from(self.obj().height()));
-            let over = (y - (end - EDGE)).max(0.0) - (EDGE - y).max(0.0);
+            let over = into_edge(b.pointer.1, 0.0, f64::from(self.obj().height()), EDGE);
             if over != 0.0 {
                 adj.set_value((adj.value() + over / 3.0).round());
             }
             glib::ControlFlow::Continue
+        }
+
+        /// Each frame of a selection with a finger that moved: near an edge, the view scrolls, also under a finger that is
+        /// still. The speed comes from the place of the finger.
+        pub(super) fn scroll_sweep(&self, now: i64) -> glib::ControlFlow {
+            let state = self.sweep.borrow_mut().as_mut().and_then(|s| {
+                let last = s.time.replace(now).unwrap_or(now);
+                Some((s.finger?.1, (now - last).min(50_000) as f64 / 1e6))
+            });
+            let (Some((y, seconds)), Some(adj)) = (state, self.obj().vadjustment()) else {
+                return glib::ControlFlow::Break;
+            };
+            let over = into_edge(y, self.cover(), f64::from(self.obj().height()), TOUCH_EDGE);
+            if over != 0.0 {
+                // At least one pixel: the grid view drops the parts of a pixel.
+                let by = (over.abs() * TOUCH_SPEED * seconds).max(1.0);
+                adj.set_value((adj.value() + by.copysign(over)).round());
+                self.select_sweep();
+            }
+            glib::ControlFlow::Continue
+        }
+
+        /// Selects the items from the long press to the finger, and gives the ones that it left their state of before.
+        pub(super) fn select_sweep(&self) {
+            let (Some(model), Some(adj)) = (self.grid().model(), self.obj().vadjustment()) else {
+                return;
+            };
+            let (selected, mask) = {
+                let (last, mut sweep) = (self.last.borrow(), self.sweep.borrow_mut());
+                // After a new order, the places are not right before the next layout.
+                let last = last.as_ref();
+                let last = last.filter(|l| !l.is_empty() && l.len() == model.n_items() as usize);
+                let Some((l, s)) = last.zip(sweep.as_mut()) else {
+                    return;
+                };
+                let Some((x, y)) = s.finger else { return };
+                let pos = l.near(y + adj.value(), self.across(l, x)) as u32;
+                let old = std::mem::replace(&mut s.end, pos);
+                if old == pos {
+                    return;
+                }
+                let selected = s.base.copy();
+                selected.add_range_closed(s.start.min(pos), s.start.max(pos));
+                let mask = gtk::Bitset::new_empty();
+                mask.add_range_closed(s.start.min(pos).min(old), s.start.max(pos).max(old));
+                (selected, mask)
+            };
+            model.set_selection(&selected, &mask);
+        }
+
+        /// Adds the item at `pos` to the selection or takes it out. The next range with Shift goes from it.
+        pub fn toggle(&self, pos: u32) {
+            let select = (pos, true, false).to_variant();
+            let _ = self
+                .grid()
+                .activate_action("list.select-item", Some(&select));
         }
 
         /// The end of a rubber band selects its items. Ctrl adds them, Shift takes them away, and both change each one.
@@ -1225,6 +1322,8 @@ impl GridArea {
         self.imp().last.take();
         self.imp().held.set(None);
         self.imp().focus_pos.set(None);
+        self.end_sweep();
+        self.set_by_touch(false);
         self.ruler().set_model(model);
         self.queue_allocate();
     }
@@ -1260,8 +1359,128 @@ impl GridArea {
         }
     }
 
+    /// VIEW-015: a long press selects the item at `pos`, and the same finger can select more. Returns `false` for a selected
+    /// item: there it opens the menu.
+    pub fn start_sweep(&self, pos: u32) -> bool {
+        let imp = self.imp();
+        let model = imp.grid().model();
+        let Some(model) = model.filter(|m| !m.is_selected(pos)) else {
+            return false;
+        };
+        imp.toggle(pos);
+        self.set_by_touch(true);
+        imp.sweep.replace(Some(Sweep {
+            base: model.selection().copy(),
+            start: pos,
+            end: pos,
+            finger: None,
+            time: None,
+        }));
+        // This gesture gets the moves. The cell and the scroll with a finger get no more events of this press.
+        if let Some(g) = imp.touch.get() {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        }
+        true
+    }
+
+    /// The finger of a long press is at `(x, y)` of the grid view. `far`: it is not at the place of the press any more.
+    pub fn sweep_to(&self, x: f64, y: f64, far: bool) {
+        let imp = self.imp();
+        let first = match imp.sweep.borrow_mut().as_mut() {
+            Some(s) if far || s.finger.is_some() => s.finger.replace((x, y)).is_none(),
+            _ => return,
+        };
+        if first {
+            self.add_tick_callback(|a, clock| a.imp().scroll_sweep(clock.frame_time()));
+        }
+        imp.select_sweep();
+    }
+
+    /// Ends the selection of the finger that is down. The items stay selected.
+    pub fn end_sweep(&self) {
+        self.imp().sweep.take();
+    }
+
+    /// A finger is down after a long press, and it selects.
+    pub fn sweeps(&self) -> bool {
+        self.imp().sweep.borrow().is_some()
+    }
+
+    /// Takes the selection away. Returns `false` when there is none.
+    pub fn clear_selection(&self) -> bool {
+        let model = self.imp().grid().model();
+        let Some(model) = model.filter(|m| !m.selection().is_empty()) else {
+            return false;
+        };
+        self.end_sweep();
+        model.unselect_all();
+        true
+    }
+
+    /// VIEW-015: the taps that change a selection. GTK itself selects only the item of a tap, and opens it at a double tap.
+    pub fn bind_taps(&self) {
+        // At the press: the only selected item, if the grid still moved, and the time.
+        let press = std::rc::Rc::new(Cell::new((None, false, 0)));
+        // Before the gesture of the cell, which selects only its own item.
+        let before = gtk::GestureClick::new();
+        before.set_touch_only(true);
+        before.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (p, area) = (press.clone(), self.downgrade());
+        before.connect_pressed(move |_, _, _, _| {
+            let Some(area) = area.upgrade() else { return };
+            let model = area.imp().grid().model();
+            let all = model.map(|m| m.selection()).filter(|s| s.size() == 1);
+            let now = glib::monotonic_time();
+            let moves = now - area.imp().scrolled.get() < STOPS;
+            p.set((all.map(|s| s.nth(0)), moves, now));
+        });
+        let (p, area) = (press.clone(), self.downgrade());
+        before.connect_released(move |g, _, x, y| {
+            let Some(area) = area.upgrade().filter(|a| a.by_touch()) else {
+                return;
+            };
+            let Some(pos) = area.tapped(x, y) else { return };
+            g.set_state(gtk::EventSequenceState::Claimed);
+            if !p.get().1 {
+                area.imp().toggle(pos);
+            }
+        });
+        self.add_controller(before);
+        // After the cell: it counts the taps of a double tap, so it needs each one.
+        let after = gtk::GestureClick::new();
+        after.set_touch_only(true);
+        let area = self.downgrade();
+        after.connect_released(move |_, n, x, y| {
+            let Some(area) = area.upgrade().filter(|_| !press.get().1) else {
+                return;
+            };
+            // On a free place, nothing else claims a finger that rests.
+            let long: u32 = area.settings().property("gtk-long-press-time");
+            if glib::monotonic_time() - press.get().2 >= i64::from(long) * 1000 {
+                return;
+            }
+            let pos = area.tapped(x, y);
+            if pos.is_none() || n == 1 && pos == press.get().0 {
+                area.clear_selection();
+            }
+        });
+        self.add_controller(after);
+    }
+
+    /// The item at a point of this widget, `None` for a free place.
+    fn tapped(&self, x: f64, y: f64) -> Option<u32> {
+        self.item_at(x - f64::from(self.imp().left.get()), y)
+    }
+
     /// Adds the gesture `touch` to the grid view, for each view of the grid the last one.
     pub fn add_touch(&self, touch: gtk::GestureDrag) {
+        // Also after a cancel.
+        let area = self.downgrade();
+        touch.connect_end(move |_, _| {
+            if let Some(area) = area.upgrade() {
+                area.end_sweep();
+            }
+        });
         self.imp().grid().add_controller(touch.clone());
         let _ = self.imp().touch.set(touch);
     }
@@ -1355,6 +1574,7 @@ impl GridArea {
     /// Selects only the item at `pos`. A range with Shift then goes from it: GTK keeps its own start of a range, and a
     /// change of the selection model alone does not move it.
     pub fn select_only(&self, pos: u32) {
+        self.set_by_touch(false);
         let select = (pos, false, false).to_variant();
         let grid = self.imp().grid();
         let _ = grid.activate_action("list.select-item", Some(&select));
@@ -1491,8 +1711,17 @@ impl GridArea {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROWS, max_columns, placed};
+    use super::{ROWS, TOUCH_EDGE, into_edge, max_columns, placed};
     use crate::thumb::{GAP, cell_size};
+
+    /// VIEW-015: nearer to the edge, a finger scrolls faster. In the middle it does not. The top is below the row of the library.
+    #[test]
+    fn the_edges_scroll_by_the_place_of_the_finger() {
+        let at = |y: f64| into_edge(y, 40.0, 800.0, TOUCH_EDGE);
+        assert_eq!([at(112.0), at(400.0), at(728.0)], [0.0; 3]);
+        assert_eq!([at(111.0), at(40.0), at(0.0)], [-1.0, -72.0, -112.0]);
+        assert_eq!([at(729.0), at(800.0), at(850.0)], [1.0, 72.0, 122.0]);
+    }
 
     /// VIEW-018: the grid view has cells for each row in view, also with small pictures on a high monitor.
     #[test]

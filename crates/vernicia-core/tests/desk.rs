@@ -6,14 +6,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use vernicia_core::db::{Db, Kind};
-use vernicia_core::item::Moved;
-use vernicia_core::trash::{self, Desk, Refreshed, refresh, restore, restore_with, trash_with};
+use vernicia_core::item::{Moved, set_cover};
+use vernicia_core::trash::{
+    self, Desk, Refreshed, refresh, restore, restore_others, restore_with, trash_others, trash_with,
+};
 use vernicia_core::work::Count;
 
 static NO: AtomicBool = AtomicBool::new(false);
@@ -528,6 +531,7 @@ fn crash_child() {
     match &*std::env::var("VERNICIA_DESK_CALL").unwrap() {
         "trash" => drop(trash::trash(&db, &desk, &[id])),
         "restore" => drop(restore(&db, &desk, &[id])),
+        "others" => drop(trash_others(&db, &desk, id, &Count::default())),
         "delete" => {
             let p = page(&db, &desk);
             let all: Vec<usize> = (0..p.entries.len()).collect();
@@ -652,6 +656,74 @@ fn a_crash_at_each_step_loses_no_file_and_no_rating() {
             assert_eq!(places(r), [true, false], "{case}: {r}");
             assert_eq!(fs::metadata(f.lib.join(r)).unwrap().nlink(), 1, "{case}");
         }
+    }
+}
+
+/// VIEW-032: a crash at each step of the move of the other pictures of a series, in the first transaction and in the second one.
+/// After the crash and after the next start, each picture is complete at one place, the database agrees, and the main picture is in
+/// the library. The case with `22` has a file system without the rename that never replaces a file.
+#[cfg(feature = "it")]
+#[test]
+fn a_crash_in_the_trash_of_the_others_loses_no_picture() {
+    // More than one transaction of 64 items.
+    const N: usize = 70;
+    let cases = [
+        ("trash-after-mark", None, 0),
+        ("trash-after-info", None, 0),
+        ("trash-after-file", None, 1),
+        ("trash-after-file#64", None, 64),
+        ("trash-after-mark#2", None, 64),
+        ("trash-after-info#2", None, 64),
+        ("trash-after-file#66", None, 66),
+        ("trash-after-file#69", None, 69),
+        ("trash-after-link#66", Some("22"), 65),
+    ];
+    for (n, (point, errno, moved)) in cases.into_iter().enumerate() {
+        let f = Fix::new(&format!("crash-others-{n}"));
+        let db = f.db();
+        let name = |i: usize| format!("{i}.jpg");
+        let ids: Vec<i64> = (0..N)
+            .map(|i| {
+                f.put(&name(i), name(i).as_bytes());
+                add(&f, &db, &[&name(i)], &[])
+            })
+            .collect();
+        let main = ids[0];
+        write(&db, move |c| {
+            let q = "INSERT INTO burst (id, cover_id) VALUES (1, ?1)";
+            c.execute(q, [main]).unwrap();
+            c.execute("UPDATE item SET burst_id = 1", []).unwrap();
+        });
+        drop(db);
+        crash(&f, "others", point, errno);
+        let places = |i: usize| {
+            let there = fs::read(f.files().join(name(i))).ok();
+            [f.bytes(&name(i)), there].map(|b| b.is_some_and(|b| b == name(i).as_bytes()))
+        };
+        for i in 0..N {
+            assert_ne!(places(i), [false; 2], "{point}: {i} is lost");
+        }
+        let db = f.db();
+        let first = refresh(&db, &f.desk()).unwrap();
+        assert!(
+            first.moved.failed.is_empty() && first.gone.is_empty(),
+            "{point}: {first:?}"
+        );
+        assert_eq!(places(0), [true, false], "{point}: the main picture");
+        let mut gone = 0;
+        for (s, i) in sets(&db).iter().zip(0..) {
+            assert_eq!(places(i), [!s.2, s.2], "{point}: {i}");
+            gone += usize::from(s.2);
+        }
+        assert_eq!(gone, moved, "{point}: each complete move stays");
+        assert_eq!(f.names().1.len(), gone, "{point}: an info file");
+        let moving = "SELECT count(*) FROM trash_file WHERE moving = 1";
+        assert_eq!(number(&db, moving), 0, "{point}");
+        assert_eq!(
+            refresh(&db, &f.desk()).unwrap(),
+            Refreshed::default(),
+            "{point}"
+        );
     }
 }
 
@@ -2019,4 +2091,193 @@ fn a_cancel_stops_between_two_photos() {
     agree(&ids);
     let all = trash_with(&db, &desk, &ids, &Count::default()).unwrap();
     assert_eq!(all, done(&ids), "control");
+}
+
+/// A series of the pictures 0 to 5 with the main picture 2. The picture 4 is in the trash, and 5 is hidden. The picture 6 is in no
+/// series.
+fn series_of_six(f: &Fix, db: &Db) -> Vec<i64> {
+    let ids: Vec<i64> = (0..7)
+        .map(|i| {
+            let rel = format!("d{i}/{i}.jpg");
+            f.put(&rel, rel.as_bytes());
+            add(f, db, &[&rel], &[])
+        })
+        .collect();
+    let set = ids[..6].to_vec();
+    write(db, move |c| {
+        let q = "INSERT INTO burst (id, cover_id) VALUES (1, ?1)";
+        c.execute(q, [set[0]]).unwrap();
+        for id in &set {
+            let q = "UPDATE item SET burst_id = 1 WHERE id = ?1";
+            c.execute(q, [id]).unwrap();
+        }
+        let q = "UPDATE item SET hidden = 1 WHERE id = ?1";
+        c.execute(q, [set[5]]).unwrap();
+    });
+    set_cover(db, ids[2], ids[0]).unwrap();
+    trash::trash(db, &f.desk(), &[ids[4]]).unwrap();
+    ids
+}
+
+/// Each item with the main picture of its series, 0 for no series, and if it is in the trash.
+fn sets(db: &Db) -> Vec<(i64, i64, bool)> {
+    let r = db.reader().unwrap();
+    let q = "SELECT i.id, coalesce(b.cover_id, 0), i.trashed_at IS NOT NULL FROM item i \
+             LEFT JOIN burst b ON b.id = i.burst_id ORDER BY i.id";
+    let mut s = r.prepare(q).unwrap();
+    let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// VIEW-032: the other pictures of a series go to the trash, and the main picture stays in the library. A hidden picture stays too.
+/// The Undo brings them back into the series with the same main picture. A picture that cannot move stays in the series, with its
+/// reason. A frame that came into the series after the trash keeps its place at the Undo. A picture that was in the trash before the
+/// command does not join a series again, and no picture joins a series that gets too large. Control: a restore with no series
+/// leaves each picture on its own.
+#[test]
+fn the_other_pictures_of_a_series_go_and_come_back() {
+    let f = Fix::new("others");
+    let (db, desk) = (f.db(), f.desk());
+    let ids = series_of_six(&f, &db);
+    let before = (sets(&db), tree(&f.lib.join("d2")));
+    let others = [ids[0], ids[1], ids[3]];
+    let count = Count::default();
+
+    let mut m = trash_others(&db, &desk, ids[2], &count).unwrap();
+    m.done.sort_unstable();
+    assert_eq!((&m.done[..], m.failed.len()), (&others[..], 0));
+    assert_eq!(f.names().0, ["0.jpg", "1.jpg", "3.jpg", "4.jpg"]);
+    for i in [2, 5, 6] {
+        assert!(f.bytes(&format!("d{i}/{i}.jpg")).is_some(), "{i}");
+    }
+    let series = m.series.unwrap();
+    let back = restore_others(&db, &desk, &m.done, &series, &count).unwrap();
+    assert_eq!(back, done(&others));
+    assert_eq!((sets(&db), tree(&f.lib.join("d2"))), before);
+
+    // The hidden picture must not hold the series together.
+    write(&db, |c| {
+        c.execute("DELETE FROM item WHERE hidden = 1", []).unwrap()
+    });
+    let mut before = sets(&db);
+    before[4] = (ids[4], 0, false);
+    let m = trash_others(&db, &desk, ids[2], &count).unwrap();
+    restore(&db, &desk, &m.done).unwrap();
+    assert!(sets(&db).iter().all(|s| s.1 == 0), "control");
+    let again = trash_with(&db, &desk, &m.done, &count).unwrap();
+    restore(&db, &desk, &[ids[4]]).unwrap();
+    let series = m.series.unwrap();
+    restore_others(&db, &desk, &again.done, &series, &count).unwrap();
+    assert_eq!(sets(&db), before);
+
+    let mode = |m| fs::set_permissions(f.lib.join("d1"), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let m = trash_others(&db, &desk, ids[2], &count);
+    mode(0o755);
+    let mut m = m.unwrap();
+    m.done.sort_unstable();
+    assert_eq!(m.done, [ids[0], ids[3]]);
+    assert_eq!((m.failed.len(), m.failed[0].0), (1, ids[1]), "{m:?}");
+    let now = sets(&db);
+    let place = |i: usize| now.iter().find(|s| s.0 == ids[i]).unwrap();
+    assert_eq!([place(1).1, place(2).1], [ids[2]; 2], "still a series");
+    let series = m.series.unwrap();
+    restore_others(&db, &desk, &m.done, &series, &count).unwrap();
+    assert_eq!(sets(&db), before);
+
+    let m = trash_others(&db, &desk, ids[2], &count).unwrap();
+    let (main, late) = (ids[2], ids[6]);
+    write(&db, move |c| {
+        let q = "INSERT INTO burst (id, cover_id) VALUES (9, ?1)";
+        c.execute(q, [main]).unwrap();
+        let q = "UPDATE item SET burst_id = 9 WHERE id IN (?1, ?2)";
+        c.execute(q, [main, late]).unwrap();
+    });
+    let series = m.series.unwrap();
+    restore_others(&db, &desk, &m.done, &series, &count).unwrap();
+    let all = sets(&db);
+    assert!(
+        all.iter().all(|s| (s.1 == main) == (s.0 != ids[4])),
+        "{all:?}"
+    );
+
+    let m = trash_others(&db, &desk, main, &count).unwrap();
+    write(&db, move |c| {
+        let q = "INSERT INTO burst (id, cover_id) VALUES (10, ?1)";
+        c.execute(q, [main]).unwrap();
+        c.execute("UPDATE item SET burst_id = 10 WHERE id = ?1", [main])
+            .unwrap();
+        let q = "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 998) \
+                 INSERT INTO item (kind, capture_ts, date_known, day, burst_id) SELECT 'photo', 9, 1, 0, 10 FROM n";
+        c.execute(q, []).unwrap();
+    });
+    let series = m.series.unwrap();
+    let back = restore_others(&db, &desk, &m.done, &series, &count).unwrap();
+    assert_eq!(back, done(&m.done));
+    let full = "SELECT count(*) FROM item WHERE burst_id IS NOT NULL";
+    assert_eq!(number(&db, full), 999, "too large");
+}
+
+/// VIEW-032: the command takes nothing when the series is not the one that the user saw: another main picture, a picture that is in
+/// no series, and a lock at work on the main picture or on a frame. It is the same when the change comes after the read of the
+/// frames and before the first move. No file moves, and the database stays. A second series with the same main picture, which only
+/// a damaged database has, keeps its picture. Control: with no change, the frames go.
+#[test]
+fn a_changed_series_loses_no_picture() {
+    let f = Fix::new("others-changed");
+    let (db, desk) = (Arc::new(f.db()), f.desk());
+    let ids = series_of_six(&f, &db);
+    let (files, before) = (tree(&f.root), sets(&db));
+    let same = |what: &str| {
+        let now = tree(&f.lib);
+        let old = files.iter().filter(|(p, _)| p.starts_with(&f.lib));
+        let photo = |p: &&PathBuf| p.extension().is_some_and(|e| e == "jpg");
+        assert!(
+            now.keys().filter(photo).eq(old.map(|o| o.0).filter(photo)),
+            "{what}"
+        );
+        assert_eq!(f.names().0, ["4.jpg"], "{what}");
+    };
+    for wrong in [ids[0], ids[6], ids[4], 99_999] {
+        assert!(trash_others(&db, &desk, wrong, &Count::default()).is_err());
+        same("no main picture");
+    }
+    let lock = |i: usize| {
+        format!(
+            "INSERT INTO vault_op (direction, item_id, store_id, step) VALUES ('lock', {}, zeroblob(16), 'planned')",
+            ids[i]
+        )
+    };
+    let unlock = "DELETE FROM vault_op";
+    let cover = |i: usize| format!("UPDATE burst SET cover_id = {}", ids[i]);
+    let leave = format!("UPDATE item SET burst_id = NULL WHERE id = {}", ids[1]);
+    let join = format!("UPDATE item SET burst_id = 1 WHERE id = {}", ids[1]);
+    for (on, off) in [
+        (cover(0), cover(2)),
+        (lock(2), unlock.into()),
+        (lock(1), unlock.into()),
+        (leave, join),
+    ] {
+        let sql = |db: &Db, q: String| write(db, move |c| c.execute_batch(&q).unwrap());
+        // The count starts after the read of the frames.
+        let count = Count::default();
+        let (d, q) = (Arc::clone(&db), on.clone());
+        count.on_start(move || sql(&d, q.clone()));
+        let r = trash_others(&db, &desk, ids[2], &count);
+        assert!(r.is_err(), "{on}: {r:?}");
+        same(&on);
+        sql(&db, off);
+        assert_eq!(sets(&db), before, "{on}");
+    }
+    let (main, other) = (ids[2], ids[6]);
+    write(&db, move |c| {
+        c.execute_batch("DROP TRIGGER burst_insert_check").unwrap();
+        let q = "INSERT INTO burst (id, cover_id) VALUES (2, ?1)";
+        c.execute(q, [main]).unwrap();
+        c.execute("UPDATE item SET burst_id = 2 WHERE id = ?1", [other])
+            .unwrap();
+    });
+    let mut m = trash_others(&db, &desk, ids[2], &Count::default()).unwrap();
+    m.done.sort_unstable();
+    assert_eq!(m.done, [ids[0], ids[1], ids[3]], "control");
 }

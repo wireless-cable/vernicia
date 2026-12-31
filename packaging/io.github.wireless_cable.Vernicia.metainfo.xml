@@ -60,6 +60,20 @@
   </requires>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.1" date="2026-12-31">
+      <description>
+        <p>Locked pictures are on in each normal build, with passwords of any length.</p>
+        <ul>
+          <li>The main menu has the commands to lock pictures and to open locked pictures. The encryption library is a beta version: keep a copy of your pictures.</li>
+          <li>A password can have any length. A short password makes the encryption weak.</li>
+          <li>Selection with a finger: a long press selects a picture, and a move selects more.</li>
+          <li>The button Clear Selection, and Escape, clear the selection.</li>
+          <li>About vernicia in the main menu shows the version.</li>
+          <li>The rows of the grid are continuous by default. A view that you chose stays.</li>
+          <li>Repaired: pictures that stayed at "loading", and a mark of a failed picture that stayed after the file changed.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-30">
       <description>
         <p>Fullscreen, zoom, RAW and HEIC photos, burst series, and the trash of the desktop.</p>

@@ -32,6 +32,14 @@ fn new_photos(home: &Home, n: usize) -> PathBuf {
     lib
 }
 
+/// The view by date, with one photo of [`new_photos`] in each row. A few photos then fill more than the window.
+fn by_date(home: &Home) {
+    use vernicia_core::settings::{GridView, load, save};
+    let mut s = load(&home.settings()).settings;
+    s.grid_view = GridView::ByDate;
+    save(&home.settings(), &s).unwrap();
+}
+
 /// The label of the photo `i` of [`new_photos`].
 fn photo(i: usize) -> String {
     format!("Photo, 2024-05-{:02}", 17 - i)
@@ -129,7 +137,11 @@ fn the_filter_and_the_order_of_the_library() {
         assert!(!has_clear(&nodes));
         // The settings of the view take the place of the row, and only the page Library has one.
         press(a11y, "View", Role::ToggleButton).await;
-        wait_row(a11y, &["By Date", "Month Bands", "Slide", "Normal", "On"]).await;
+        wait_row(
+            a11y,
+            &["Continuous", "Month Bands", "Slide", "Normal", "On"],
+        )
+        .await;
         press(a11y, "View", Role::ToggleButton).await;
         wait_row(a11y, &["All", "Newest"]).await;
         press(a11y, "Map", Role::PageTab).await;
@@ -560,6 +572,7 @@ fn the_keyboard_reaches_a_hidden_row() {
     helper_is_built();
     let home = Home::new("ui-library-row-tab");
     new_photos(&home, 28);
+    by_date(&home);
     let _app = home.start();
     block_on(async {
         let a11y = &connect().await;
@@ -608,6 +621,7 @@ fn the_status_bar_tells_the_filter_of_a_hidden_row() {
     helper_is_built();
     let home = Home::new("ui-library-row-status");
     new_photos(&home, 20);
+    by_date(&home);
     let _app = home.start();
     block_on(async {
         let a11y = &connect().await;

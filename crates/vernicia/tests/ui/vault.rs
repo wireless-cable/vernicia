@@ -376,7 +376,7 @@ fn a_picture_goes_into_a_new_lock_and_shows_only_there() {
         press(&a11y, "New Lock…", Role::Button).await;
         for (one, two, error) in [
             (PASSWORD, "another one here", text::DIFFERENT),
-            ("elevenchars", "elevenchars", "12 characters or more."),
+            ("", "", "Type a password."),
         ] {
             type_new(&a11y, &keys, one, two).await;
             wait_for(&a11y, error, |t| {
@@ -1783,7 +1783,7 @@ fn a_lost_slot_file_gets_a_new_password() {
             std::fs::remove_file(e.unwrap().path()).unwrap();
         }
         choose(&a11y, &keys, "Change Password…").await;
-        type_new(&a11y, &keys, "short", "short").await;
+        type_new(&a11y, &keys, "", "").await;
         wait_label(&a11y, "Unlock the pictures for good first.").await;
         type_new(&a11y, &keys, OTHER, OTHER).await;
         let t = wait_label(

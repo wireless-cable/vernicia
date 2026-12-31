@@ -131,11 +131,23 @@ pub(crate) fn bind(app: &Rc<App>, eb: &gtk::Builder) {
         w.insert_action_group(ve::GROUP, Some(&actions));
     }
     // The viewer has the key Escape while it is open.
-    let action = gtk::NamedAction::new(&format!("{}.{}", ve::GROUP, ve::BACK));
+    let back = gtk::NamedAction::new(&format!("{}.{}", ve::GROUP, ve::BACK));
+    // Escape first clears a selection (VIEW-015), with the focus at each place of the page.
+    let (b, area) = (back.clone(), p.pane.area.downgrade());
+    let escape = gtk::CallbackAction::new(move |page, _| {
+        let shown = area.upgrade().filter(|a| a.is_mapped());
+        if !shown.is_some_and(|a| a.clear_selection()) {
+            b.activate(gtk::ShortcutActionFlags::empty(), page, None);
+        }
+        glib::Propagation::Stop
+    });
     let keys = gtk::ShortcutController::new();
-    for key in ["Escape", "<Alt>Left"] {
+    for (key, action) in [
+        ("Escape", escape.upcast::<gtk::ShortcutAction>()),
+        ("<Alt>Left", back.upcast()),
+    ] {
         let trigger = gtk::ShortcutTrigger::parse_string(key);
-        keys.add_shortcut(gtk::Shortcut::new(trigger, Some(action.clone())));
+        keys.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
     }
     page.add_controller(keys);
     let a = Rc::downgrade(app);

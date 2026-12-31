@@ -63,8 +63,8 @@ pub enum Kind {
     Missing,
     /// The password already opens a picture lock.
     InUse,
-    /// The new password is too short.
-    Short,
+    /// The new password has no character.
+    Empty,
     /// The store has [`slots::SLOTS_MAX`] slot files or more.
     TooMany,
     /// Another process works with the store or the trash now.

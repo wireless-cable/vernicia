@@ -30,6 +30,7 @@ use crate::import::{
 };
 use crate::log::{Level, log};
 use crate::pinned::real_path;
+use crate::series::Before;
 use crate::work::Count;
 
 /// One version of an item: its number (0 is the original), its file name, and true for a RAW file.
@@ -392,6 +393,8 @@ pub struct Moved {
     pub failed: Vec<(i64, String)>,
     /// The items that did not get their turn before a cancel.
     pub left: Vec<i64>,
+    /// The series before [`crate::trash::trash_others`], for [`crate::trash::restore_others`].
+    pub series: Option<Before>,
 }
 
 /// The paths of the files of item `id`: the file of each version and each sidecar of these files. `Err` when a path

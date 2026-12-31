@@ -39,6 +39,8 @@ pub const SHOW_PAGE: &str = "show-page";
 pub const DISMISS_ERROR: &str = "dismiss-error";
 /// The window action that shows the settings dialog.
 pub const PREFERENCES: &str = "preferences";
+/// The window action that shows the name, the version and the license.
+pub const ABOUT: &str = "about";
 /// The window action that opens and closes the settings of the view below the main bar. Its state tells if they show.
 pub const VIEW_SETTINGS: &str = "view-settings";
 /// The window action that turns the filter of the library off (VIEW-017).

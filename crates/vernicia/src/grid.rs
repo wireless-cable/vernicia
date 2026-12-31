@@ -31,11 +31,11 @@ use gtk4 as gtk;
 use vernicia_core::changed::{self, New};
 use vernicia_core::db::{Db, Kind};
 use vernicia_core::grid::{Entry, FileRef, Look};
-use vernicia_core::item::{self, Details, Part, Pic};
+use vernicia_core::item::{self, Details, Moved, Part, Pic};
 use vernicia_core::log::{HelperLog, Level, log};
 use vernicia_core::pool::{Class, Pool, system_cpus, worker_count};
 use vernicia_core::previews::{self, Fill, Previews};
-use vernicia_core::series;
+use vernicia_core::series::{self, Before};
 use vernicia_core::thumbs::{self, GenError, Generator, OpenFile, THUMB_EDGE, Thumb, Thumbs};
 use vernicia_core::trash::{Desk, Refreshed};
 use vernicia_core::work::Count;
@@ -385,6 +385,49 @@ fn tell(
 }
 
 impl Library {
+    /// Runs `work`, a move to the trash or with `restore` back from it, on a worker thread. Then gives its result to `model`.
+    fn move_items(
+        &self,
+        model: &GridModel,
+        restore: bool,
+        work: impl FnOnce(&Db, &Count) -> Result<Moved, vernicia_core::db::Error> + Send + 'static,
+    ) {
+        let db = Arc::clone(&self.open().db);
+        let count = Arc::clone(&self.moving[usize::from(restore)]);
+        count.set(Some((0, None)));
+        let weak = model.downgrade();
+        glib::spawn_future_local(async move {
+            let again = Arc::clone(&db);
+            let steps = Arc::clone(&count);
+            let r = gio::spawn_blocking(move || {
+                #[cfg(feature = "uitest")]
+                vault::hold("move");
+                let moved = work(&db, &steps);
+                let entries = db
+                    .reader()
+                    .and_then(|r| vernicia_core::grid::entries(&r))
+                    .ok();
+                (moved.map_err(|e| e.to_string()), entries)
+            })
+            .await;
+            count.set(None);
+            let (moved, entries) =
+                r.unwrap_or_else(|_| (Err("the worker thread stopped".into()), None));
+            let stale = weak
+                .upgrade()
+                .is_some_and(|m| m.trash_done(restore, moved, entries));
+            if !stale {
+                return;
+            }
+            let read = move || {
+                again
+                    .reader()
+                    .and_then(|r| vernicia_core::grid::entries(&r))
+            };
+            read_again(weak, move || read().ok()).await;
+        });
+    }
+
     /// VIEW-016: looks on a thread for the files that another program changed, and gives them to `model`. It does nothing while
     /// a scan or a lock runs, and in the first minute after the start of the last scan. Then it gives the time after which
     /// the caller asks again.
@@ -759,7 +802,7 @@ pub(crate) fn unseen(db: &Db) -> Option<Vec<Entry>> {
 /// [`Source::rows`] of the database `db`. Without `logs`, an error gives no line.
 pub(crate) fn load_rows(db: &Arc<Db>, logs: bool, model: &GridModel, page: usize, ids: Vec<i64>) {
     let db = Arc::clone(db);
-    let weak = model.downgrade();
+    let done = model.page_reply(page);
     glib::spawn_future_local(async move {
         let rows = gio::spawn_blocking(move || {
             db.reader()
@@ -776,9 +819,7 @@ pub(crate) fn load_rows(db: &Arc<Db>, logs: bool, model: &GridModel, page: usize
             }
             Err(_) => None,
         };
-        if let Some(m) = weak.upgrade() {
-            m.page_loaded(page, rows);
-        }
+        done(rows);
     });
 }
 
@@ -990,42 +1031,21 @@ impl Source for Library {
     }
 
     fn trash(&self, model: &GridModel, ids: Vec<i64>, restore: bool) {
-        let db = Arc::clone(&self.open().db);
-        let count = Arc::clone(&self.moving[usize::from(restore)]);
-        count.set(Some((0, None)));
-        let weak = model.downgrade();
-        glib::spawn_future_local(async move {
-            let again = Arc::clone(&db);
-            let steps = Arc::clone(&count);
-            let r = gio::spawn_blocking(move || {
-                #[cfg(feature = "uitest")]
-                vault::hold("move");
-                let moved = match restore {
-                    true => vernicia_core::trash::restore_with(&db, &desk(), &ids, &steps),
-                    false => vernicia_core::trash::trash_with(&db, &desk(), &ids, &steps),
-                };
-                let entries = db
-                    .reader()
-                    .and_then(|r| vernicia_core::grid::entries(&r))
-                    .ok();
-                (moved.map_err(|e| e.to_string()), entries)
-            })
-            .await;
-            count.set(None);
-            let (moved, entries) =
-                r.unwrap_or_else(|_| (Err("the worker thread stopped".into()), None));
-            let stale = weak
-                .upgrade()
-                .is_some_and(|m| m.trash_done(restore, moved, entries));
-            if !stale {
-                return;
-            }
-            let read = move || {
-                again
-                    .reader()
-                    .and_then(|r| vernicia_core::grid::entries(&r))
-            };
-            read_again(weak, move || read().ok()).await;
+        self.move_items(model, restore, move |db, steps| match restore {
+            true => vernicia_core::trash::restore_with(db, &desk(), &ids, steps),
+            false => vernicia_core::trash::trash_with(db, &desk(), &ids, steps),
+        });
+    }
+
+    fn trash_others(&self, model: &GridModel, main: i64) {
+        self.move_items(model, false, move |db, steps| {
+            vernicia_core::trash::trash_others(db, &desk(), main, steps)
+        });
+    }
+
+    fn restore_others(&self, model: &GridModel, ids: Vec<i64>, before: Before) {
+        self.move_items(model, true, move |db, steps| {
+            vernicia_core::trash::restore_others(db, &desk(), &ids, &before, steps)
         });
     }
 

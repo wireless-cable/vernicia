@@ -77,27 +77,30 @@ Box page {
     StackPage {
       name: "grid";
 
-      child: ScrolledWindow grid_scroll {
-        hscrollbar-policy: never;
+      // The button of the selection with a finger comes over the grid (`bind_clear`).
+      child: Overlay {
+        child: ScrolledWindow grid_scroll {
+          hscrollbar-policy: never;
 
-        child: $VerniciaGridArea grid_area {
-          grid: GridView grid_view {
-            max-columns: 1;
-            enable-rubberband: true;
-            tab-behavior: item;
+          child: $VerniciaGridArea grid_area {
+            grid: GridView grid_view {
+              max-columns: 1;
+              enable-rubberband: true;
+              tab-behavior: item;
+
+              styles [
+                "library-grid",
+              ]
+
+              accessibility {
+                label: _("Deleted photos and videos, the newest delete first");
+              }
+            };
 
             styles [
-              "library-grid",
+              "view",
             ]
-
-            accessibility {
-              label: _("Deleted photos and videos, the newest delete first");
-            }
           };
-
-          styles [
-            "view",
-          ]
         };
       };
     }

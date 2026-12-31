@@ -451,14 +451,13 @@ struct Near {
 }
 
 /// A running thumbnail request of an item.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Request {
     pos: u32,
     /// A result with another number belongs to an older request and does not count.
     number: u64,
     cover: u32,
-    /// The sha256 of the file.
-    file: [u8; 32],
+    file: FileRef,
     /// The stop went out, but the cell is still in view or comes into view. A helper that already has the image still
     /// gives it.
     late: bool,
@@ -627,8 +626,9 @@ pub struct Grid {
     /// after it.
     // ponytail: 40 bytes for each picture that the viewer showed, until the library closes.
     seen: HashMap<i64, [u8; 32]>,
-    /// The items whose thumbnail failed: the reason, and the sha256 of the file.
-    failed: HashMap<i64, (String, [u8; 32])>,
+    /// The items whose thumbnail failed: the reason, and the file of the request. A wrong time of the file is a reason too, so the
+    /// mark is not for each file with this content.
+    failed: HashMap<i64, (String, FileRef)>,
 }
 
 impl Grid {
@@ -994,7 +994,7 @@ impl Grid {
                 pos,
                 number: self.next_request,
                 cover: self.cover,
-                file: file.sha256,
+                file: file.clone(),
                 late: false,
                 larger: false,
             };
@@ -1047,7 +1047,7 @@ impl Grid {
                 pos: pos as u32,
                 number: self.next_request,
                 cover: self.need,
-                file: file.sha256,
+                file: file.clone(),
                 late: false,
                 larger: true,
             };
@@ -1075,7 +1075,7 @@ impl Grid {
             {
                 s.cover = 0;
             }
-            if self.failed.get(&r.id).is_some_and(|m| m.1 != f.sha256) {
+            if self.failed.get(&r.id).is_some_and(|m| m.1 != *f) {
                 self.failed.remove(&r.id);
             }
         }
@@ -1154,15 +1154,16 @@ impl Grid {
             file,
             larger,
             ..
-        } = *r;
+        } = r.clone();
         let stopped = r.late && result.is_err();
         self.inflight.remove(&id);
         if stopped {
             return None;
         }
         let row = self.row(pos).filter(|r| r.id == id);
-        let now = row.and_then(|r| Some(r.file.as_ref()?.sha256));
-        if now.is_some_and(|sha| sha != file) {
+        let now = row.and_then(|r| r.file.as_ref());
+        // The picture depends only on the content, and an error also on the time and the size in the request.
+        if now.is_some_and(|f| f.sha256 != file.sha256 || result.is_err() && *f != file) {
             return Some(Vec::new());
         }
         let mut changed = vec![pos];
@@ -1174,7 +1175,7 @@ impl Grid {
                     cover: cover.max(thumb.width.min(thumb.height)),
                     tried: if larger { cover } else { 0 },
                     thumb,
-                    file,
+                    file: file.sha256,
                 };
                 self.more |= new.is_small(self.need);
                 let window = self.window();
@@ -1324,6 +1325,15 @@ pub trait Source {
     fn trash(&self, model: &GridModel, ids: Vec<i64>, restore: bool) {
         let _ = (model, ids, restore);
     }
+    /// VIEW-032: moves the pictures of the series with the main picture `main` to the trash, without `main`. For the rest, as
+    /// [`Source::trash`].
+    fn trash_others(&self, model: &GridModel, main: i64) {
+        let _ = (model, main);
+    }
+    /// [`Source::trash`] back from the trash, after [`Source::trash_others`]. The pictures are in the series `before` again.
+    fn restore_others(&self, model: &GridModel, ids: Vec<i64>, before: Before) {
+        let _ = (model, ids, before);
+    }
     /// VIEW-032: makes `item` the main picture of its series in the place of `cover`, off the UI thread. Then calls
     /// [`GridModel::cover_done`] on the UI thread, and gives the reason of an error to `failed`.
     fn set_cover(&self, model: &GridModel, item: i64, cover: i64, failed: Box<dyn FnOnce(String)>) {
@@ -1389,6 +1399,9 @@ pub trait Source {
         Box::new(|| {})
     }
 }
+
+/// The items of the last trash. After [`GridModel::trash_others`], also the main picture and the series of before.
+pub type UndoState = (Vec<i64>, Option<(i64, Before)>);
 
 /// Takes the result of [`Source::location`].
 pub type LocationReply = Box<dyn FnOnce(Result<PathBuf, String>)>;
@@ -1493,7 +1506,7 @@ pub enum After {
 /// [`After`] tells. The first function gives the new position of an old one, `None` for an item that went.
 pub type KeepSelection = Box<dyn Fn(&dyn Fn(u32) -> Option<u32>, After, &mut dyn FnMut())>;
 
-/// A series got another main picture (VIEW-032).
+/// A series got another main picture (VIEW-032). `old` and `new` are one picture when the series has other pictures now.
 #[derive(Clone)]
 pub struct NewCover {
     pub old: i64,
@@ -1553,6 +1566,10 @@ mod model_imp {
         pub unseen: Cell<u64>,
         /// The items of the last trash that moved some: the Undo button of its toast restores them.
         pub undo: RefCell<Vec<i64>>,
+        /// After a trash of the other pictures of a series (VIEW-032): its main picture, and the series of the items in `undo`.
+        pub undo_others: RefCell<Option<(i64, Before)>>,
+        /// The main picture of the series whose other pictures move to the trash or back.
+        pub others: Cell<Option<i64>>,
         /// The Undo of the last command for the series. It comes before `undo`.
         pub undo_series: RefCell<Option<Before>>,
         /// The last toast is the one of `undo`.
@@ -1756,6 +1773,19 @@ impl GridModel {
         }
     }
 
+    /// [`GridModel::page_loaded`] for a load of `page` that starts now. When the grid gets another order in this time, the call
+    /// does nothing: `page` has other items then, and the model asks for them.
+    pub fn page_reply(&self, page: usize) -> impl FnOnce(Option<Vec<Row>>) + use<> {
+        let model = self.downgrade();
+        let order = Rc::clone(&self.imp().grid.borrow().entries);
+        move |rows| {
+            let same = |m: &Self| Rc::ptr_eq(&order, &m.imp().grid.borrow().entries);
+            if let Some(m) = model.upgrade().filter(same) {
+                m.page_loaded(page, rows);
+            }
+        }
+    }
+
     /// The rows of `page` arrived on the UI thread, or the load failed (`None`). A failed page loads again at the
     /// next plan.
     pub fn page_loaded(&self, page: usize, rows: Option<Vec<Row>>) {
@@ -1925,6 +1955,25 @@ impl GridModel {
         }
     }
 
+    /// The main picture of the series that the viewer goes through, also while another picture of it shows.
+    pub fn main_picture(&self) -> Option<i64> {
+        let viewer = self.imp().viewer.borrow();
+        let on = !viewer.private && viewer.has_set(SetKind::Series);
+        self.viewer_item().filter(|_| on)
+    }
+
+    /// VIEW-032: moves the pictures of the series with the main picture `main` to the trash, without `main`. While a trash, a
+    /// restore or another such change runs, it does nothing.
+    pub fn trash_others(&self, main: i64) {
+        let source = self.imp().source.borrow().clone();
+        if let (false, Some(source)) = (self.trash_runs(), source) {
+            self.imp().moving.set(true);
+            self.imp().started.set(Some(self.orders()));
+            self.imp().others.set(Some(main));
+            source.trash_others(self, main);
+        }
+    }
+
     /// LIB-046: runs a command for the series. While a trash, a restore or another such change runs, it does nothing.
     pub fn series(&self, what: Series) {
         let source = self.imp().source.borrow().clone();
@@ -2009,16 +2058,21 @@ impl GridModel {
         let stale = (self.imp().started.take()).is_some_and(|n| n != self.orders());
         self.imp().moving.set(false);
         if let Some((cover, entries)) = done {
-            if let Some(peer) = self.imp().peer.upgrade() {
-                peer.imp().cover.replace(Some(cover.clone()));
-            }
-            self.imp().cover.replace(Some(cover));
+            self.keep_viewer(cover);
             if !stale {
                 self.take_order(entries, After::Selection);
             }
         }
         self.viewer_changed();
         stale
+    }
+
+    /// The next order closes no viewer, also not the one on the page of the events.
+    fn keep_viewer(&self, cover: NewCover) {
+        if let Some(peer) = self.imp().peer.upgrade() {
+            peer.imp().cover.replace(Some(cover.clone()));
+        }
+        self.imp().cover.replace(Some(cover));
     }
 
     /// VIEW-016: somebody looked at the item at `pos` ([`Grid::look`]). The dots go at once, and the database gets the looks of
@@ -2210,18 +2264,27 @@ impl GridModel {
         if let Some(source) = source {
             self.imp().moving.set(true);
             self.imp().started.set(Some(self.orders()));
-            source.trash(self, ids, true);
+            let before = self.imp().undo_others.borrow().clone();
+            match before {
+                Some((main, before)) => {
+                    self.imp().others.set(Some(main));
+                    source.restore_others(self, ids, before);
+                }
+                None => source.trash(self, ids, true),
+            }
         }
     }
 
-    /// The items that [`GridModel::undo_trash`] restores.
-    pub fn undo_ids(&self) -> Vec<i64> {
-        self.imp().undo.borrow().clone()
+    /// What [`GridModel::undo_trash`] restores.
+    pub fn undo_state(&self) -> UndoState {
+        let imp = self.imp();
+        (imp.undo.borrow().clone(), imp.undo_others.borrow().clone())
     }
 
-    /// Takes the items of [`GridModel::undo_ids`] of an earlier model of the same library.
-    pub fn set_undo(&self, ids: Vec<i64>) {
+    /// Takes the [`GridModel::undo_state`] of an earlier model of the same library.
+    pub fn set_undo(&self, (ids, series): UndoState) {
         self.imp().undo.replace(ids);
+        self.imp().undo_others.replace(series);
     }
 
     /// The items `ids` went out of the trash in another way (LIB-051): the Undo has them no more.
@@ -2239,20 +2302,29 @@ impl GridModel {
     /// The result of a trash or a restore arrived on the UI thread, with the new grid order (`None` when its read
     /// failed). The grid shows the new order, and the toast tells the result. True: the grid got another order in this
     /// time, for example after a lock of pictures. `entries` can then have a locked item, so the grid does not take it,
-    /// and the caller reads the order again and gives it to [`GridModel::reload`].
+    /// and the caller reads the order again and gives it to [`GridModel::reload`]. After [`GridModel::trash_others`] and its
+    /// Undo, an open viewer stays, and it shows the main picture when it was at this series.
     pub fn trash_done(
         &self,
         restore: bool,
-        moved: Result<Moved, String>,
+        mut moved: Result<Moved, String>,
         entries: Option<Vec<Entry>>,
     ) -> bool {
         let stale = (self.imp().started.take()).is_some_and(|n| n != self.orders());
+        let others = self.imp().others.take();
+        if let Some(main) = others.filter(|_| entries.is_some()) {
+            self.keep_viewer(NewCover {
+                old: main,
+                new: main,
+                versions: Vec::new(),
+            });
+        }
         if let Some(entries) = entries.filter(|_| !stale) {
             // After a trash, a key repeat of Delete finds no selection. An item that did not move leaves the selection
             // too: the next try would take the Undo of the items that moved.
             self.take_order(
                 entries,
-                if restore {
+                if restore || others.is_some() {
                     After::Selection
                 } else {
                     After::Focus
@@ -2274,6 +2346,10 @@ impl GridModel {
         self.imp().toast_undo.set(button);
         if let Some(undo) = undo {
             self.imp().undo.replace(undo);
+            if !restore {
+                let series = moved.as_mut().ok().and_then(|m| m.series.take());
+                self.imp().undo_others.replace(others.zip(series));
+            }
             // The last command has the Undo.
             self.imp().undo_series.take();
         }
@@ -2442,7 +2518,7 @@ impl GridModel {
             let shown = self
                 .viewer_item()
                 .filter(|_| !imp.viewer.borrow().has_round())?;
-            let new = shown == c.old && entries.iter().all(|e| e.id != shown);
+            let new = shown == c.old && (c.new == shown || entries.iter().all(|e| e.id != shown));
             let id = if new { c.new } else { shown };
             let pos = entries.iter().position(|e| e.id == id)?;
             Some((pos as u32, new.then_some(c)))
@@ -2514,7 +2590,10 @@ impl GridModel {
             let request = {
                 let mut v = imp.viewer.borrow_mut();
                 v.moved(pos);
-                new.and_then(|c| v.set_main(c.new, c.versions))
+                new.and_then(|c| match c.new == c.old {
+                    true => v.open(pos, len as u32),
+                    false => v.set_main(c.new, c.versions),
+                })
             };
             match request {
                 Some(_) => self.load_viewer(request),
@@ -4515,6 +4594,30 @@ mod tests {
         .unwrap();
     }
 
+    /// VIEW-001: rows that come after a new order are not the rows of its page. The new item loads. Control: the reply for the
+    /// new order gives its rows.
+    #[test]
+    fn rows_of_an_old_order_do_not_stay() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let m = GridModel::new(entries(2), Rc::new(Fake::default()));
+            let rows = |ids: &[i64]| Some(ids.iter().map(|&id| row(id, 1, 0)).collect());
+            let old = m.page_reply(0);
+            let mut new = vec![Entry {
+                id: 999,
+                capture_ts: 20_001 * DAY,
+            }];
+            new.extend(entries(2));
+            m.reload(new);
+            let reply = m.page_reply(0);
+            old(rows(&[1000, 1001]));
+            assert!(m.imp().grid.borrow().pages.is_empty());
+            reply(rows(&[999, 1000, 1001]));
+            assert!(m.imp().grid.borrow().row(0).is_some_and(|r| r.id == 999));
+        })
+        .unwrap();
+    }
+
     /// A reload after an import: the list model tells the view of the new count, the running requests stop and the
     /// cells load their pages again. The thumbnail of an item stays with the item at its new position.
     #[test]
@@ -4924,11 +5027,19 @@ mod tests {
         near_stops: Rc<Cell<usize>>,
         /// A stopped neighbour request keeps its reply until the test ends it, as a decode that runs.
         near_late: Cell<bool>,
+        /// The moves of the other pictures of a series: the main picture, or the items that come back.
+        others: RefCell<Vec<Result<i64, Vec<i64>>>>,
     }
 
     type NearReplies = Vec<(i64, (u32, u32), NeighbourReply)>;
 
     impl Source for ViewerFake {
+        fn trash_others(&self, _: &GridModel, main: i64) {
+            self.others.borrow_mut().push(Ok(main));
+        }
+        fn restore_others(&self, _: &GridModel, ids: Vec<i64>, _: Before) {
+            self.others.borrow_mut().push(Err(ids));
+        }
         fn rows(&self, _: &GridModel, page: usize, ids: Vec<i64>) {
             self.pages.borrow_mut().push((page, ids));
         }
@@ -5708,6 +5819,71 @@ mod tests {
         .unwrap();
     }
 
+    /// VIEW-032: the other pictures of the series go to the trash while another frame than the main picture shows. The command names
+    /// the main picture. The viewer stays open, also the one of the events, and shows the main picture with no series. The Undo
+    /// gives the series back, and it goes to the next model of the library. A viewer at another photo stays there. Control: a plain
+    /// trash closes the viewer, and its Undo has no series.
+    #[test]
+    fn the_other_pictures_go_and_the_main_one_shows() {
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let moved = |ids: &[i64], series: bool| {
+                Ok(Moved {
+                    done: ids.to_vec(),
+                    series: series.then(Before::default),
+                    ..Default::default()
+                })
+            };
+            let (fake, m) = near_model(50, 20, 0);
+            let (near, events) = near_model(50, 20, 0);
+            m.set_peer(&events);
+            assert_eq!(m.main_picture(), None, "no details yet");
+            for (fake, m) in [(&fake, &m), (&near, &events)] {
+                m.details_done(fake.request(1020), Some(with_sets()));
+                assert_eq!(m.main_picture(), Some(1020));
+                flip(m, 1);
+                assert_eq!(m.viewer_pic(), Some(906.into()));
+                assert_eq!(m.main_picture(), Some(1020));
+            }
+            m.trash_others(1020);
+            m.trash_others(1020);
+            m.trash(&[0]);
+            assert_eq!(*fake.others.borrow(), [Ok(1020)], "one at a time");
+            m.trash_done(false, moved(&[901, 906], true), Some(entries(50)));
+            events.reload(entries(50));
+            for (fake, m) in [(&fake, &m), (&near, &events)] {
+                assert_eq!(m.viewer_pic(), Some(1020.into()));
+                m.details_done(fake.request(1020), Some(details_of(1020)));
+                assert!(m.viewer_set().is_none() && m.main_picture().is_none());
+            }
+            assert_eq!(m.toast(), "2 items moved to the trash");
+
+            let next = GridModel::new(entries(50), fake.clone());
+            next.set_undo(m.undo_state());
+            next.undo_trash();
+            m.undo_trash();
+            assert_eq!(
+                fake.others.borrow()[1..],
+                [(); 2].map(|()| Err(vec![901, 906]))
+            );
+            m.trash_done(true, moved(&[901, 906], false), Some(entries(50)));
+            assert_eq!(m.viewer_pic(), Some(1020.into()));
+            m.details_done(fake.request(1020), Some(with_sets()));
+            assert_eq!(m.main_picture(), Some(1020));
+
+            m.trash_others(1020);
+            m.viewer_action(Action::Next, FIT);
+            m.trash_done(false, Err("busy".into()), Some(entries(50)));
+            assert_eq!(m.viewer_pic(), Some(1021.into()));
+
+            m.trash(&[]);
+            m.trash_done(false, moved(&[1021], false), Some(entries(50)));
+            assert!(!m.viewer_open(), "control");
+            assert_eq!(m.undo_state(), (vec![1021], None));
+        })
+        .unwrap();
+    }
+
     /// VIEW-032: a menu opens the versions, also one of them, before the details are there. A slideshow shows only the photo of
     /// the grid.
     #[test]
@@ -6473,6 +6649,39 @@ mod tests {
         assert_eq!(requests.iter().map(|r| r.0).collect::<Vec<_>>(), [1001]);
     }
 
+    /// VIEW-016: the database had another time for two files with the same content. The scan gives the right time after the error
+    /// of the first request, and during the one of the second. Both get a new request. Control: rows with no change ask for nothing.
+    #[test]
+    fn a_new_time_of_a_file_has_no_failed_mark() {
+        let mut g = Grid::new(entries(3));
+        g.set_view(&view(3, 4, 0, 1));
+        g.plan();
+        let mut rows: Vec<Row> = (1000..1003).map(|id| row(id, 1, 0)).collect();
+        g.page_loaded(0, rows.clone());
+        let old = g.plan().requests;
+        for (id, _, _, request) in &old[..2] {
+            g.thumb_done(*id, *request, Err("stale".into()));
+        }
+        assert_eq!(g.failed.len(), 2);
+        g.page_loaded(0, rows.clone());
+        assert!(g.plan().requests.is_empty(), "control");
+        for r in &mut rows[1..] {
+            r.file.as_mut().unwrap().mtime_ns = 5;
+        }
+        g.page_loaded(0, rows);
+        assert_eq!(
+            g.thumb_done(1002, old[2].3, Err("stale".into())),
+            Some(vec![])
+        );
+        assert!(g.failed.contains_key(&1000) && g.failed.len() == 1);
+        let requests = g.plan().requests;
+        assert_eq!(
+            requests.iter().map(|r| r.0).collect::<Vec<_>>(),
+            [1001, 1002]
+        );
+        assert!(requests.iter().all(|r| r.2.mtime_ns == 5));
+    }
+
     /// VLT-021: the window shows an empty model after the locked view. The panel gets its text from the model.
     #[test]
     fn a_model_with_no_item_has_no_text_for_the_panel() {
@@ -6588,10 +6797,10 @@ mod tests {
                 cancelled(&[1000, 1001], &[1002]),
                 Some(entries(4)[2..].to_vec()),
             );
-            assert_eq!(m.undo_ids(), [1000, 1001]);
+            assert_eq!(m.undo_state().0, [1000, 1001]);
             m.undo_trash();
             m.trash_done(true, cancelled(&[1000], &[1001]), None);
-            assert_eq!(m.undo_ids(), [1001]);
+            assert_eq!(m.undo_state().0, [1001]);
             assert!(m.toast_has_undo());
         })
         .unwrap();
@@ -6616,7 +6825,7 @@ mod tests {
             assert!(m.can_undo());
             // The locked view takes the place of the model, and then the library comes back.
             let next = GridModel::new(entries(4)[2..].to_vec(), fake.clone());
-            next.set_undo(m.undo_ids());
+            next.set_undo(m.undo_state());
             next.undo_trash();
             assert_eq!(fake.calls.borrow()[1], (vec![1001], true));
             m.forget_undo(&[1001]);
@@ -6682,7 +6891,8 @@ mod tests {
             {
                 let mut g = m.imp().grid.borrow_mut();
                 g.thumbs.put(1000, stored, &Near::default(), &(0..0));
-                g.failed.insert(1001, ("why".into(), [2; 32]));
+                g.failed
+                    .insert(1001, ("why".into(), row(1001, 1, 0).file.unwrap()));
             }
             m.reload(Vec::new());
             assert_eq!(held(), (1, 4, 1), "control");

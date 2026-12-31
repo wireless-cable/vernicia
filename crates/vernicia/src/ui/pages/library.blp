@@ -145,11 +145,9 @@ Stack page {
   StackPage {
     name: "grid";
 
-    child: Box {
-      orientation: vertical;
-
-      ScrolledWindow grid_scroll {
-        vexpand: true;
+    // The button of the selection with a finger comes over the grid (`bind_clear`).
+    child: Overlay {
+      child: ScrolledWindow grid_scroll {
         hscrollbar-policy: never;
 
         // The date ruler, the grid view and equal borders (src/area.rs).
@@ -174,7 +172,7 @@ Stack page {
             "view",
           ]
         };
-      }
+      };
     };
   }
 
@@ -357,6 +355,15 @@ Stack page {
             // cards, so they keep their place.
             Button viewer_cover {
               label: _("Set as Main Picture");
+              visible: false;
+              focus-on-click: false;
+            }
+
+            // For each picture of a series, also while the main one shows (VIEW-032). The text names the
+            // picture that stays, because the one that shows can go.
+            Button viewer_others {
+              label: _("Move All but Main Picture to Trash");
+              tooltip-text: _("Moves the other pictures of the series to the trash. The main picture stays.");
               visible: false;
               focus-on-click: false;
             }

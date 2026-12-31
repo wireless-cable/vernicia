@@ -293,11 +293,12 @@ fn pinched(app: &Rc<App>, by: f64, at: Option<(f64, f64)>) {
 
 /// A second finger during a scroll with one finger starts a pinch. The scroll of GTK claimed the first finger, and then no
 /// other gesture gets it, not on a parent either. So this reads the events themselves, and only in this case. The cells lost
-/// the first finger to the scroll, and they never see the second one.
+/// the first finger to the scroll, and they never see the second one. It also refuses a second finger while one selects.
 fn bind_second_finger(app: &Rc<App>, pane: &Pane) {
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
     let fingers = RefCell::new(Vec::<(gdk::EventSequence, (f64, f64))>::new());
+    let refused = RefCell::new(Vec::<gdk::EventSequence>::new());
     // The distance of the fingers at the last event and the place between them at the begin, during a pinch.
     let last = Cell::new(None::<(f64, Option<(f64, f64)>)>);
     let on = Cell::new(false);
@@ -321,6 +322,22 @@ fn bind_second_finger(app: &Rc<App>, pane: &Pane) {
             return glib::Propagation::Proceed;
         };
         let (id, at) = (e.event_sequence(), e.position());
+        // While one finger selects, a new one does nothing until it goes: its tap would replace the selection.
+        let mut out = refused.borrow_mut();
+        if kind == T::TouchBegin {
+            // An old finger with this id whose end came to no widget here.
+            out.retain(|f| *f != id);
+            if area.sweeps() {
+                out.push(id);
+                return glib::Propagation::Stop;
+            }
+        }
+        if let Some(i) = out.iter().position(|f| *f == id) {
+            if kind != T::TouchUpdate {
+                out.remove(i);
+            }
+            return glib::Propagation::Stop;
+        }
         let mut all = fingers.borrow_mut();
         match (kind, at) {
             (T::TouchBegin, Some(at)) => all.push((id, at)),

@@ -7379,6 +7379,54 @@ fn report_counts_the_frames_out_of_the_trash() {
     );
 }
 
+/// LIB-046, VIEW-032: the other pictures of a series go to the trash, and the user makes a new series of the main picture and another
+/// photo. The Undo of the trash and a later import of one more frame with the same tag change nothing in this series. The frames
+/// are in the library again. It is the same when the user made also the first series, and when the other photo is a frame that came
+/// back before the Undo.
+#[test]
+fn an_undo_leaves_a_new_series_of_the_user() {
+    use vernicia_core::series::make;
+    use vernicia_core::work::Count;
+    for (made, frame) in [(false, false), (true, false), (false, true)] {
+        let d = dirs(&format!("burst-undo-{made}-{frame}"));
+        for i in 0..4 {
+            let text = format!("f{i} burst=AB12");
+            put(
+                &d.root,
+                format!("{}/f{i}.jpg", if i < 3 { "first" } else { "second" }),
+                &photo(Some(MAY_1 + i), &text),
+            );
+        }
+        put(&d.root, "first/w.jpg", &photo(Some(MAY_1 + 500), "w"));
+        let db = open(&d);
+        let r = run(&db, request(d.root.join("first"), Mode::Copy));
+        let [main, f1, f2, w] = ["f0", "f1", "f2", "w"].map(|n| item_of(&r, &format!("{n}.jpg")));
+        assert_eq!(burst_sets(&db), [(main, vec![main, f1, f2])]);
+        if made {
+            make(&db, vec![main, f1, f2]).unwrap();
+        }
+        let (desk, count) = (Desk::none(), Count::default());
+        let m = trash::trash_others(&db, &desk, main, &count).unwrap();
+        let (mut ids, mut other) = (m.done, w);
+        if frame {
+            other = ids.remove(0);
+            trash::restore(&db, &desk, &[other]).unwrap();
+        }
+        make(&db, vec![main, other]).unwrap();
+        let series = m.series.unwrap();
+        let back = trash::restore_others(&db, &desk, &ids, &series, &count).unwrap();
+        assert_eq!((back.done, back.failed), (ids, vec![]));
+        let new = (main, vec![main, other]);
+        assert_eq!(
+            burst_sets(&db),
+            std::slice::from_ref(&new),
+            "{made} {frame}"
+        );
+        run(&db, request(d.root.join("second"), Mode::Copy));
+        assert!(burst_sets(&db).contains(&new), "{made} {frame}");
+    }
+}
+
 /// The child of `crash_before_the_grouping`: a move of the folder below `$VERNICIA_BURST_CHILD`.
 #[test]
 fn burst_crash_child() {

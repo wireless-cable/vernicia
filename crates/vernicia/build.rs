@@ -63,6 +63,12 @@ fn main() {
         let name = name.to_str().expect("an icon name is not UTF-8");
         xml += &format!("    <file alias=\"icons/scalable/actions/{name}\">icons/{name}</file>\n");
     }
+    // The dialog *About* shows the icon of the program, also when no package installed it.
+    let icon = "io.github.wireless_cable.Vernicia.svg";
+    let from = Path::new("../../packaging").join(icon);
+    println!("cargo::rerun-if-changed={}", from.display());
+    fs::copy(&from, out.join("icons").join(icon)).expect("cannot copy the icon of the program");
+    xml += &format!("    <file alias=\"icons/scalable/apps/{icon}\">icons/{icon}</file>\n");
     xml += "    <file>style.css</file>\n  </gresource>\n</gresources>\n";
     let xml_path = out.join("vernicia.gresource.xml");
     fs::write(&xml_path, xml).expect("cannot write the GResource list");

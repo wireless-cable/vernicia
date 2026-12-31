@@ -1,5 +1,6 @@
 //! The menus on the pictures in the grid and in the viewer (VIEW-015): a right click, a long press on a touch screen, the
-//! menu key and Shift+F10. Their commands are window actions with their own rules. *Open* and *Mark as Seen* are actions of
+//! menu key and Shift+F10. A long press on a picture of the grid that is not selected only selects it ([`crate::area`]).
+//! The commands of the menus are window actions with their own rules. *Open* and *Mark as Seen* are actions of
 //! the grid area, so they are not on the session bus. The menu of the locked view comes from `vault`. The page of the trash
 //! has its own menus.
 
@@ -161,6 +162,9 @@ pub fn bind(app: &Rc<App>, pane: PaneOf, library: gio::MenuModel) {
         let Some(at) = grid.and_then(|g| g.compute_point(&area, &point)) else {
             return;
         };
+        if gesture.is::<gtk::GestureLongPress>() && area.start_sweep(pos) {
+            return;
+        }
         // The selection of GTK and the scroll with a finger get no more events of this press.
         gesture.set_state(gtk::EventSequenceState::Claimed);
         area.focus_here(pos);

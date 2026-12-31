@@ -41,6 +41,7 @@ use crate::import::{self, MediaKind, db_rel, file_id, open_beneath, open_dirs, o
 use crate::item::{self, Bin, Moved};
 use crate::log::{Level, log};
 use crate::pinned::mtime_ns;
+use crate::series::{self, Before};
 use crate::work::Count;
 
 /// The items of one transaction.
@@ -647,6 +648,8 @@ struct Put<'a> {
     /// Why the last trash did not take a file.
     why: String,
     date: String,
+    /// Each item must be another picture of the series with this main picture.
+    main: Option<i64>,
 }
 
 impl Put<'_> {
@@ -956,15 +959,33 @@ impl Put<'_> {
                 (*id, old[id].iter().cloned().chain(new).collect())
             })
             .collect();
-        write(self.db, move |tx| {
+        let main = self.main;
+        let same = write(self.db, move |tx| {
+            // The list of the frames can be old. In this transaction, the series cannot change.
+            if let Some(main) = main {
+                let mut frame = tx.prepare(
+                    "SELECT EXISTS (SELECT 1 FROM item i JOIN burst b ON b.id = i.burst_id \
+                       WHERE i.id = ?1 AND i.id <> ?2 AND b.cover_id = ?2 AND b.id = (SELECT burst_id FROM item WHERE id = ?2) \
+                       AND i.trashed_at IS NULL AND i.hidden = 0) \
+                     AND NOT EXISTS (SELECT 1 FROM vault_op WHERE item_id IN (?1, ?2))",
+                )?;
+                for (id, _) in &marks {
+                    if !frame.query_row([*id, main], |r| r.get::<_, bool>(0))? {
+                        return Ok(false);
+                    }
+                }
+            }
             for (id, rows) in marks {
                 let q = "UPDATE item SET trashed_at = ?2 WHERE id = ?1 AND trashed_at IS NULL";
                 tx.execute(q, [id, now])?;
                 tx.execute("DELETE FROM trash_file WHERE item_id = ?1", [id])?;
                 rows.iter().try_for_each(|r| insert(tx, r))?;
             }
-            Ok(())
+            Ok(true)
         })?;
+        if !same {
+            return Err(series::changed());
+        }
         failpoint!("trash-after-mark");
         let each = all.iter().map(|i| i.1.len()).sum::<usize>() <= SYNC_EACH;
         let mut failed: HashMap<i64, String> = HashMap::new();
@@ -1042,6 +1063,53 @@ pub fn trash(db: &Db, desk: &Desk, ids: &[i64]) -> Result<Moved, Error> {
 /// [`trash`] with its steps in `count`. A cancel works between two transactions: each item is then complete at one place, and
 /// the others are in [`Moved::left`]. The caller ends `count`.
 pub fn trash_with(db: &Db, desk: &Desk, ids: &[i64], count: &Count) -> Result<Moved, Error> {
+    trash_of(db, desk, ids, None, count)
+}
+
+/// VIEW-032: [`trash_with`] of each picture of a series except its main picture `main`. The database gives the pictures. The call
+/// fails, and no file moves, when the series changes before the mark: `main` is not its main picture then, or a picture is not in
+/// it. A picture that does not move stays in the series. A picture that another process moved to the trash is not in the result.
+pub fn trash_others(db: &Db, desk: &Desk, main: i64, count: &Count) -> Result<Moved, Error> {
+    let (ids, before) = series::others(db, main)?;
+    let mut m = trash_of(db, desk, &ids, Some(main), count)?;
+    if !m.failed.is_empty() {
+        rejoin(db, &before, &mut m);
+    }
+    m.series = Some(before);
+    Ok(m)
+}
+
+/// [`restore_with`] of the pictures `ids` of [`trash_others`]. They are in the series `before` again.
+pub fn restore_others(
+    db: &Db,
+    desk: &Desk,
+    ids: &[i64],
+    before: &Before,
+    count: &Count,
+) -> Result<Moved, Error> {
+    let mut m = restore_with(db, desk, ids, count)?;
+    if !m.done.is_empty() {
+        rejoin(db, before, &mut m);
+    }
+    Ok(m)
+}
+
+/// An error goes into `failed` with the main picture. After a restore, the *Undo* has the failed pictures, so it tries the join
+/// again. After a trash, the error is only in the message.
+fn rejoin(db: &Db, before: &Before, m: &mut Moved) {
+    if let (Err(e), Some(main)) = (series::rejoin(db, before.clone()), before.main()) {
+        let why = format!("the pictures are not in their series: {e}");
+        m.failed.push((main, why));
+    }
+}
+
+fn trash_of(
+    db: &Db,
+    desk: &Desk,
+    ids: &[i64],
+    main: Option<i64>,
+    count: &Count,
+) -> Result<Moved, Error> {
     let bin = item::open_bin_now(db)?;
     let mut m = Moved::default();
     let mut items = item::lists(db, ids, &mut m.failed)?;
@@ -1056,6 +1124,13 @@ pub fn trash_with(db: &Db, desk: &Desk, ids: &[i64], count: &Count) -> Result<Mo
     }
     let there: HashSet<i64> = m.done.iter().copied().collect();
     items.retain(|(id, _)| !there.contains(id));
+    if main.is_some() {
+        // The Undo restores only what this call moved.
+        m.done.clear();
+        if items.is_empty() && m.failed.is_empty() {
+            return Err(series::changed());
+        }
+    }
     let mut put = Put {
         db,
         bin: &bin,
@@ -1066,6 +1141,7 @@ pub fn trash_with(db: &Db, desk: &Desk, ids: &[i64], count: &Count) -> Result<Mo
         names: HashMap::new(),
         why: String::new(),
         date: String::new(),
+        main,
     };
     let all = Some(items.len() as u64);
     for (n, batch) in items.chunks(BATCH).enumerate() {
@@ -2142,6 +2218,30 @@ mod tests {
         assert_eq!(names(), [true, false]);
         assert_eq!(link(id), Ok(()));
         assert_eq!(names(), [false, true]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// VIEW-032: a frame that another process moved to the trash after the read of the series is not a picture that the command
+    /// moved, so the Undo does not have it. Control: a plain trash names it.
+    #[test]
+    fn a_frame_of_another_trash_is_not_in_the_undo() {
+        let tmp = std::env::temp_dir().join(format!("vernicia-others-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("lib")).unwrap();
+        let db = Db::open_at(&tmp.join("lib"), &tmp.join("state")).unwrap();
+        write(&db, |tx| {
+            tx.execute_batch(
+                "INSERT INTO item (id, kind, capture_ts, date_known, day, trashed_at) VALUES (1, 'photo', 1, 1, 0, NULL), \
+                   (2, 'photo', 1, 1, 0, 5); \
+                 INSERT INTO file (id, rel_path, name, size, mtime, sha256, format) \
+                   VALUES (1, CAST('a.jpg' AS BLOB), 'a.jpg', 1, 0, zeroblob(32), 'jpeg'); \
+                 INSERT INTO version (item_id, seq, file_id, created_ts) VALUES (2, 0, 1, 0);",
+            )
+        })
+        .unwrap();
+        let go = |main| trash_of(&db, &Desk::none(), &[2], main, &Count::default());
+        assert_eq!(go(None).unwrap().done, [2], "control");
+        assert!(go(Some(1)).is_err());
+        drop(db);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

@@ -241,14 +241,15 @@ fn child() {
 }
 
 #[test]
-fn passwords_have_12_characters_or_more() {
+fn a_password_of_one_character_opens_its_lock() {
     let lib = Lib::new("short");
     let check = |p: &str| FreePassword::check(None, secret(p), NO).map(drop);
-    assert_eq!(check("eleven char").unwrap_err().kind, Kind::Short);
-    // 11 characters with more than 12 bytes.
-    assert_eq!(check("ääääääääääa").unwrap_err().kind, Kind::Short);
-    assert!(check("twelve chars").is_ok());
+    assert_eq!(check("").unwrap_err().kind, Kind::Empty);
+    assert_eq!(check("\0\0").unwrap_err().kind, Kind::Empty);
     assert!(!lib.path.join(DIR).exists());
+    let (a, space) = (lib.lock("a").unwrap(), lib.lock(" ").unwrap());
+    assert!(lib.opens("a", &a.key) && lib.opens(" ", &space.key));
+    assert!(!lib.opens("b", &a.key), "control");
 }
 
 /// Three picture locks in one store: each password opens its own key, and no new one changes a file of another one.
@@ -408,7 +409,7 @@ fn a_change_of_a_password_replaces_only_its_slot_file() {
     for (new, kind) in [
         ("the second password", Kind::InUse),
         ("the first password", Kind::InUse),
-        ("eleven char", Kind::Short),
+        ("", Kind::Empty),
     ] {
         let e = lib.change("the first password", new).unwrap_err();
         assert_eq!(e.kind, kind);
@@ -1644,9 +1645,6 @@ fn a_password_has_the_nfc_form() {
     let Slot(_, slot) = &o.slot;
     assert!(try_slot(slot, &secret(nfc)).is_some());
     assert!(try_slot(slot, &secret(nfd)).is_none(), "the control");
-    // 11 characters in NFC, 13 without.
-    let e = FreePassword::check(None, secret(&nfd[..nfd.len() - 3]), NO).err();
-    assert_eq!(e.unwrap().kind, Kind::Short);
 }
 
 fn meta(id: StoreId) -> Meta {

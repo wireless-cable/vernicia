@@ -607,7 +607,7 @@ fn a_full_view_is_not_complete() {
         let own = w.lib().join(".vernicia/vault/slots").join(&key.slot.0);
         let good = fs::read(&own).unwrap();
         fs::remove_file(&own).unwrap();
-        let e = v.set_password(&o.db, &o.thumbs, secret("short"), &stop());
+        let e = v.set_password(&o.db, &o.thumbs, secret(""), &stop());
         fs::write(&own, good).unwrap();
         let e = e.unwrap_err();
         assert!(
@@ -811,7 +811,7 @@ fn a_view_by_the_recovery_key_adds_a_password() {
     let before = store();
     let add = |p: &str| v.set_password(&o.db, &o.thumbs, secret(p), &stop());
     assert_eq!(add("another password").unwrap_err().kind, Kind::InUse);
-    assert_eq!(add("short").unwrap_err().kind, Kind::Short);
+    assert_eq!(add("").unwrap_err().kind, Kind::Empty);
     let row = |q: &'static str| write(&o.db, move |tx| tx.execute_batch(q).map_err(sql)).unwrap();
     row(
         "INSERT INTO vault_op (direction, store_id, step) VALUES ('unlock', zeroblob(16), 'planned')",
@@ -841,7 +841,7 @@ fn a_view_by_the_recovery_key_adds_a_password() {
     // Only the slot file of the view is away: this is another error.
     let slot = w.opened("the newest password").slot.0;
     fs::remove_file(vault.join("slots").join(slot)).unwrap();
-    assert_eq!(add("short").unwrap_err().kind, Kind::SlotGone);
+    assert_eq!(add("").unwrap_err().kind, Kind::SlotGone);
 }
 
 /// The bytes of each file below `dir`.
@@ -992,10 +992,10 @@ fn a_view_whose_slot_file_is_gone_gets_a_new_one() {
         e.text
     };
     assert!(!v.slot_gone());
-    assert_eq!(set(&v, "short").unwrap_err().kind, Kind::Short, "control");
+    assert_eq!(set(&v, "").unwrap_err().kind, Kind::Empty, "control");
     fs::remove_file(&own).unwrap();
     assert!(v.slot_gone());
-    assert!(fails(&v, "short").contains("12 characters"));
+    assert!(fails(&v, "").contains("Type a password."));
     // The view closes during the change. The error still tells that the old password opens nothing.
     let closed = open_view(&o, &key);
     fs::write(&own, &good).unwrap();

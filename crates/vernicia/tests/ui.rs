@@ -2372,7 +2372,17 @@ async fn wait_for_focus(a11y: &AccessibilityConnection, name: &str) {
                 return;
             }
         }
-        assert!(Instant::now() < end, "{name} does not get the focus");
+        if Instant::now() >= end {
+            let mut active = Vec::new();
+            for n in app_tree(a11y).await {
+                let state = n.proxy.get_state().await;
+                if state.is_ok_and(|s| s.contains(State::Active)) {
+                    active.push(n.name);
+                }
+            }
+            let now = focused(a11y).await;
+            panic!("{name} does not get the focus. Focus: {now:?}. Active: {active:?}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -4655,7 +4665,11 @@ fn delete_at(case: &str) -> Vec<String> {
         }
         if case.split(", ").any(|c| c == "view") {
             press(a11y, "View", Role::ToggleButton).await;
-            wait_chosen(a11y, &["By Date", "Month Bands", "Slide", "Normal", "On"]).await;
+            wait_chosen(
+                a11y,
+                &["Continuous", "Month Bands", "Slide", "Normal", "On"],
+            )
+            .await;
             keys.tab_to(a11y, "Slide", Role::RadioButton).await;
             keys.press(key::RIGHT).await;
             // In the viewer, this key would show the next photo.
@@ -5066,16 +5080,17 @@ fn the_items_of_the_main_menu_have_names() {
         for _ in 0..2 {
             present(&home, &a11y).await;
             keys.press(key::F10).await;
-            let mut names = wait_for(&a11y, "five menu items", |n| {
+            let mut names = wait_for(&a11y, "six menu items", |n| {
                 let items = n.iter().filter(|n| n.role == Role::MenuItem);
                 let names: Vec<String> = items.map(|n| n.name.clone()).collect();
-                (names.len() == 5).then_some(names)
+                (names.len() == 6).then_some(names)
             })
             .await;
             names.sort();
             assert_eq!(
                 names,
                 [
+                    "About vernicia",
                     "Import a Folder…",
                     "Lock the Selected Pictures…",
                     "Move to Trash",
@@ -5089,6 +5104,35 @@ fn the_items_of_the_main_menu_have_names() {
             })
             .await;
         }
+    });
+}
+
+/// IT-UI-009: the main menu opens the dialog, and Escape closes it.
+#[test]
+fn about_shows_the_version() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Home::new("ui-about");
+    let _app = home.start();
+    block_on(async {
+        let a11y = connect().await;
+        let keys = Keys::new(&a11y).await;
+        app_tree(&a11y).await;
+        present(&home, &a11y).await;
+        keys.press(key::F10).await;
+        press(&a11y, "About vernicia", Role::MenuItem).await;
+        wait_for(&a11y, "the version", |n| {
+            n.iter()
+                .any(|n| n.name.contains(env!("CARGO_PKG_VERSION")))
+                .then_some(())
+        })
+        .await;
+        keys.press(key::ESCAPE).await;
+        wait_for(&a11y, "no dialog", |n| {
+            n.iter()
+                .all(|n| !n.name.contains(env!("CARGO_PKG_VERSION")))
+                .then_some(())
+        })
+        .await;
     });
 }
 
@@ -5147,9 +5191,9 @@ async fn wait_chosen(a11y: &AccessibilityConnection, want: &[&str]) {
 }
 
 /// IT-SET-007: the button *View* opens the settings, each choice shows, and the keyboard changes each setting. The
-/// continuous view shows at once: the three photos are in one row. Then the view by month shows: the photo of the second
-/// month has its own row. After a restart, it still shows, and the settings have the last choices. Then the view by date
-/// comes back. Control: before the change, the default view shows each of the three dates in its own row.
+/// default view is continuous: the three photos are in one row. The view by date shows each of the three dates in its own
+/// row, and the continuous view comes back. Then the view by month shows: the photo of the second month has its own row.
+/// After a restart, it still shows, and the settings have the last choices.
 #[test]
 fn the_look_changes_at_once_and_survives_a_restart() {
     use vernicia_core::settings::{GridView, RulerStyle, Transition, load};
@@ -5162,15 +5206,21 @@ fn the_look_changes_at_once_and_survives_a_restart() {
     block_on(async {
         let a11y = connect().await;
         three_cells(&a11y).await;
-        three_rows(&a11y).await;
+        one_row(&a11y).await;
         let keys = Keys::new(&a11y).await;
         assert!(chosen(&a11y).await.is_empty(), "the settings are open");
         press(&a11y, "View", Role::ToggleButton).await;
-        wait_chosen(&a11y, &["By Date", "Month Bands", "Slide", "Normal", "On"]).await;
+        wait_chosen(
+            &a11y,
+            &["Continuous", "Month Bands", "Slide", "Normal", "On"],
+        )
+        .await;
         let nodes = app_tree(&a11y).await;
         for c in CHOICES.concat() {
             find(&nodes, c, Role::RadioButton);
         }
+        choose(&a11y, &keys, CHOICES[0], "By Date").await;
+        three_rows(&a11y).await;
         for (row, to) in CHOICES.iter().zip(["Continuous", "Ruler", "Fade", "Off"]) {
             choose(&a11y, &keys, row, to).await;
         }
@@ -5326,7 +5376,7 @@ fn view_goes_to_the_library() {
     let _app = Home::new("ui-view").start();
     block_on(async {
         let a11y = connect().await;
-        let defaults = ["By Date", "Month Bands", "Slide", "Normal", "On"];
+        let defaults = ["Continuous", "Month Bands", "Slide", "Normal", "On"];
         for _ in 0..2 {
             press(&a11y, "Map", Role::PageTab).await;
             wait_for_page(&a11y, "Map", MAP_TEXT).await;

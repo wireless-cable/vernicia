@@ -166,6 +166,7 @@ struct Ui {
     /// It opens the folder of the row next to it. In the trash, the file is not in this folder.
     viewer_location: gtk::Button,
     viewer_cover: gtk::Button,
+    viewer_others: gtk::Button,
     /// The buttons over the picture of the viewer.
     viewer_buttons: [gtk::Widget; 2],
     /// Over the pages.
@@ -183,7 +184,7 @@ struct App {
     saving: Rc<StdCell<preferences::Saving>>,
     /// The settings file at the start gave no value: the next save keeps this file under another name.
     lost_settings: Rc<StdCell<bool>>,
-    preferences: glib::WeakRef<adw::PreferencesDialog>,
+    preferences: glib::WeakRef<adw::Dialog>,
     /// The viewer on the full screen, and the slideshow.
     full: fullscreen::Full,
     zoom: zoom::Zooming,
@@ -207,7 +208,7 @@ struct App {
     toasts: RefCell<Vec<adw::Toast>>,
     importer: RefCell<Importer>,
     /// The Undo of the library while the window shows the locked pictures.
-    undo: RefCell<Vec<i64>>,
+    undo: RefCell<vgrid::UndoState>,
     /// The page of the trash.
     trash: trash::Page,
     events: events::Page,
@@ -383,6 +384,7 @@ fn new_window(gapp: &adw::Application) -> Rc<App> {
         viewer_panel: object(&lb, "viewer_panel"),
         viewer_location: object(&lb, "viewer_location"),
         viewer_cover: object(&lb, "viewer_cover"),
+        viewer_others: object(&lb, "viewer_others"),
         viewer_buttons: ["viewer_back", "viewer_details"].map(|id| object(&lb, id)),
         motion,
     };
@@ -586,9 +588,10 @@ fn new_window(gapp: &adw::Application) -> Rc<App> {
     bind_zoom(&app);
     size::bind(&app);
     bind_view(&app);
-    bind_touch(&app.ui.pane.area);
-    bind_touch(&app.events.pane.area);
-    bind_touch(&app.trash.pane.area);
+    for pane in panes(&app) {
+        bind_touch(&pane.area);
+        bind_clear(&app, pane);
+    }
     events::bind(&app, &eb);
     trash::bind(&app, &tb);
     trash::bind_undo(&app);
@@ -1006,6 +1009,9 @@ fn bind_pane(app: &Rc<App>, pane: PaneOf, model: &GridModel) {
             m.selection_changed((selected.size() == 1).then(|| selected.nth(0)));
         }
         if let Some(app) = a.upgrade() {
+            if selected.is_empty() {
+                pane(&app).area.set_by_touch(false);
+            }
             set_actions(&app);
         }
     });
@@ -1071,6 +1077,9 @@ fn bind_pane(app: &Rc<App>, pane: PaneOf, model: &GridModel) {
         }
         let (len, area) = (s.n_items(), area.upgrade());
         let focus = area.as_ref().and_then(|a| a.focus_before());
+        // The finger that is down has its place in the old order.
+        let by_touch = area.as_ref().inspect(|a| a.end_sweep());
+        let by_touch = by_touch.filter(|a| a.by_touch()).cloned();
         s.unselect_all();
         change();
         if let (Some(area), Some((pos, inside))) = (area, focus) {
@@ -1085,6 +1094,9 @@ fn bind_pane(app: &Rc<App>, pane: PaneOf, model: &GridModel) {
             area.keep_focus(new, inside, top || new_pos(pos).is_none());
         }
         s.set_selection(&keep, &gtk::Bitset::new_range(0, s.n_items()));
+        if let Some(area) = by_touch {
+            area.set_by_touch(!keep.is_empty());
+        }
         // A cell whose item only moved gets no new item, and the adjustment can stay the same.
         if let Some(app) = a.upgrade() {
             report_view_soon(&app);
@@ -1358,19 +1370,81 @@ fn bind_view(app: &Rc<App>) {
 
 /// Keeps a finger from the selection of the grid. A drag that starts up or down goes to the scrolled window. This gesture
 /// takes each other one: else it draws the rubber band of the pointer or selects the photo at its end. GTK asks the last
-/// gesture first, so this one comes before the rubber band.
+/// gesture first, so this one comes before the rubber band. After a long press, the drag selects ([`area::GridArea::start_sweep`]).
 fn bind_touch(area: &area::GridArea) {
     let sideways = gtk::GestureDrag::new();
     sideways.set_touch_only(true);
-    sideways.connect_drag_update(|g, dx, dy| {
-        let (dx, dy) = (dx as i32, dy as i32);
-        if g.widget()
-            .is_some_and(|w| w.drag_check_threshold(0, 0, dx, dy))
-        {
+    let a = area.downgrade();
+    sideways.connect_drag_update(move |g, dx, dy| {
+        let far = g
+            .widget()
+            .is_some_and(|w| w.drag_check_threshold(0, 0, dx as i32, dy as i32));
+        if far {
             g.set_state(gtk::EventSequenceState::Claimed);
+        }
+        if let (Some(area), Some((x, y))) = (a.upgrade(), g.start_point()) {
+            area.sweep_to(x + dx, y + dy, far);
         }
     });
     area.add_touch(sideways);
+    area.bind_taps();
+}
+
+/// VIEW-015: the key Escape clears each selection of the grid, and a button over the grid clears one of a finger.
+fn bind_clear(app: &Rc<App>, pane: &Pane) {
+    let area = &pane.area;
+    let button = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("window-close-symbolic")
+                .label("Clear Selection")
+                .build(),
+        )
+        .css_classes(["osd", "pill", "grid-clear"])
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::End)
+        .focus_on_click(false)
+        .visible(false)
+        .build();
+    let over = pane.scroll.parent().and_downcast::<gtk::Overlay>();
+    over.expect("a page has the grid in an overlay")
+        .add_overlay(&button);
+    let a = area.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(area) = a.upgrade() {
+            area.clear_selection();
+        }
+    });
+    area.connect_by_touch_notify(move |area| {
+        let on = area.by_touch();
+        // The keyboard can have the focus on the button. It goes back to the picture that had it.
+        if let Some((pos, _)) = area.focus_before().filter(|_| !on && button.has_focus()) {
+            area.focus_here(pos);
+        }
+        button.set_visible(on);
+    });
+
+    // For a focus at each place of the window. A menu, a dialog, the viewer and the events page get the key before.
+    let (app, a) = (Rc::downgrade(app), area.downgrade());
+    let clear = gtk::CallbackAction::new(move |_, _| {
+        let shows = |a: &area::GridArea| {
+            let app = app.upgrade();
+            a.is_mapped() && app.is_some_and(|a| a.ui.window.visible_dialog().is_none())
+        };
+        match a
+            .upgrade()
+            .filter(shows)
+            .is_some_and(|a| a.clear_selection())
+        {
+            true => glib::Propagation::Stop,
+            false => glib::Propagation::Proceed,
+        }
+    });
+    let key = gtk::ShortcutTrigger::parse_string("Escape");
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Managed);
+    keys.add_shortcut(gtk::Shortcut::new(key, Some(clear)));
+    area.add_controller(keys);
 }
 
 /// The longest side of the largest monitor in pixels of the display, 0 with no monitor (VIEW-014). A monitor that comes
@@ -2006,7 +2080,7 @@ fn set_actions(app: &App) {
     zoom::show_sliders(app);
     size::show(app);
     strip::show(app);
-    strip::show_button(app);
+    strip::show_buttons(app);
 }
 
 #[cfg(test)]
@@ -2320,6 +2394,7 @@ pub mod tests {
         the_view_changes_behind_the_viewer(&gapp);
         shift_goes_from_what_the_window_shows(&gapp);
         the_menu_works_on_the_selection(&gapp);
+        a_finger_selects_more_pictures(&gapp);
         a_cast_has_a_limit(&gapp);
         ctrl_z_belongs_to_a_text_field(&gapp);
         the_settings_keep_the_focus_and_the_window(&gapp);
@@ -6270,10 +6345,17 @@ pub mod tests {
                 f64::from(cell.x() - grid.x()),
                 f64::from(cell.y() - grid.y()),
             );
+            // The first one selects the picture, and the next one is on a selected picture.
+            long.emit_by_name::<()>("pressed", &[&(x + 9.0), &(y + 9.0)]);
+            assert!(!menu.is_visible(), "{split:?}");
+            assert_eq!(picked(), [0, 1], "{split:?}");
+            area.end_sweep();
             long.emit_by_name::<()>("pressed", &[&(x + 9.0), &(y + 9.0)]);
             open("menu of a long press");
-            assert_eq!(picked(), [1], "{split:?}");
+            assert_eq!(picked(), [0, 1], "{split:?}");
+            assert!(!area.sweeps(), "{split:?}");
             close();
+            area.select_only(1);
             // The place of no picture has no menu.
             long.emit_by_name::<()>("pressed", &[&-5.0, &-5.0]);
             assert!(!menu.is_visible(), "{split:?}");
@@ -6331,6 +6413,246 @@ pub mod tests {
         bind_grid(&app, &GridModel::new(entries(5), Rc::new(NoFiles)));
         wait("no menu", &|| !menu.is_visible());
         input(640, 512, "abs");
+        ui.window.destroy();
+    }
+
+    /// VIEW-015: after a long press, the pictures from the first one to the finger are selected, in each view of the grid, and
+    /// the ones of before stay. A tap adds or takes out. No test has a finger, so the gestures get their signals.
+    #[cfg(feature = "uitest")]
+    fn a_finger_selects_more_pictures(gapp: &adw::Application) {
+        use gtk::subclass::prelude::ObjectSubclassIsExt;
+        fn all<T: IsA<gtk::glib::Object>>(w: &impl IsA<gtk::Widget>) -> Vec<T> {
+            let all = w.observe_controllers();
+            let all = (0..all.n_items()).filter_map(|i| all.item(i).and_downcast::<T>());
+            all.collect()
+        }
+        let app = shown_grid(gapp, 960);
+        let (ui, area) = (&app.ui, &app.ui.pane.area);
+        let (view, adj) = (&ui.pane.view, ui.pane.scroll.vadjustment());
+        let model = app.open.borrow().clone().unwrap();
+        let picked = || selected(&app);
+        let long = all::<gtk::GestureLongPress>(view).remove(0);
+        let over = ui.pane.scroll.parent().unwrap();
+        let button = over.last_child().and_downcast::<gtk::Button>().unwrap();
+        let frames = Rc::new(StdCell::new(0));
+        let f = frames.clone();
+        let clock = ui.window.frame_clock().unwrap();
+        clock.connect_after_paint(move |_| f.set(f.get() + 1));
+        let touch = area.imp().touch.get().unwrap();
+        let taps = all::<gtk::GestureClick>(area);
+        let phase = |p| taps.iter().find(|g| g.propagation_phase() == p).unwrap();
+        let before = phase(gtk::PropagationPhase::Capture);
+        let after = phase(gtk::PropagationPhase::Bubble);
+        assert!(before.is_touch_only() && after.is_touch_only());
+        // The middle of a picture in the grid view.
+        let point = |pos: u32| {
+            let cell = area.picture_at(pos).unwrap();
+            let half = f64::from(cell.width()) / 2.0;
+            let x = f64::from(cell.x()) - f64::from(area.imp().left.get());
+            (x + half, f64::from(cell.y()) + half)
+        };
+        let press = |pos| {
+            let (x, y) = point(pos);
+            long.emit_by_name::<()>("pressed", &[&x, &y]);
+        };
+        let to = |pos| {
+            let (x, y) = point(pos);
+            area.sweep_to(x, y, true);
+        };
+        let lift = || touch.emit_by_name::<()>("end", &[&None::<gdk::EventSequence>]);
+        // The three gestures of a tap in their order. The first one stops the others when it claims the finger.
+        let tap = |pos: Option<u32>, n: i32| {
+            let (x, y) = pos.map_or((-5.0, 5.0), point);
+            let x = x + f64::from(area.imp().left.get());
+            let claims = area.by_touch() && pos.is_some();
+            before.emit_by_name::<()>("pressed", &[&n, &x, &y]);
+            before.emit_by_name::<()>("released", &[&n, &x, &y]);
+            if !claims {
+                if let Some(pos) = pos {
+                    let select = (pos, false, false).to_variant();
+                    view.activate_action("list.select-item", Some(&select))
+                        .unwrap();
+                }
+                after.emit_by_name::<()>("released", &[&n, &x, &y]);
+            }
+        };
+        let rests = || {
+            wait("rest", &|| {
+                view.queue_draw();
+                let placed = area.picture_at(0).is_some();
+                placed && glib::monotonic_time() - area.imp().scrolled.get() > 200_000
+            });
+        };
+        for split in VIEWS {
+            area.set_split(split);
+            adj.set_value(0.0);
+            rests();
+            view.model().unwrap().unselect_all();
+
+            // A normal tap selects one. The second one takes it away, but not as a part of a double tap.
+            tap(Some(4), 1);
+            assert_eq!(picked(), [4], "{split:?}");
+            tap(Some(4), 2);
+            assert_eq!(picked(), [4], "{split:?}: a double tap");
+            tap(Some(6), 1);
+            assert_eq!(picked(), [6], "{split:?}");
+            tap(Some(6), 1);
+            assert!(picked().is_empty(), "{split:?}");
+            tap(Some(9), 1);
+            // Another part of the test makes this time longer.
+            area.settings().reset_property("gtk-long-press-time");
+            before.emit_by_name::<()>("pressed", &[&1, &-5.0, &5.0]);
+            let start = glib::monotonic_time();
+            wait("a long hold", &|| glib::monotonic_time() - start > 700_000);
+            after.emit_by_name::<()>("released", &[&1, &-5.0, &5.0]);
+            assert_eq!(picked(), [9], "{split:?}: a long hold");
+            tap(None, 1);
+            assert!(picked().is_empty(), "{split:?}: a free place");
+
+            // The long press adds to a normal tap, and a finger that did not go far selects only its picture.
+            tap(Some(9), 1);
+            press(3);
+            assert_eq!(picked(), [3, 9], "{split:?}");
+            let (x, y) = point(4);
+            area.sweep_to(x, y, false);
+            assert_eq!(picked(), [3, 9], "{split:?}");
+            to(6);
+            assert_eq!(picked(), [3, 4, 5, 6, 9], "{split:?}");
+            to(11);
+            assert_eq!(picked(), (3..=11).collect::<Vec<_>>(), "{split:?}");
+            to(4);
+            assert_eq!(picked(), [3, 4, 9], "{split:?}: back");
+            to(1);
+            assert_eq!(picked(), [1, 2, 3, 9], "{split:?}: before the first one");
+            let (x, y) = point(3);
+            area.sweep_to(x, y, false);
+            assert_eq!(picked(), [3, 9], "{split:?}: at the first one again");
+            to(4);
+            lift();
+            assert!(!area.sweeps());
+            to(8);
+            assert_eq!(picked(), [3, 4, 9], "{split:?}: after the release");
+
+            // Taps, and a second long press.
+            tap(Some(6), 1);
+            tap(Some(4), 1);
+            assert_eq!(picked(), [3, 6, 9], "{split:?}");
+            press(12);
+            to(13);
+            lift();
+            assert_eq!(picked(), [3, 6, 9, 12, 13], "{split:?}");
+            // A tap that stops a scroll changes nothing.
+            adj.set_value(1.0);
+            tap(Some(6), 1);
+            tap(None, 1);
+            assert_eq!(picked().len(), 5, "{split:?}");
+            rests();
+            // A change of the library keeps the selection and ends only the finger.
+            press(2);
+            model.reload(entries(2999));
+            assert!(!area.sweeps() && area.by_touch(), "{split:?}");
+            assert_eq!(picked().len(), 6, "{split:?}");
+            model.reload(entries(3000));
+            rests();
+            assert_eq!(picked(), [2, 3, 6, 9, 12, 13], "{split:?}");
+            tap(None, 1);
+            assert!(picked().is_empty() && !area.by_touch(), "{split:?}");
+            // The last picture that goes ends it too: the next tap is a normal one.
+            press(5);
+            lift();
+            tap(Some(5), 1);
+            tap(Some(7), 1);
+            tap(Some(8), 1);
+            assert_eq!(picked(), [8], "{split:?}");
+            // A selection with the mouse is not one of a finger.
+            press(5);
+            lift();
+            assert!(button.is_visible(), "{split:?}");
+            area.select_only(2);
+            assert!(!button.is_visible(), "{split:?}");
+            tap(Some(8), 1);
+            assert_eq!(picked(), [8], "{split:?}");
+
+            // The grid scrolls under a finger that is still at the edge, and back.
+            view.model().unwrap().unselect_all();
+            press(5);
+            let (x, _) = point(5);
+            area.sweep_to(x, f64::from(area.height()) - 5.0, true);
+            wait("scroll down", &|| adj.value() > 600.0);
+            let down = picked();
+            assert_eq!(down, (5..5 + down.len() as u32).collect::<Vec<_>>());
+            assert!(area.picture_at(down[down.len() - 1]).unwrap().y() > 0.0);
+            area.sweep_to(x, 5.0, true);
+            wait("scroll up", &|| adj.value() <= adj.lower());
+            assert_eq!(picked()[picked().len() - 1], 5, "{split:?}");
+            area.sweep_to(x, f64::from(area.height()) / 2.0, true);
+            let value = adj.value();
+            rests();
+            assert_eq!(adj.value(), value, "{split:?}: no scroll in the middle");
+            lift();
+        }
+        // The button is in the corner of the grid. It clears the selection of a finger and gives the focus back.
+        let still = || {
+            let n = frames.get() + 4;
+            wait("frames", &|| {
+                view.queue_draw();
+                frames.get() >= n
+            });
+        };
+        view.model().unwrap().unselect_all();
+        tap(Some(4), 1);
+        assert!(!button.is_visible(), "a normal tap");
+        press(5);
+        to(6);
+        area.focus_here(6);
+        still();
+        let place = button.compute_bounds(&over).unwrap();
+        assert!(place.width() >= 48.0 && place.height() >= 48.0, "{place:?}");
+        let gaps = (
+            over.width() as f32 - place.x() - place.width(),
+            over.height() as f32 - place.y() - place.height(),
+        );
+        assert!((8.0..40.0).contains(&gaps.0) && (8.0..40.0).contains(&gaps.1));
+        assert!(button.grab_focus() && button.has_focus());
+        button.emit_clicked();
+        assert!(picked().is_empty() && !button.is_visible());
+        assert!(!area.sweeps() && !area.by_touch());
+        assert_eq!(area.focused(), Some(6));
+
+        // Escape clears each selection, also with the focus out of the grid, and the focus stays. A menu goes first.
+        wait("active", &|| ui.window.is_active());
+        view.model().unwrap().select_range(4, 3, true);
+        key(135, "click");
+        let menu = area.last_child().and_downcast::<gtk::PopoverMenu>();
+        let menu = menu.unwrap();
+        wait("menu", &|| menu.is_mapped());
+        key(9, "click");
+        wait("no menu", &|| !menu.is_mapped());
+        still();
+        assert_eq!(picked(), [4, 5, 6], "the menu closes first");
+        key(9, "click");
+        wait("no selection", &|| picked().is_empty());
+        assert_eq!(area.focused(), Some(6));
+        press(5);
+        lift();
+        assert!(button.grab_focus());
+        key(9, "click");
+        wait("no selection of the finger", &|| picked().is_empty());
+        assert_eq!(area.focused(), Some(6));
+
+        // The page of the trash does the same, with its own menu.
+        let pane = &app.trash.pane;
+        let trash = GridModel::new(entries(3000), Rc::new(NoFiles));
+        bind_pane(&app, |a| &a.trash.pane, &trash);
+        assert!(pane.area.start_sweep(2));
+        assert!(pane.area.by_touch() && !pane.area.start_sweep(2));
+        assert_eq!(selected_in(pane), [2]);
+        assert!(pane.area.clear_selection() && !pane.area.by_touch());
+        // Another library, for example at the lock of the pictures.
+        view.model().unwrap().unselect_all();
+        press(5);
+        bind_grid(&app, &GridModel::new(entries(5), Rc::new(NoFiles)));
+        assert!(!area.sweeps() && !area.by_touch() && picked().is_empty());
         ui.window.destroy();
     }
 

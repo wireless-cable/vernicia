@@ -228,7 +228,7 @@ pub fn password_set(how: How, flushed: bool) -> String {
 
 /// The text of the page of a new password: for a new lock (`None`), or for the open one. `true`: the recovery key opened it.
 pub fn new_text(of_open_lock: Option<bool>) -> String {
-    let rule = "It must have 12 characters or more. A phrase of several words is good: it is long, and you can remember it.";
+    let rule = "Each password is allowed. A long one protects better: a person with a copy of the locked pictures can guess a short one.";
     match of_open_lock {
         None => format!("Choose the password of the new lock. {rule}"),
         Some(false) => format!("Choose a new password for this lock. {rule}"),

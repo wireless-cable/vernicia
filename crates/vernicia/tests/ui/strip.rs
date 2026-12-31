@@ -13,6 +13,7 @@ const UP: i32 = 111;
 const SERIES: &str = "Show Series";
 const MAIN: &str = "Set as Main Picture";
 const VERSIONS: &str = "Show Versions";
+const OTHERS: &str = "Move All but Main Picture to Trash";
 
 /// The newest photo is a series of four, the next one has three versions, and the last one has neither.
 fn photos(home: &Home) -> PathBuf {
@@ -258,6 +259,7 @@ fn the_locked_view_flips_and_gives_no_location() {
             wait_label(a11y, &format!("{name}, full image")).await;
         }
         wait_button(a11y, MAIN, false).await;
+        wait_button(a11y, OTHERS, false).await;
         keys.press(key::MENU).await;
         assert_eq!(photo_menu(a11y).await, [SERIES]);
         keys.press(key::ESCAPE).await;
@@ -375,6 +377,65 @@ fn a_picture_becomes_the_main_one_of_its_series() {
         keys.press(key::RETURN).await;
         wait_label(a11y, "b2.jpg, full image").await;
         wait_row(a11y, "Series, 2 of 4", 4).await;
+    });
+    assert!(library_bytes(&lib) == files, "a file changed");
+}
+
+/// IT-VIEW-032: the button for the other pictures, while a frame shows that is not the main picture. Frames 1, 2 and 4 go to the
+/// trash with one message and no question. The viewer then shows frame 3, which is the main picture, with no row. The Undo of the
+/// message and Ctrl+Z bring the series back with this main picture. Controls: a photo with no series has no button, and the
+/// library is as before after the Undo.
+#[test]
+fn the_other_pictures_of_a_series_go_to_the_trash() {
+    let _one = ONE_APP.lock().unwrap_or_else(|e| e.into_inner());
+    helper_is_built();
+    let home = Home::new("ui-strip-others");
+    let lib = photos(&home);
+    let files = library_bytes(&lib);
+    let _app = home.start();
+    block_on(async {
+        let a11y = &connect().await;
+        let keys = &Keys::new(a11y).await;
+        wait_cells(a11y, 3).await;
+        select_first(a11y, keys).await;
+        keys.press(key::RETURN).await;
+        wait_row(a11y, "Series, 1 of 4", 4).await;
+        wait_button(a11y, OTHERS, true).await;
+        for name in ["b2.jpg", "b3.jpg"] {
+            keys.press(key::DOWN).await;
+            wait_label(a11y, &format!("{name}, full image")).await;
+        }
+        press_when(a11y, MAIN).await;
+        wait_button(a11y, MAIN, false).await;
+        for undo in ["the button", "the keys"] {
+            keys.press(key::DOWN).await;
+            wait_label(a11y, "b4.jpg, full image").await;
+            press_when(a11y, OTHERS).await;
+            wait_label(a11y, "3 items moved to the trash").await;
+            wait_label(a11y, "Photo, b3.jpg, full image").await;
+            wait_row(a11y, "no row", 0).await;
+            wait_button(a11y, OTHERS, false).await;
+            assert_eq!(trashed(&lib), ["b1.jpg", "b2.jpg", "b4.jpg"]);
+            let left = library_bytes(&lib);
+            let names = left.keys().filter_map(|p| p.file_name()?.to_str());
+            let series: Vec<&str> = names.filter(|n| n.starts_with('b')).collect();
+            assert_eq!(series, ["b3.jpg"]);
+            match undo {
+                "the button" => press_when(a11y, "Undo").await,
+                _ => super::events::ctrl_z(keys).await,
+            }
+            wait_label(a11y, "3 items restored").await;
+            wait_label(a11y, "Photo, b3.jpg, full image").await;
+            wait_row(a11y, "Series, 3 of 4", 4).await;
+            let cells = row(&app_tree(a11y).await);
+            assert_eq!(cells[2], "3 of 4, main picture, b3.jpg");
+            assert_eq!(trashed(&lib), [""; 0]);
+        }
+        keys.press(key::RIGHT).await;
+        wait_row(a11y, "Versions, 1 of 3", 3).await;
+        wait_button(a11y, OTHERS, false).await;
+        keys.press(key::ESCAPE).await;
+        wait_cells(a11y, 3).await;
     });
     assert!(library_bytes(&lib) == files, "a file changed");
 }

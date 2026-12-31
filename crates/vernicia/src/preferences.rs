@@ -131,6 +131,14 @@ pub fn bind(app: &Rc<App>, b: &gtk::Builder) {
         })
         .build();
     let a = Rc::downgrade(app);
+    let about = gio::ActionEntry::builder(vm::ABOUT)
+        .activate(move |_: &adw::ApplicationWindow, _, _| {
+            if let Some(app) = a.upgrade() {
+                show_about(&app);
+            }
+        })
+        .build();
+    let a = Rc::downgrade(app);
     let view = gio::ActionEntry::builder(vm::VIEW_SETTINGS)
         .state(false.to_variant())
         .activate(|_: &adw::ApplicationWindow, action, _| {
@@ -158,7 +166,7 @@ pub fn bind(app: &Rc<App>, b: &gtk::Builder) {
             }
         })
         .build();
-    app.ui.window.add_action_entries([open, view]);
+    app.ui.window.add_action_entries([open, about, view]);
     bind_view(app, b.clone());
 }
 
@@ -255,12 +263,12 @@ fn bind_view(app: &Rc<App>, b: gtk::Builder) {
     });
 }
 
-/// True while the settings dialog is over the main window.
+/// True while the settings dialog or the dialog *About* is over the main window.
 pub fn is_open(app: &App) -> bool {
     app.preferences.upgrade().is_some()
 }
 
-/// Closes the settings dialog when it is open.
+/// Closes the dialog of [`is_open`].
 pub fn close(app: &App) {
     if let Some(d) = app.preferences.upgrade() {
         d.close();
@@ -306,6 +314,13 @@ fn show_dialog(app: &Rc<App>) {
             save(&app);
         }
     });
+    app.library_folder.set(Some(&folder));
+    show_folder(app);
+    present(app, dialog.upcast_ref());
+}
+
+/// Shows `dialog` over the main window. The commands of the window are off until it closes.
+fn present(app: &Rc<App>, dialog: &adw::Dialog) {
     let a = Rc::downgrade(app);
     dialog.connect_closed(move |_| {
         if let Some(app) = a.upgrade() {
@@ -313,11 +328,33 @@ fn show_dialog(app: &Rc<App>) {
             set_actions(&app);
         }
     });
-    app.preferences.set(Some(&dialog));
-    app.library_folder.set(Some(&folder));
-    show_folder(app);
+    app.preferences.set(Some(dialog));
     dialog.present(Some(&app.ui.window));
     set_actions(app);
+}
+
+/// UI-009: the name, the version, the license and the links. *Troubleshooting* tells if the build has the locked pictures.
+fn show_about(app: &Rc<App>) {
+    if is_open(app) {
+        return;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let locked = if cfg!(feature = "locked-pictures") {
+        "yes"
+    } else {
+        "no"
+    };
+    let dialog = adw::AboutDialog::builder()
+        .application_name("vernicia")
+        .application_icon(crate::APP_ID)
+        .version(version)
+        .developer_name("wireless-cable")
+        .license_type(gtk::License::Gpl30)
+        .website("https://github.com/wireless-cable/vernicia")
+        .issue_url("https://github.com/wireless-cable/vernicia/issues")
+        .debug_info(format!("vernicia {version}\nLocked pictures: {locked}"))
+        .build();
+    present(app, dialog.upcast_ref());
 }
 
 #[cfg(test)]

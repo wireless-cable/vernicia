@@ -22,13 +22,16 @@ them is made up.
   views. The pictures have a size from 50 % to 400 %. You can show only the new photos, with the newest or the oldest first.
 - A viewer with zoom and a panel with the file details, fullscreen, and a slideshow of photos.
 - The viewer goes through a burst series or the versions of a photo, with the keys Up and Down or a row of small
-  pictures. There you choose the main picture of a series. You can also split a series, or make one of selected photos.
+  pictures. There you choose the main picture of a series, and one button moves the others to the
+  trash. You can also split a series, or make one of selected photos.
 - You can move photos to the trash of the desktop, and *Undo* brings them back.
 - A report at the end of an import, and the last 20 imports on the page *Events*.
 - JPEG, PNG, WebP, GIF, TIFF, BMP, HEIC and AVIF photos. A distribution can build vernicia without HEIC.
 - A page for the trash of the desktop. There you restore photos, import others or empty the trash.
 - Drag of the selected photos to another program, for example a file manager. It gets a copy.
 - *Cast to Device* for photos and videos, with the optional program `sjurygg`.
+- [Locked pictures](#locked-pictures), which are encrypted and need a password.
+- *About vernicia* in the main menu, with the version.
 - Crash recovery, and a new database from your photos when the database is lost.
 
 Not built yet:
@@ -40,8 +43,6 @@ Not built yet:
 - Thumbnails and playback of videos. The import takes MP4, MOV and 3GP videos, and the grid shows their date and length. MKV, WebM and AVI videos stay at the source.
 - Import from Shotwell or from a phone.
 - Editing in an external program.
-
-Built, but off in a normal build: [locked pictures](#locked-pictures), which are encrypted and need a password.
 
 ## Install
 
@@ -105,27 +106,22 @@ vernicia draws with the GL renderer of GTK. To use a different renderer, set `GS
 vernicia can move pictures into an encrypted store in the library folder. A picture there needs a password, and the grid
 does not show it. A library can have more than one lock, and each lock has its own password and its own pictures.
 
-**This function is off in a normal build.** Use it only with copies of your pictures:
+**Use this function only with copies of your pictures:**
 
 - The encryption library, the Rust crate `age`, is a beta version.
 - Its code for the post-quantum part (ML-KEM) had no independent audit.
 - A fault can lose pictures or show them.
 
-To build vernicia with it, use this command in step 5 of [Install](#install) for the first program:
+The main menu has two commands for it, one to lock the selected pictures and one to open a lock.
 
-```sh
-cargo install --locked --path crates/vernicia --features locked-pictures
-```
-
-The main menu then has two more commands, one to lock the selected pictures and one to open a lock.
-
-A normal build has the code of this function, but not its commands. To leave the code and the encryption library out, use
-`--no-default-features` in place of `--features locked-pictures`. Such a build opens a library with locked pictures and does
+To leave this function and the encryption library out, add `--no-default-features` to the first command in step 5 of
+[Install](#install). Such a build opens a library with locked pictures and does
 not change them. When a lock or an unlock did not end, it refuses the library until a normal build ended that work.
 
 ### Passwords
 
-- A password has 12 characters or more. A short or usual password makes the encryption weak.
+- vernicia accepts each password, also one with a single character. A short or usual password makes the encryption weak.
+  A person or a program with a copy of the store can guess it, and nothing limits the number of tries.
 - vernicia uses the password in the Unicode form NFC. NFC is not NFKC: a no-break space, a full-width letter and a
   ligature stay different from the normal letters.
 - vernicia does not cut spaces from a password. A space at the start or at the end is a part of it.
@@ -223,8 +219,7 @@ cargo install --locked --path crates/vernicia-helper
 When the build says that your Rust version is too old, do step 4 of [Install](#install) again. On Gentoo, update
 `dev-lang/rust`.
 
-When you use [locked pictures](#locked-pictures), add `--features locked-pictures` to the first install command. For a build
-without their code, add `--no-default-features`.
+For a build without the [locked pictures](#locked-pictures), add `--no-default-features` to the first install command.
 
 Always install both. A program and a helper of different versions do not work together.
 

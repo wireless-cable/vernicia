@@ -185,6 +185,21 @@ fn a_group_opens_and_follows_its_pictures() {
         keys.press(key::RIGHT).await;
         wait_label(a11y, "1 item selected").await;
 
+        // Escape first clears the selection and stays at the photos.
+        keys.press(key::ESCAPE).await;
+        wait_label(a11y, "No items selected").await;
+        wait_photos(a11y, 3).await;
+        wait_on(a11y, "Photo").await;
+        // Also with the focus on the button before the photos.
+        keys.press(key::HOME).await;
+        wait_label(a11y, "1 item selected").await;
+        keys.tab_to(a11y, "Imports", Role::Button).await;
+        keys.press(key::ESCAPE).await;
+        wait_label(a11y, "No items selected").await;
+        wait_photos(a11y, 3).await;
+        keys.press(key::TAB).await;
+        wait_on(a11y, "Photo").await;
+
         // The viewer, and Escape one step at a time.
         keys.press(key::HOME).await;
         wait_label(a11y, "1 item selected").await;
@@ -193,7 +208,7 @@ fn a_group_opens_and_follows_its_pictures() {
         keys.press(key::RIGHT).await;
         wait_label(a11y, "002.jpg, full image").await;
         // SET-007: the settings of the look open and close over the photo, and they go with it.
-        let settings = ["By Date", "Month Bands", "Slide", "Normal", "On"];
+        let settings = ["Continuous", "Month Bands", "Slide", "Normal", "On"];
         for shown in [&settings[..], &[], &settings] {
             press(a11y, "View", Role::ToggleButton).await;
             wait_chosen(a11y, shown).await;

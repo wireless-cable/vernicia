@@ -391,7 +391,7 @@ pub fn update_actions(app: &App, shown: bool) {
     let open = matches!(app.library.borrow().page(), lib::Page::Open(_));
     let dialog = app.vault.dialog_open() || app.import_ui.is_open() || preferences::is_open(app);
     // `set_actions` has the other ones.
-    let library = [vm::PREFERENCES, lib::CHOOSE_LIBRARY];
+    let library = [vm::PREFERENCES, vm::ABOUT, lib::CHOOSE_LIBRARY];
     // A slideshow can change the picture right before the command.
     let still = shown && !app.full.moves();
     let own = [
@@ -888,7 +888,7 @@ fn new_password(app: &App) -> Option<SecretString> {
     Some(one)
 }
 
-/// VLT-010: the new password is long enough, is typed two times the same, and opens no lock.
+/// VLT-010: the new password is not empty, is typed two times the same, and opens no lock.
 async fn check_new(app: &Rc<App>) {
     let Some(one) = new_password(app) else {
         return;
@@ -1288,7 +1288,7 @@ async fn open_view(app: &Rc<App>, typed: SecretString) {
             let model = GridModel::new(o.entries, Handle::new(&locked));
             let library = app.open.borrow().clone();
             app.undo
-                .replace(library.map(|m| m.undo_ids()).unwrap_or_default());
+                .replace(library.map(|m| m.undo_state()).unwrap_or_default());
             model.set_private();
             // It would be over the button that closes the view.
             preferences::close(app);

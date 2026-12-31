@@ -41,8 +41,6 @@ pub const SLOT_LEN: usize = 259;
 pub const SLOTS_MAX: usize = 16;
 /// The most tries at the same time.
 const AT_ONCE_MAX: usize = 16;
-/// The least number of characters of a new password.
-pub const PASSWORD_MIN: usize = 12;
 /// The store before its first picture lock is complete.
 const NEW_DIR: &str = "vault.new";
 /// This file marks a `vault.new` or a `vault` whose first picture lock did not end. It has no content.
@@ -308,15 +306,16 @@ fn is_slot_name(n: &str) -> bool {
 
 impl FreePassword {
     /// Tries a new password on all slot files of the store. [`Kind::InUse`] when it opens one. Without a store, it
-    /// only checks the length.
+    /// only refuses an empty password. Each other password is good: the user decides about its length.
     pub fn check(
         vault: Option<&Vault>,
         password: SecretString,
         cancel: &AtomicBool,
     ) -> Result<Self, Error> {
         let password = nfc(&password);
-        if password.expose_secret().chars().count() < PASSWORD_MIN {
-            return err(Kind::Short, "The password must have 12 characters or more.");
+        // The key of a password of only NUL characters is the key of the empty one: HMAC fills a short key with zeros.
+        if password.expose_secret().chars().all(|c| c == '\0') {
+            return err(Kind::Empty, "Type a password.");
         }
         let mut free = Self {
             password,
